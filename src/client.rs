@@ -117,6 +117,9 @@ mod xr;
 // Quest 2D gamepad mode (QuestGamepadCapture.kt): FFI.sendGamepad -> Misc.gamepad_state.
 #[cfg(target_os = "android")]
 mod gamepad_jni;
+// Quest physical-mouse capture (QuestMouseCapture.kt): FFI.sendQuestMouse -> relative MouseEvent.
+#[cfg(target_os = "android")]
+mod mouse_jni;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);

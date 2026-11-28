@@ -253,12 +253,20 @@ class MainActivity : FlutterActivity() {
             }, { v ->
                 flutterMethodChannel?.invokeMethod("quest_gamepad_host", mapOf("value" to v))
             })
+            // Physical mouse + a game that locks the host pointer (QuestMouseCapture.kt).
+            QuestMouseCapture.init(this) { flutterMethodChannel }
         }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         QuestGamepadCapture.onWindowFocusChanged(hasFocus)
+        QuestMouseCapture.onWindowFocusChanged(hasFocus)
+    }
+
+    override fun onPointerCaptureChanged(hasCapture: Boolean) {
+        super.onPointerCaptureChanged(hasCapture)
+        QuestMouseCapture.onPointerCaptureChanged(hasCapture)
     }
 
     // At background level the engine closes the buffers behind its textures: the decoders
@@ -318,6 +326,8 @@ class MainActivity : FlutterActivity() {
         Log.e(logTag, "onDestroy finishing=$isFinishing gameMode=${GameMode.active}")
         // Sends the owed off = true and lets go of the capture before any session closes.
         QuestGamepadCapture.release()
+        // Sends the up of any button still held on the host and lets go of the mouse.
+        QuestMouseCapture.release()
         // The process can outlive the UI whenever something keeps it alive:
         // MainService, or the accessibility InputService on its own. Only the
         // former gets onTaskRemoved, so close outgoing sessions here too,
@@ -765,6 +775,12 @@ class MainActivity : FlutterActivity() {
                         result.success(true)
                     }
                 }
+                "quest_mouse_capture" -> {
+                    // {on, sid, rect, reason}: QuestInputModel's decision that the host's game
+                    // holds the pointer and a physical mouse should be captured. Returns
+                    // {api, present}; the capture state comes back as quest_mouse "capture".
+                    result.success(QuestMouseCapture.setWanted(call.arguments as? Map<*, *>))
+                }
                 "panel_open" -> {
                     // One more Quest panel for one remote display (see DisplayActivity).
                     val a = call.arguments as? Map<*, *>
@@ -1185,7 +1201,10 @@ class MainActivity : FlutterActivity() {
     // so the remote page gets them from QuestInput over the method channel. See QuestInput.kt.
     // While gamepad mode holds the controllers, QuestGamepadCapture takes their events first, so
     // they go to the host's virtual pad and never become mouse or scroll input.
+    // A physical mouse captured for a game (QuestMouseCapture) comes first: Ctrl+Alt ends the
+    // capture, and the click that takes it again is not passed on.
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (QuestMouseCapture.onKey(event)) return true
         if (QuestGamepadCapture.onKey(event)) return true
         if (QuestInput.onKey(flutterMethodChannel, event)) return true
         return super.dispatchKeyEvent(event)
@@ -1193,12 +1212,14 @@ class MainActivity : FlutterActivity() {
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         DisplayActivity.onHover(-1, ev, window.decorView.width)
+        if (QuestMouseCapture.onPointer(ev)) return true
         if (QuestGamepadCapture.onGenericMotion(ev)) return true
         if (QuestInput.onGenericMotion(flutterMethodChannel, ev)) return true
         return super.dispatchGenericMotionEvent(ev)
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (QuestMouseCapture.onPointer(ev)) return true
         QuestInput.onTouch(flutterMethodChannel, ev)
         return super.dispatchTouchEvent(ev)
     }

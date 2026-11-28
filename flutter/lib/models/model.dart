@@ -257,6 +257,9 @@ class FfiModel with ChangeNotifier {
       }
     }
 
+    // The Quest's mouse capture needs the keyboard permission (QuestInputModel._mouseWanted).
+    parent.target?.inputModel.questPermissionsChanged('permission');
+
     debugPrint('updatePermission: $_permissions');
     notifyListeners();
   }
@@ -989,6 +992,7 @@ class FfiModel with ChangeNotifier {
         type == 'restarting' ||
         (type is String && type.contains('error'))) {
       parent.target?.inputModel.setRelativeMouseMode(false);
+      parent.target?.inputModel.resetHostPointerCaptured('error: $type');
     }
 
     if (type == 're-input-password') {
@@ -1009,6 +1013,7 @@ class FfiModel with ChangeNotifier {
       // frame briefly, then shows the Connecting overlay.
       if (_restartReconnectDelayTimer == null) {
         parent.target?.inputModel.setRelativeMouseMode(false);
+        parent.target?.inputModel.resetHostPointerCaptured('restarting');
         _cancelPendingMonitorRestore();
         bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
         clearPermissions();
@@ -1194,6 +1199,7 @@ class FfiModel with ChangeNotifier {
       bool forceRelay) {
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
+    parent.target?.inputModel.resetHostPointerCaptured('reconnect');
     _cancelPendingMonitorRestore();
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
@@ -2041,6 +2047,7 @@ class FfiModel with ChangeNotifier {
     }
     if (_viewOnly != value) {
       _viewOnly = value;
+      parent.target?.inputModel.questPermissionsChanged('view-only');
       notifyListeners();
     }
   }

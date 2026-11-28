@@ -43,6 +43,7 @@ class QuestInputModel {
   static const kOptionCursorOverlay = 'quest-cursor-overlay';
   static const kOptionAutoKeyboard = 'quest-auto-keyboard';
   static const kOptionKeyBar = 'quest-key-bar';
+  static const kOptionMouseCapture = 'quest-mouse-capture';
 
   // Android KeyEvent key codes.
   static const _kDpadUp = 19;
@@ -134,6 +135,32 @@ class QuestInputModel {
   Timer? _gamepadRefuseTimer;
   int _gamepadHost = -100;
 
+  /// Physical mouse + a game on the host that hides and locks the pointer (QuestMouseCapture.kt):
+  /// the Quest viewer follows the host's Misc.pointer_captured like the Windows viewer's automatic
+  /// game mode. The host capturing turns Android pointer capture on (relative mouse straight from
+  /// Kotlin to Rust), its release turns it off. Only with a Bluetooth / USB mouse connected;
+  /// the laser and the controllers are unchanged. Option, on by default.
+  final mouseAutoCapture = true.obs;
+
+  /// A physical mouse is connected (Kotlin's quest_mouse "devices").
+  final mousePresent = false.obs;
+  String mouseNames = '';
+
+  /// Android holds pointer capture for us (Kotlin's quest_mouse "capture").
+  final mouseCaptured = false.obs;
+
+  /// Set by the main remote page: display panels (DisplayActivity) never capture.
+  bool mouseMainWindow = false;
+  bool _hostCaptured = false;
+  // Ctrl+Alt ended it: nothing until the host's next false -> true edge, as
+  // relative_mouse_model.dart does for a manual exit.
+  bool _mouseEscaped = false;
+  bool _mouseGameMode = false;
+  List<int>? _mouseRect; // remote view in window px: left, top, right, bottom
+  bool? _mouseSentOn;
+  String _mouseSentRect = '';
+  bool _mouseRefusedShown = false;
+
   /// Called after a Quest pointer left click/drag is released (auto-keyboard hook), with the
   /// release position in local logical px.
   void Function(Offset localPos)? onLeftClick;
@@ -204,6 +231,15 @@ class QuestInputModel {
     }
     if (!_attached || !isQuest.value) return;
     await _pushConfig();
+    mouseAutoCapture.value =
+        bind.mainGetLocalOption(key: kOptionMouseCapture) != 'N';
+    if (mouseMainWindow) {
+      // Kotlin answers with the mouse state it may have reported before this page existed.
+      final r = await _mouseCall({'on': false, 'reason': 'page opened'});
+      if (r is Map) mousePresent.value = r['present'] == true;
+      _mouseSentOn = false;
+      _updateMouseCapture('attach');
+    }
     log('Quest input on ($model). Pointer mode ${pointerMode.value ? 'ON' : 'OFF'}. '
         'Left stick click hides this.');
   }
@@ -285,6 +321,11 @@ class QuestInputModel {
     if (!_attached) return;
     stopGamepadMode();
     _attached = false;
+    _updateMouseCapture('page closed');
+    _hostCaptured = false;
+    _mouseEscaped = false;
+    _mouseSentOn = null;
+    mouseCaptured.value = false;
     _stopTimer();
     _resetSystemScroll();
     _lx = _ly = _rx = _ry = 0;
@@ -341,6 +382,170 @@ class QuestInputModel {
       debugStatus.value = '';
     }
     unawaited(_pushConfig());
+  }
+
+  // ------------------------------------------------------------ physical mouse capture
+
+  /// The host's Misc.pointer_captured (InputModel.onHostPointerCaptured on Android).
+  void onHostPointerCaptured(bool captured) {
+    if (captured && !_hostCaptured) {
+      _mouseEscaped = false;
+      _mouseRefusedShown = false;
+    }
+    _hostCaptured = captured;
+    debugPrint('[QuestMouse] host captured=$captured');
+    _updateMouseCapture(captured ? 'host captured' : 'host released');
+  }
+
+  /// Connection error, restart or reconnect (InputModel.resetHostPointerCaptured): the host's
+  /// state is unknown until it reports again, so a captured mouse is let go. The new connection's
+  /// snapshot brings `true` back if the game still holds the pointer.
+  void resetHostPointerCaptured(String why) {
+    if (!_hostCaptured) return;
+    _hostCaptured = false;
+    debugPrint('[QuestMouse] host captured reset ($why)');
+    _updateMouseCapture(why);
+  }
+
+  /// Keyboard permission or view-only changed (InputModel.questPermissionsChanged).
+  void refreshMouseCapture(String why) => _updateMouseCapture(why);
+
+  /// Quest menu toggle.
+  void setMouseAutoCapture(bool v) {
+    mouseAutoCapture.value = v;
+    bind.mainSetLocalOption(key: kOptionMouseCapture, value: v ? 'Y' : 'N');
+    if (v) _mouseEscaped = false;
+    _updateMouseCapture(v ? 'option on' : 'option off');
+  }
+
+  /// Game mode (XrActivity) starts / ends: no capture in the immersive view.
+  void setMouseGameMode(bool active) {
+    _mouseGameMode = active;
+    _updateMouseCapture(active ? 'game mode' : 'game mode ended');
+  }
+
+  /// The remote view's rectangle in logical px of this window; the re-entry click must land in it.
+  void updateMouseRect(Rect logical, double devicePixelRatio) {
+    final r = [
+      (logical.left * devicePixelRatio).round(),
+      (logical.top * devicePixelRatio).round(),
+      (logical.right * devicePixelRatio).round(),
+      (logical.bottom * devicePixelRatio).round(),
+    ];
+    final old = _mouseRect;
+    if (old != null &&
+        old[0] == r[0] &&
+        old[1] == r[1] &&
+        old[2] == r[2] &&
+        old[3] == r[3]) {
+      return;
+    }
+    _mouseRect = r;
+    _updateMouseCapture('rect');
+  }
+
+  bool get _mouseWanted =>
+      _attached &&
+      mouseMainWindow &&
+      isQuest.value &&
+      mouseAutoCapture.value &&
+      mousePresent.value &&
+      _hostCaptured &&
+      !_mouseEscaped &&
+      !_mouseGameMode &&
+      !input.isViewOnly &&
+      !input.isViewCamera &&
+      input.keyboardPerm &&
+      input.isRelativeMouseModeSupported;
+
+  void _updateMouseCapture(String why) {
+    if (!isAndroid || !mouseMainWindow) return;
+    bool on;
+    try {
+      on = _mouseWanted;
+    } catch (_) {
+      on = false; // the session's models are gone
+    }
+    final rect = _mouseRect?.join(',') ?? '';
+    if (on == _mouseSentOn && (!on || rect == _mouseSentRect)) return;
+    // Never tell Kotlin "off" before attach() asked it for the first time.
+    if (!on && _mouseSentOn == null) return;
+    final wasOn = _mouseSentOn == true;
+    _mouseSentOn = on;
+    _mouseSentRect = rect;
+    if (on != wasOn) {
+      bool flag(bool Function() f) {
+        try {
+          return f();
+        } catch (_) {
+          return false;
+        }
+      }
+
+      debugPrint('[QuestMouse] capture wanted=$on ($why): attached=$_attached '
+          'quest=${isQuest.value} option=${mouseAutoCapture.value} '
+          'mouse=${mousePresent.value} host=$_hostCaptured escaped=$_mouseEscaped '
+          'gameMode=$_mouseGameMode viewOnly=${flag(() => input.isViewOnly)} '
+          'camera=${flag(() => input.isViewCamera)} kbd=${flag(() => input.keyboardPerm)} '
+          'supported=${flag(() => input.isRelativeMouseModeSupported)} rect=$rect');
+    }
+    String? sid;
+    try {
+      sid = input.sessionId.toString();
+    } catch (_) {}
+    unawaited(_mouseCall({
+      'on': on,
+      if (sid != null) 'sid': sid,
+      if (_mouseRect != null) 'rect': _mouseRect,
+      'reason': why,
+    }));
+  }
+
+  Future<dynamic> _mouseCall(Map<String, dynamic> args) async {
+    try {
+      return await platformFFI.invokeMethod('quest_mouse_capture', args);
+    } catch (e) {
+      debugPrint('[QuestMouse] quest_mouse_capture failed: $e');
+      return null;
+    }
+  }
+
+  /// Kotlin's "quest_mouse": {k: devices, present, names} / {k: capture, on, reason}.
+  void onMousePlatformEvent(dynamic arguments) {
+    if (arguments is! Map) return;
+    switch (arguments['k']) {
+      case 'devices':
+        final present = arguments['present'] == true;
+        mouseNames = arguments['names'] as String? ?? '';
+        if (present != mousePresent.value) {
+          debugPrint('[QuestMouse] mouse present=$present ($mouseNames)');
+        }
+        mousePresent.value = present;
+        _updateMouseCapture(present ? 'mouse connected' : 'mouse removed');
+        break;
+      case 'capture':
+        final on = arguments['on'] == true;
+        final reason = arguments['reason'] as String? ?? '';
+        final was = mouseCaptured.value;
+        mouseCaptured.value = on;
+        debugPrint('[QuestMouse] capture=$on ($reason)');
+        if (on && !was) {
+          // A laser / touch press in progress must not stay held on the host.
+          input.questMouseCaptureStarted();
+          _releaseSource('pointer');
+          showToast('Egér befogva a játékhoz – kilépés: Meta gomb vagy Ctrl+Alt');
+        } else if (!on && reason == 'escape') {
+          _mouseEscaped = true;
+          _updateMouseCapture('escape');
+          showToast('Egér elengedve (Ctrl+Alt)');
+        } else if (!on && reason == 'focus lost' && _hostCaptured) {
+          showToast('Egér elengedve – kattints a képre a visszavételhez');
+        } else if (!on && reason == 'refused' && !_mouseRefusedShown) {
+          _mouseRefusedShown = true;
+          showToast('Egér befogás: a rendszer nem engedélyezte');
+        }
+        break;
+    }
   }
 
   void log(String line) {

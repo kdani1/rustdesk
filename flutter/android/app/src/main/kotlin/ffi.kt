@@ -48,4 +48,11 @@ object FFI {
     // int16, up = +Y). Returns the host's Features.gamepad (sent only when 1), -2 before its
     // PeerInfo, -1 without such a session.
     external fun sendGamepad(sid: String, seq: Int, buttons: Int, lt: Int, rt: Int, lx: Int, ly: Int, rx: Int, ry: Int, off: Boolean): Int
+
+    // Quest physical-mouse capture (src/client/mouse_jni.rs): one relative mouse message for UI
+    // session [sid]. kind 0 = move (a = dx, b = dy), 1 = button (a = MOUSE_BUTTON_* bit,
+    // b = 1 down / 0 up), 2 = wheel (a = x, b = y notches, + = up). Returns 0 when sent, -1 without
+    // such a session, -2 for a bad kind/button, -3 when the host has no relative mouse mode,
+    // -4 in a view-only session (button ups are still sent).
+    external fun sendQuestMouse(sid: String, kind: Int, a: Int, b: Int): Int
 }

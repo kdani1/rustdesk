@@ -1416,9 +1416,26 @@ class InputModel {
     return _relativeMouse.setRelativeMouseMode(enabled);
   }
 
+  /// Connection error, restart or reconnect (next to the setRelativeMouseMode(false) calls in
+  /// model.dart): the host's pointer capture is unknown until its next Misc.pointer_captured, and
+  /// a new connection gets one only while captured. The Quest lets a captured mouse go.
+  void resetHostPointerCaptured(String why) {
+    if (isAndroid) quest.resetHostPointerCaptured(why);
+  }
+
+  /// Keyboard permission or view-only changed: the Quest re-checks its mouse capture.
+  void questPermissionsChanged(String why) {
+    if (isAndroid) quest.refreshMouseCapture(why);
+  }
+
   /// The peer reports that its foreground app (a game) took or released the pointer.
-  /// Windows viewers follow it when the auto game mode option is on.
+  /// Windows viewers follow it when the auto game mode option is on; the Quest viewer captures
+  /// a connected physical mouse (QuestInputModel / QuestMouseCapture.kt).
   void onHostPointerCaptured(bool captured) {
+    if (isAndroid) {
+      quest.onHostPointerCaptured(captured);
+      return;
+    }
     if (!isDesktop || !isWindows || isViewOnly) return;
     _relativeMouse.onHostPointerCaptured(
         captured, mainGetLocalBoolOptionSync(kOptionEnableAutoGameMode));
@@ -1530,8 +1547,25 @@ class InputModel {
   bool _questScrolling = false;
   double _questScrollLastY = 0;
 
+  /// A physical mouse was just captured for a game (QuestMouseCapture.kt): forget a laser /
+  /// touch press in progress (its buttons are released by the caller), so nothing of it sends
+  /// absolute moves, which would end the host's relative mouse mode.
+  void questMouseCaptureStarted() {
+    _questLongPressTimer?.cancel();
+    _questLongPressTimer = null;
+    if (_questScrolling) {
+      _questScrolling = false;
+      dragScrollEnd();
+    }
+    _questPointer = null;
+    _questLeftPressed = false;
+  }
+
   /// Returns true when Quest pointer mode handled the event.
   bool _questPointerEvent(PointerEvent e, String phase) {
+    // A physical mouse captured for a game: the laser and touch on the remote image send
+    // nothing (an absolute move would end the host's relative mouse mode). The toolbar works.
+    if (quest.attached && quest.mouseCaptured.value) return true;
     if (!quest.pointerModeActive || !quest.attached) return false;
     if (_relativeMouse.enabled.value) return false;
     quest.logPointer(e, phase);

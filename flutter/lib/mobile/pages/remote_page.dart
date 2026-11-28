@@ -187,6 +187,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _physicalFocusNode.requestFocus();
     gFFI.inputModel.listenToMouse(true);
     gFFI.inputModel.loadDragScrollOptions();
+    // Physical-mouse capture for games: the main window only, never a display panel.
+    gFFI.inputModel.quest.mouseMainWindow = !_isPanel;
     unawaited(gFFI.inputModel.quest.attach());
     // Quest auto-keyboard: a left click arms one open, fired when the remote cursor is (or,
     // while the pointer stays put, becomes) a text caret. Never auto-closed.
@@ -1276,16 +1278,21 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               }
                               // Quest pointer mode: the laser and direct touch are absolute
                               // pointers handled by InputModel, not phone gestures.
-                              return Container(
-                                color: MyTheme.canvasColor,
-                                child: Obx(() => inputModel
-                                            .isPhysicalMouse.value ||
-                                        inputModel.quest.pointerModeActive
-                                    ? getBodyForMobile()
-                                    : RawTouchGestureDetectorRegion(
-                                        child: getBodyForMobile(),
-                                        ffi: gFFI,
-                                      )),
+                              // The rect is where a mouse click takes a game's pointer
+                              // capture back (QuestMouseCapture.kt).
+                              return _RectReporter(
+                                onRect: _onRemoteViewRect,
+                                child: Container(
+                                  color: MyTheme.canvasColor,
+                                  child: Obx(() => inputModel
+                                              .isPhysicalMouse.value ||
+                                          inputModel.quest.pointerModeActive
+                                      ? getBodyForMobile()
+                                      : RawTouchGestureDetectorRegion(
+                                          child: getBodyForMobile(),
+                                          ffi: gFFI,
+                                        )),
+                                ),
                               );
                             }),
                           ),
@@ -1510,9 +1517,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       ),
     );
     if (go != true || !mounted || ffi.closed) return;
+    // A captured physical mouse is let go first; no capture until game mode ends.
+    ffi.inputModel.quest.setMouseGameMode(true);
     final panels = androidDisplayPanels;
     final d = await panels.enterGameMode(ffi);
     if (d < 0 || d >= pi.displays.length) {
+      ffi.inputModel.quest.setMouseGameMode(false);
       await panels.onGameModeExited(ffi, 'no display');
       return;
     }
@@ -1532,9 +1542,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       debugPrint('[gamemode] enter failed: $e');
     }
     if (!ok) {
+      ffi.inputModel.quest.setMouseGameMode(false);
       await panels.onGameModeExited(ffi, 'not started');
       showToast('A játék mód nem indult el');
     }
+  }
+
+  void _onRemoteViewRect(Rect r) {
+    if (_isPanel || !mounted) return;
+    gFFI.inputModel.quest
+        .updateMouseRect(r, MediaQuery.of(context).devicePixelRatio);
   }
 
   Widget _questMenuButton() {
@@ -1550,6 +1567,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 !quest.gamepadCapture.value, gFFI.sessionId.toString()));
           }
           if (v == 'gamemode') _enterGameMode();
+          if (v == 'mousecapture') {
+            quest.setMouseAutoCapture(!quest.mouseAutoCapture.value);
+          }
           if (v == 'pointer') quest.setPointerMode(!quest.pointerMode.value);
           if (v == 'cursor') quest.setCursorOverlay(!quest.cursorOverlay.value);
           if (v == 'autokbd') {
@@ -1575,6 +1595,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             enabled: gFFI.ffiModel.pi.displays.isNotEmpty &&
                 gFFI.ffiModel.waitForFirstImage.isFalse,
             child: const Text('Játék mód'),
+          ),
+          CheckedPopupMenuItem(
+            value: 'mousecapture',
+            checked: quest.mouseAutoCapture.value,
+            child: Text('Egér befogása játékokhoz (automatikus)'
+                '${quest.mousePresent.value ? '' : ' – nincs egér'}'),
           ),
           CheckedPopupMenuItem(
             value: 'pointer',
@@ -1619,7 +1645,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool get showCursorPaint =>
       !gFFI.ffiModel.isPeerAndroid &&
       !gFFI.canvasModel.cursorEmbedded &&
-      !gFFI.inputModel.relativeMouseMode.value;
+      !gFFI.inputModel.relativeMouseMode.value &&
+      !gFFI.inputModel.quest.mouseCaptured.value;
 
   Widget getBodyForMobile() {
     final keyboardIsVisible = keyboardVisibilityController.isVisible;
@@ -2581,6 +2608,41 @@ class _KeySpec {
 }
 
 /// Reports the laid-out height of [child] after each layout that changes it.
+/// Reports its child's rectangle in global (window) logical px after each paint that moved it.
+class _RectReporter extends SingleChildRenderObjectWidget {
+  const _RectReporter({required this.onRect, super.child});
+
+  final ValueChanged<Rect> onRect;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderRectReporter(onRect);
+
+  @override
+  void updateRenderObject(
+      BuildContext context, covariant _RenderRectReporter renderObject) {
+    renderObject.onRect = onRect;
+  }
+}
+
+class _RenderRectReporter extends RenderProxyBox {
+  _RenderRectReporter(this.onRect);
+
+  ValueChanged<Rect> onRect;
+  Rect? _reported;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    super.paint(context, offset);
+    final r = localToGlobal(Offset.zero) & size;
+    if (_reported == r) return;
+    _reported = r;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (attached && _reported == r) onRect(r);
+    });
+  }
+}
+
 class _HeightReporter extends SingleChildRenderObjectWidget {
   const _HeightReporter({required this.onHeight, super.child});
 

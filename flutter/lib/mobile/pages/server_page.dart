@@ -927,6 +927,7 @@ void androidChannelInit() {
           {
             final reason = arguments["reason"] as String? ?? '';
             if (reason.startsWith('error')) showToast('Játék mód: $reason');
+            gFFI.inputModel.quest.setMouseGameMode(false);
             androidDisplayPanels.onGameModeExited(gFFI, reason);
           }
           break;
@@ -948,6 +949,9 @@ void androidChannelInit() {
             gFFI.serverModel.changeStatue(name, value);
             break;
           }
+        case "quest_mouse":
+          gFFI.inputModel.quest.onMousePlatformEvent(arguments);
+          break;
         case "quest_gamepad_host":
           gFFI.inputModel.quest.onGamepadHost(arguments["value"] as int);
           break;
