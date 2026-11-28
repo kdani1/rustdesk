@@ -203,6 +203,13 @@ object QuestMouseCapture {
                 )
             }
         }
+        // A known mouse that only changed (not removed) stays a mouse while captured or asked
+        // for: its sources flip during pointer capture.
+        if (captured || requested) {
+            for ((id, name) in mouseIds) {
+                if (!found.containsKey(id) && m.getInputDevice(id) != null) found[id] = name
+            }
+        }
         val changed = found.keys != mouseIds.keys
         mouseIds.clear()
         mouseIds.putAll(found)
@@ -214,7 +221,12 @@ object QuestMouseCapture {
 
     /** Null when [d] is a physical mouse, else why not. */
     private fun rejectReason(d: InputDevice): String? {
-        if (!d.supportsSource(InputDevice.SOURCE_MOUSE)) return "no mouse source"
+        // While captured, Android reconfigures the mouse to SOURCE_MOUSE_RELATIVE (and drops
+        // SOURCE_MOUSE): counting only SOURCE_MOUSE made the captured mouse look "removed", the
+        // capture was released, the mouse came back, and the capture looped (measured on Quest 3).
+        if (!d.supportsSource(InputDevice.SOURCE_MOUSE) &&
+            !d.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+        ) return "no mouse source"
         if (d.isVirtual) return "virtual"
         if (d.vendorId == META_VENDOR) return "Oculus/Meta vendor"
         val n = d.name.lowercase()
