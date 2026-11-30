@@ -267,6 +267,24 @@ pub const OPTION_NVENC_NOMINAL_FPS: &str = "nvenc-nominal-fps";
 // the cap and the cap: a sparse desktop (typing) keeps today's bits per frame, full motion gets
 // the QoS bitrate. Other values (default): the QoS fps cap. Read when the capture loop starts.
 pub const OPTION_NVENC_FPS_FROM_SEND_RATE: &str = "nvenc-fps-from-send-rate";
+// Host, server option (Config): encoder profile while a video viewer on an internet address (not
+// LAN, loopback or link-local; relayed sessions count by the peer's own address) is connected.
+// Empty or "baseline" (default): the encoders open as in the 2026-11-17 build that ran well over
+// the internet (rustdesk-final-win): no virtual framerate (nvenc-nominal-fps and
+// nvenc-fps-from-send-rate ignored), FFmpeg's default VBV and no static refine (nvenc-vbv-frames
+// ignored), and a refresh restarts capture instead of forcing a key frame (enable-refresh-keyframe
+// ignored). "same": the configured options everywhere. Read when an encoder is created; a running
+// stream restarts (switch reason "wan_profile") when the profile it opened with no longer holds.
+pub const OPTION_WAN_ENCODER_PROFILE: &str = "wan-encoder-profile";
+// Host, server option (Config): the highest custom image quality (viewer scale, 100 = ratio 2.0)
+// the stream runs at while a video viewer on an internet address is connected, divided by the
+// number of displays streamed. Empty (default): 100. "0" or anything unparsable but empty: no cap.
+// Preset qualities (Best, Balanced, Low) are not capped. Read when such a viewer logs in.
+pub const OPTION_WAN_MAX_IMAGE_QUALITY: &str = "wan-max-image-quality";
+// Host, server option (Config): the highest frame rate an internet viewer's request counts for
+// (custom fps), like wan-max-image-quality. Empty (default): 60. "0": no cap. Read when such a
+// viewer logs in.
+pub const OPTION_WAN_MAX_FPS: &str = "wan-max-fps";
 // Viewer, local option: present pacing, "always show the newest frame". Every frame is still
 // decoded, but a stale one is not handed to the UI while a newer one waits; the soft renderer
 // replaces a buffer Flutter has not fetched yet instead of dropping the newer frame. On by

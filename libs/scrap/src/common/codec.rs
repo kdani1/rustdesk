@@ -1061,6 +1061,49 @@ pub fn allow_d3d_render() -> bool {
     option2bool(OPTION, &hbb_common::config::LocalConfig::get_option(OPTION))
 }
 
+/// Authorized video viewers (remote control, camera) on an internet address, kept by the server
+/// (`wan_viewer_joined` / `wan_viewer_left`): the internet encoder profile is on while any is.
+static WAN_VIEWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Bumped on every join and leave, so a join followed by a leave is still seen as a change
+/// (the count alone would read the same before and after).
+static WAN_GENERATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn wan_viewer_joined() {
+    use std::sync::atomic::Ordering::SeqCst;
+    WAN_VIEWERS.fetch_add(1, SeqCst);
+    WAN_GENERATION.fetch_add(1, SeqCst);
+}
+
+pub fn wan_viewer_left() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut n = WAN_VIEWERS.load(SeqCst);
+    while n > 0 {
+        match WAN_VIEWERS.compare_exchange_weak(n, n - 1, SeqCst, SeqCst) {
+            Ok(_) => break,
+            Err(now) => n = now,
+        }
+    }
+    WAN_GENERATION.fetch_add(1, SeqCst);
+}
+
+pub fn wan_viewers() -> usize {
+    WAN_VIEWERS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Changes whenever an internet viewer joins or leaves (see `WAN_GENERATION`).
+pub fn wan_generation() -> usize {
+    WAN_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Host option `wan-encoder-profile`: true while an internet video viewer is connected and the
+/// option is not "same". Then `nvenc_nominal_fps` and `nvenc_vbv_frames` return 0 (the encoders
+/// open as in the 2026-11-17 baseline build) and the server's refreshes restart capture. Read
+/// when an encoder is created (and per refresh by the server).
+pub fn wan_encoder_profile() -> bool {
+    wan_viewers() > 0
+        && Config::get_option(base::config::keys::OPTION_WAN_ENCODER_PROFILE).trim() != "same"
+}
+
 /// Host option `nvenc-vbv-frames` (Windows): VBV size of nvenc encoders in frames, 0 (default,
 /// also for anything unparsable) keeps FFmpeg's default VBV. Read when an encoder is created.
 /// VBV and static refine only go on together (roadmap M14): `enable-static-refine=N` turns
@@ -1069,7 +1112,7 @@ pub fn nvenc_vbv_frames() -> i32 {
     #[cfg(windows)]
     {
         use base::config::keys::{OPTION_ENABLE_STATIC_REFINE, OPTION_NVENC_VBV_FRAMES};
-        if Config::get_option(OPTION_ENABLE_STATIC_REFINE) == "N" {
+        if wan_encoder_profile() || Config::get_option(OPTION_ENABLE_STATIC_REFINE) == "N" {
             return 0;
         }
         Config::get_option(OPTION_NVENC_VBV_FRAMES)
@@ -1091,6 +1134,9 @@ pub fn nvenc_nominal_fps() -> u32 {
     #[cfg(windows)]
     {
         use base::config::keys::OPTION_NVENC_NOMINAL_FPS;
+        if wan_encoder_profile() {
+            return 0;
+        }
         match Config::get_option(OPTION_NVENC_NOMINAL_FPS)
             .trim()
             .parse::<u32>()

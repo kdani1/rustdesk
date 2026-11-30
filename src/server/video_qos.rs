@@ -61,6 +61,13 @@ primary (enable-primary-viewer-rule=Y, roadmap M18; see primary.rs and tick_prim
     least min(its login custom_fps, 24). A non-primary viewer that keeps falling behind is
     LAGGING: left behind by the capture loop and dropped to key frames.
 
+internet viewers (wan-max-image-quality, wan-max-fps; see WanCaps):
+    While a video viewer on an internet address is connected, a custom image quality counts for
+    at most wan-max-image-quality (default 100, ratio 2.0) divided by the number of displays
+    streamed, and the stream runs at most wan-max-fps (default 60), also when the primary viewer
+    rule does not count that viewer. A tighter cap lowers the ratio at once (a viewer joining
+    never raises it); the cap lifting when the viewer leaves is a quality change.
+
 delay:
     TestDelay shares the video stream, so it measures the queue in front of it rather
     than the path RTT. The baseline starts at the first reply and follows lower
@@ -305,6 +312,53 @@ struct UserData {
     // Primary viewer rule: in force (mirrors VideoQoS::primary_rule), and this viewer's state.
     rule: bool,
     policy: primary::ConnPolicy,
+    // A viewer on an internet address: the caps its presence puts on the stream.
+    wan: Option<WanCaps>,
+}
+
+/// The caps an internet viewer puts on the stream (host options `wan-max-image-quality` and
+/// `wan-max-fps`, read when it logs in). The defaults restore what the 2026-11-17 baseline build
+/// ran over the internet with the desktop viewer: custom quality 100 at up to 60 fps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WanCaps {
+    /// Highest custom ratio for one display; None: no cap.
+    pub max_ratio: Option<f32>,
+    /// Highest fps this viewer's request counts for; None: no cap.
+    pub max_fps: Option<u32>,
+}
+
+impl Default for WanCaps {
+    fn default() -> Self {
+        Self {
+            max_ratio: Some(Self::ratio_of(100)),
+            max_fps: Some(60),
+        }
+    }
+}
+
+impl WanCaps {
+    // A custom image quality as the viewer sends it (100 = ratio 2.0, user_image_quality).
+    fn ratio_of(quality: u32) -> f32 {
+        (quality as f32 * 2.0 / 100.0).clamp(BR_MIN, BR_MAX)
+    }
+
+    /// Empty option: the default; "0" or unparsable: no cap.
+    pub fn from_options() -> Self {
+        let read = |key: &str, default: u32| -> Option<u32> {
+            let v = Config::get_option(key);
+            let v = v.trim();
+            if v.is_empty() {
+                return Some(default);
+            }
+            v.parse::<u32>().ok().filter(|v| *v > 0)
+        };
+        Self {
+            max_ratio: read(base::config::keys::OPTION_WAN_MAX_IMAGE_QUALITY, 100)
+                .map(Self::ratio_of),
+            max_fps: read(base::config::keys::OPTION_WAN_MAX_FPS, 60)
+                .map(|f| f.clamp(MIN_FPS, MAX_FPS)),
+        }
+    }
 }
 
 impl UserData {
@@ -319,6 +373,10 @@ impl UserData {
             if fps == 0 || auto_adjust_fps < fps {
                 fps = auto_adjust_fps;
             }
+        }
+        // An internet viewer's request counts for at most wan-max-fps.
+        if let Some(max_fps) = self.wan.and_then(|w| w.max_fps) {
+            fps = fps.min(max_fps);
         }
         fps.clamp(MIN_FPS, MAX_FPS)
     }
@@ -708,10 +766,14 @@ impl VideoQoS {
 
     // Clean up user session
     pub fn on_connection_close(&mut self, id: i32) {
-        self.users.remove(&id);
+        let before = self.latest_quality();
+        let wan = self.users.remove(&id).is_some_and(|u| u.wan.is_some());
         if self.users.is_empty() {
             *self = Default::default();
             return;
+        }
+        if wan {
+            self.on_wan_cap_change(before, true);
         }
         // The stream follows the remaining viewers at once; a departed viewer's
         // start-up guard left with its entry.
@@ -972,12 +1034,16 @@ impl VideoQoS {
 // Common adjust functions
 impl VideoQoS {
     pub fn new_display(&mut self, video_service_name: String) {
+        let before = self.latest_quality();
         self.displays
             .insert(video_service_name, DisplayData::default());
+        self.on_wan_cap_change(before, false);
     }
 
     pub fn remove_display(&mut self, video_service_name: &str) {
+        let before = self.latest_quality();
         self.displays.remove(video_service_name);
+        self.on_wan_cap_change(before, false);
     }
 
     pub fn update_display_data(&mut self, video_service_name: &str, send_counter: usize) {
@@ -1002,16 +1068,26 @@ impl VideoQoS {
 
     #[inline]
     fn highest_fps(&self) -> u32 {
-        self.users
+        let fps = self
+            .users
             .values()
             .filter(|u| u.counts())
             .map(|u| u.fps_cap())
             .min()
-            .unwrap_or(FPS)
+            .unwrap_or(FPS);
+        // wan-max-fps protects the internet link, so it holds for every internet viewer, also
+        // one the primary viewer rule does not count (the stream it receives runs at this fps).
+        let wan_cap = self
+            .users
+            .values()
+            .filter_map(|u| u.wan.and_then(|w| w.max_fps))
+            .min();
+        wan_cap
+            .map_or(fps, |cap| fps.min(cap))
             .clamp(MIN_FPS, MAX_FPS)
     }
 
-    // Get latest quality settings from all users
+    // Get latest quality settings from all users, within the internet viewers' cap
     pub fn latest_quality(&self) -> Quality {
         // Primary viewer rule: the latest choice among the primary viewers, if any made one.
         let latest = |primary_only: bool| {
@@ -1021,10 +1097,65 @@ impl VideoQoS {
                 .filter_map(|u| u.quality)
                 .max_by(|a, b| a.0.cmp(&b.0))
         };
-        latest(true)
+        let quality = latest(true)
             .or_else(|| latest(false))
             .unwrap_or((0, Quality::Balanced))
-            .1
+            .1;
+        match (quality, self.wan_ratio_cap()) {
+            (Quality::Custom(r), Some(cap)) if r > cap => Quality::Custom(cap),
+            _ => quality,
+        }
+    }
+
+    /// The highest custom ratio while an internet viewer is connected: the tightest
+    /// wan-max-image-quality among them, divided by the displays streamed (every display runs
+    /// at the stream's ratio, so the link carries all of them).
+    fn wan_ratio_cap(&self) -> Option<f32> {
+        let cap = self
+            .users
+            .values()
+            .filter_map(|u| u.wan.and_then(|w| w.max_ratio))
+            .reduce(f32::min)?;
+        Some((cap / self.displays.len().max(1) as f32).max(BR_MIN))
+    }
+
+    /// A viewer on an internet address (`caps`), or not (None), as the connection classified it
+    /// at login. Joining lowers the ratio to the cap at once and never raises it (a ratio the
+    /// delay control has cut below the cap stays); clearing the caps is a quality change.
+    pub fn user_wan(&mut self, id: i32, caps: Option<WanCaps>) {
+        let before = self.latest_quality();
+        let Some(user) = self.users.get_mut(&id) else {
+            return;
+        };
+        user.wan = caps;
+        log::info!("WAN conn={id} caps={caps:?}");
+        self.on_wan_cap_change(before, caps.is_none());
+    }
+
+    // After the internet cap may have changed (viewer or display count): a tighter cap lowers
+    // the ratio at once; a looser one raises it only when `raise` (a viewer left), not for a
+    // display restarting, so the delay-based ratio is not reset by every encoder restart.
+    fn on_wan_cap_change(&mut self, before: Quality, raise: bool) {
+        let after = self.latest_quality();
+        if after == before {
+            return;
+        }
+        let ratio = after.ratio();
+        let to = if raise { ratio } else { self.ratio.min(ratio) };
+        log::info!(
+            "WAN quality cap {:?} -> {:?} ({} displays), ratio {:.3} -> {:.3}",
+            before,
+            after,
+            self.displays.len(),
+            self.ratio,
+            to
+        );
+        if to != self.ratio {
+            self.ratio = to;
+            self.fast_epoch = self.fast_epoch.wrapping_add(1);
+            self.fast_cut_pending = None;
+            self.users.values_mut().for_each(|u| u.fast_ratio = None);
+        }
     }
 
     // Lowest ratio the latest quality allows: keeps about 1Mbps at high resolutions.
@@ -1534,4 +1665,5 @@ mod tests {
     mod sim;
     mod smoke;
     mod startup;
+    mod wan;
 }

@@ -2397,12 +2397,19 @@ impl Connection {
             // index in `display`, which the gate would mix up with the monitor of that index.
             self.inner.video_gate = None;
         }
+        // An internet peer (relayed sessions carry the peer's own address): the internet
+        // encoder profile and quality cap (`wan-encoder-profile`, `wan-max-image-quality`).
+        let wan = self
+            .ip
+            .parse::<std::net::IpAddr>()
+            .map_or(false, |ip| crate::udp_video::net::wan_ip(ip).is_ok());
         self.authed_conn_id = Some(self::raii::AuthedConnID::new(
             self.inner.id(),
             auth_conn_type,
             self.session_key(),
             self.tx_from_authed.clone(),
             self.lr.clone(),
+            wan,
         ));
         self.session_last_recv_time = SESSIONS
             .lock()
@@ -6558,7 +6565,7 @@ impl Connection {
                     fb.lane_started();
                 }
                 if mode == Mode::Live {
-                    let forced = Config::get_option(keys::OPTION_ENABLE_REFRESH_KEYFRAME) == "Y";
+                    let forced = video_service::refresh_keyframe_enabled();
                     log::info!(
                         "UDPVIDEO host conn={id} live: a loss is repaired by {}{}",
                         if lane.rfi() {
@@ -6569,7 +6576,7 @@ impl Connection {
                         if forced {
                             "a forced key frame (enable-refresh-keyframe=Y)"
                         } else {
-                            "a capture restart (enable-refresh-keyframe is not Y)"
+                            "a capture restart (enable-refresh-keyframe is not Y, or the internet encoder profile is on)"
                         }
                     );
                 }
@@ -8153,7 +8160,9 @@ mod raii {
         }
     }
 
-    pub struct AuthedConnID(i32, AuthConnType);
+    /// The third field: a video viewer (remote control, camera) on an internet address, counted
+    /// for the internet encoder profile and capped by `wan-max-image-quality` / `wan-max-fps`.
+    pub struct AuthedConnID(i32, AuthConnType, bool);
 
     impl AuthedConnID {
         pub(super) fn is_newer_session_remote(c: &AuthedConn, id: i32, key: &SessionKey) -> bool {
@@ -8177,6 +8186,7 @@ mod raii {
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
             lr: LoginRequest,
+            wan: bool,
         ) -> Self {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
@@ -8194,15 +8204,33 @@ mod raii {
             _ONCE.call_once(|| {
                 shutdown_hooks::add_shutdown_hook(connection_shutdown_hook);
             });
-            if conn_type == AuthConnType::Remote || conn_type == AuthConnType::ViewCamera {
-                video_service::VIDEO_QOS
-                    .lock()
-                    .unwrap()
-                    .on_connection_open(conn_id);
+            let video = conn_type == AuthConnType::Remote || conn_type == AuthConnType::ViewCamera;
+            let wan = video && wan;
+            if video {
+                {
+                    let mut qos = video_service::VIDEO_QOS.lock().unwrap();
+                    qos.on_connection_open(conn_id);
+                    if wan {
+                        qos.user_wan(conn_id, Some(crate::server::video_qos::WanCaps::from_options()));
+                    }
+                }
+                if wan {
+                    // Before the viewer subscribes: its first encoder opens with the profile.
+                    scrap::codec::wan_viewer_joined();
+                    log::info!(
+                        "WAN conn={conn_id} internet viewer: encoder profile {}, {} internet viewer(s)",
+                        if scrap::codec::wan_encoder_profile() {
+                            "baseline"
+                        } else {
+                            "same (wan-encoder-profile=same)"
+                        },
+                        scrap::codec::wan_viewers()
+                    );
+                }
                 #[cfg(windows)]
                 crate::platform::windows_wlan::acquire(crate::platform::windows_wlan::Side::Host);
             }
-            Self(conn_id, conn_type)
+            Self(conn_id, conn_type, wan)
         }
 
         fn check_wake_lock() {
@@ -8323,6 +8351,16 @@ mod raii {
                     .lock()
                     .unwrap()
                     .on_connection_close(self.0);
+                if self.2 {
+                    // A running stream restarts without the profile once no internet viewer is
+                    // left (video_service's "wan_profile" switch).
+                    scrap::codec::wan_viewer_left();
+                    log::info!(
+                        "WAN conn={} internet viewer left, {} internet viewer(s)",
+                        self.0,
+                        scrap::codec::wan_viewers()
+                    );
+                }
                 #[cfg(windows)]
                 crate::platform::windows_wlan::release(crate::platform::windows_wlan::Side::Host);
             }

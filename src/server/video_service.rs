@@ -783,6 +783,20 @@ fn run(vs: VideoService) -> ResultType<()> {
         display_idx,
         |priority| c.set_gpu_thread_priority(priority),
     );
+    // Internet encoder profile (`wan-encoder-profile`): the nvenc settings this run's encoder
+    // opens with, and the join/leave generation they were read at. Checked again once the
+    // encoder is open (a viewer joining or leaving meanwhile leaves them unsure) and in the loop.
+    let wan_generation_before = scrap::codec::wan_generation();
+    let wan_encoder_settings = (
+        scrap::codec::nvenc_nominal_fps(),
+        scrap::codec::nvenc_vbv_frames(),
+    );
+    if scrap::codec::wan_encoder_profile() {
+        log::info!(
+            "wan encoder profile: {} internet viewer(s), baseline encoder (no virtual framerate, default VBV, refresh restarts)",
+            scrap::codec::wan_viewers()
+        );
+    }
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
@@ -824,6 +838,10 @@ fn run(vs: VideoService) -> ResultType<()> {
             )?
         }
     };
+    // An internet viewer joined or left while the encoder opened: it may have read either
+    // profile, so the loop restarts it on its first pass.
+    let mut wan_generation_seen = scrap::codec::wan_generation();
+    let mut wan_settings_unsure = wan_generation_seen != wan_generation_before;
     // Capture and encode run on this thread: keep it scheduled under CPU load. Only with a
     // hardware encoder; a software encode at MMCSS priority would take CPU from a game.
     #[cfg(windows)]
@@ -1140,6 +1158,25 @@ fn run(vs: VideoService) -> ResultType<()> {
         if Encoder::use_i444(&encoder_cfg) != use_i444 {
             log::info!("switch due to i444 changed");
             bail_switch!("i444");
+        }
+        // An internet viewer joined or left: restart when the encoder settings it opened with
+        // no longer hold (the options are only read when an encoder is created).
+        let wan_generation_now = scrap::codec::wan_generation();
+        if wan_generation_now != wan_generation_seen || wan_settings_unsure {
+            wan_generation_seen = wan_generation_now;
+            let settings = (
+                scrap::codec::nvenc_nominal_fps(),
+                scrap::codec::nvenc_vbv_frames(),
+            );
+            if wan_settings_unsure || settings != wan_encoder_settings {
+                log::info!(
+                    "switch due to wan encoder profile changed{}: {} internet viewer(s), nominal fps/vbv frames {wan_encoder_settings:?} -> {settings:?}",
+                    if wan_settings_unsure { " while the encoder opened" } else { "" },
+                    scrap::codec::wan_viewers()
+                );
+                bail_switch!("wan_profile");
+            }
+            wan_settings_unsure = false;
         }
         #[cfg(windows)]
         if let Some(at) = gdi_fallback_at {
@@ -2125,9 +2162,11 @@ fn encode_kept_frame(
     Ok((ids, info))
 }
 
-#[cfg(windows)]
-fn refresh_keyframe_enabled() -> bool {
+/// `enable-refresh-keyframe=Y`, unless the internet encoder profile is on (`wan-encoder-profile`):
+/// then a refresh restarts capture as in the 2026-11-17 baseline build.
+pub(crate) fn refresh_keyframe_enabled() -> bool {
     Config::get_option(base::config::keys::OPTION_ENABLE_REFRESH_KEYFRAME) == "Y"
+        && !scrap::codec::wan_encoder_profile()
 }
 
 #[cfg(windows)]

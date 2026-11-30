@@ -190,6 +190,36 @@ Gate for turning it on (roadmap M7): `kbps` / `set_kbps` about 1.0 at 60 fps und
 `LATENCY switch` on an fps change, text sharpness and `maxf` while typing and scrolling, Wi-Fi
 `wait` p95 compared with option 0, and `new encoder:` still showing the VRAM encoder.
 
+Internet viewers (host options, read by the server; the restore of the 2026-11-17 build
+rustdesk-final-win, 92179f2f3, for viewers on another network):
+
+- **`wan-encoder-profile`** (empty or `baseline`, default; `same` turns it off). While a remote
+  control or camera viewer whose address is not LAN, loopback or link-local is connected (relayed
+  sessions count by the peer's own address, the `TRANSPORT host … peer=` one), nvenc encoders
+  open as in that build: `nvenc-nominal-fps` and `nvenc-fps-from-send-rate` are ignored (no
+  virtual framerate), `nvenc-vbv-frames` is ignored (FFmpeg's default VBV, no static refine), and
+  `enable-refresh-keyframe` is ignored (a refresh restarts capture). LAN-only sessions keep the
+  configured options. A running stream restarts (`LATENCY switch reason=wan_profile`) when an
+  internet viewer joins or leaves and the nominal fps / VBV it opened with no longer hold, or
+  when one joined or left while its encoder was opening (the encoder may have read either).
+- **`wan-max-image-quality`** (default `100`, i.e. ratio 2.0; `0` = no cap). While an internet
+  viewer is connected, a custom image quality counts for at most this, divided by the number of
+  displays streamed. A tighter cap lowers the ratio at once; a viewer joining or a display
+  restarting never raises it (a ratio the delay control cut below the cap stays); the cap lifting when the internet viewer leaves applies like a quality change. Preset
+  qualities (Best, Balanced, Low) are not capped.
+- **`wan-max-fps`** (default `60`; `0` = no cap): while an internet viewer is connected the
+  stream runs at most this, also when the primary viewer rule (`enable-primary-viewer-rule=Y`)
+  does not count that viewer.
+
+| Line | Meaning |
+|---|---|
+| `WAN conn=N internet viewer: encoder profile baseline, K internet viewer(s)` | an internet viewer was authorized (before it subscribes) |
+| `WAN conn=N caps=Some(WanCaps { max_ratio: Some(2.0), max_fps: Some(60) })` | the caps it puts on the stream |
+| `WAN quality cap A -> B (D displays), ratio x -> y` | the capped quality changed (viewer or display count) |
+| `wan encoder profile: K internet viewer(s), baseline encoder …` | a capture loop starts with the profile on |
+| `switch due to wan encoder profile changed[ while the encoder opened]: …` | the restart above |
+| `WAN conn=N internet viewer left, K internet viewer(s)` | the viewer closed |
+
 Log lines (always, not gated by `enable-latency-log`; hwcodec lines carry `[UTIL]`, `[FFMPEG_VRAM_ENC]` or `[FFMPEG_RAM_ENC]`):
 
 | Line | Meaning |
