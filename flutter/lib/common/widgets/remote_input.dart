@@ -107,6 +107,7 @@ class _RawTouchGestureDetectorRegionState
   bool _dragScrolling = false;
   bool _holdDragScrolling = false; // ...and it arrives through the hold-drag callbacks
   int _dragScrollClassifiedTs = 0;
+  bool _holdDragPressed = false;
   Offset _doubleFinerTapPosition = Offset.zero;
 
   // For mouse mode, we need to block the events when the cursor is in a blocked area.
@@ -332,8 +333,11 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) {
       return;
     }
-    if (!handleTouch) {
+    final mobile = isWeb ? !isWebDesktop : isMobile;
+    if (mobile && !ffiModel.touchMode) {
       if (isSpecialHoldDragActive) return;
+      if (!inputModel.keyboardPerm || inputModel.isViewCamera) return;
+      _holdDragPressed = true;
       await inputModel.sendMouse('down', MouseButtons.left);
     }
   }
@@ -364,14 +368,13 @@ class _RawTouchGestureDetectorRegionState
     _endDragScroll();
   }
 
-  onHoldDragEnd(DragEndDetails d) async {
+  // Also the recogniser's cancel hook (see the factory below).
+  Future<void> onHoldDragEnd([DragEndDetails? details]) async {
     _endHoldDragScroll();
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (!handleTouch) {
-      await inputModel.sendMouse('up', MouseButtons.left);
-    }
+    // The recognizer also cancels rejected gestures that never started a drag.
+    if (!_holdDragPressed) return;
+    _holdDragPressed = false;
+    await inputModel.sendMouse('up', MouseButtons.left);
   }
 
   // Mobile touch mode, drag to scroll (see InputModel.dragScrollBy): a one-finger drag that
@@ -597,7 +600,6 @@ class _RawTouchGestureDetectorRegionState
     }
   }
 
-  get onHoldDragCancel => _endHoldDragScroll;
   get onThreeFingerVerticalDragUpdate => ffi.ffiModel.isPeerAndroid
       ? null
       : (d) {
@@ -645,7 +647,7 @@ class _RawTouchGestureDetectorRegionState
               (instance) => instance
                 ..onHoldDragStart = onHoldDragStart
                 ..onHoldDragUpdate = onHoldDragUpdate
-                ..onHoldDragCancel = onHoldDragCancel
+                ..onHoldDragCancel = onHoldDragEnd
                 ..onHoldDragEnd = onHoldDragEnd),
       DoubleFinerTapGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<DoubleFinerTapGestureRecognizer>(

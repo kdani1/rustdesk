@@ -826,6 +826,7 @@ fn start_session(peer: &str, tap: &Arc<Tap>, probe: Option<&Arc<Probe>>) -> Resu
         None,
         None,
         None,
+        "", // login_method (upstream 1.5.5): none, keep the stored one
     );
     let s = session.clone();
     let io = std::thread::Builder::new()

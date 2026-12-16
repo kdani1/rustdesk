@@ -55,4 +55,6 @@ object FFI {
     // such a session, -2 for a bad kind/button, -3 when the host has no relative mouse mode,
     // -4 in a view-only session (button ups are still sent).
     external fun sendQuestMouse(sid: String, kind: Int, a: Int, b: Int): Int
+    external fun setDocumentLogsEnabled(enabled: Boolean)
+    external fun setInputServiceOpen(open: Boolean)
 }

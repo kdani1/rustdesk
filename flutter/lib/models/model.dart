@@ -21,6 +21,7 @@ import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
+import 'package:flutter_hbb/models/shortcut_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/models/desktop_render_texture.dart';
@@ -373,6 +374,8 @@ class FfiModel with ChangeNotifier {
       }
       if (name == 'msgbox') {
         handleMsgBox(evt, sessionId, peerId);
+      } else if (name == 'close_connection') {
+        closeConnection(id: peerId);
       } else if (name == 'toast') {
         handleToast(evt, sessionId, peerId);
       } else if (name == 'set_multiple_windows_session') {
@@ -536,6 +539,11 @@ class FfiModel with ChangeNotifier {
         // The host's answer to a click: 0 unknown, 1 not a text field, 2 editable text field.
         parent.target?.inputModel.quest.onHostTextFocus
             ?.call(int.tryParse('${evt['state']}') ?? 0);
+      } else if (name == kShortcutEventName) {
+        final action = evt['action'];
+        if (action is String) {
+          parent.target?.shortcutModel.onTriggered(action);
+        }
       } else {
         debugPrint('Event is not handled in the fixed branch: $name');
       }
@@ -1001,9 +1009,10 @@ class FfiModel with ChangeNotifier {
       enter2FaDialog(sessionId, dialogManager);
     } else if (type == 'input-password') {
       enterPasswordDialog(sessionId, dialogManager);
-    } else if (type == 'terminal-admin-login') {
-      enterUserLoginDialog(
-          sessionId, dialogManager, 'terminal-admin-login-tip');
+    } else if (type == 'terminal-admin-login' ||
+        type == 'terminal-admin-login-request-approval') {
+      enterUserLoginDialog(sessionId, dialogManager, 'terminal-admin-login-tip',
+          waitForAccept: type == 'terminal-admin-login-request-approval');
     } else if (type == 'terminal-admin-login-password') {
       enterUserLoginAndPasswordDialog(
           sessionId, dialogManager, 'terminal-admin-login-tip');
@@ -1270,6 +1279,8 @@ class FfiModel with ChangeNotifier {
     }
 
     if (waitForFirstImage.isFalse) return;
+    // A second show under the same tag would orphan the first overlay: no dismiss can reach it.
+    clearWaitingForImage(dialogManager, sessionId);
     dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
           title: null,
@@ -1603,6 +1614,14 @@ class FfiModel with ChangeNotifier {
 
   checkDesktopKeyboardMode() async {
     if (isInputSourceFlutter) {
+      if (isWeb && !pi.isWayland) {
+        final mode = await bind.sessionGetKeyboardMode(sessionId: sessionId);
+        if (mode != null &&
+            bind.sessionIsKeyboardModeSupported(
+                sessionId: sessionId, mode: mode)) {
+          return;
+        }
+      }
       // Local side, flutter keyboard input source
       // Currently only map mode is supported, legacy mode is used for compatibility.
       for (final mode in [kKeyMapMode, kKeyLegacyMode]) {
@@ -5010,6 +5029,7 @@ class FFI {
   late final ElevationModel elevationModel; // session
   late final CmFileModel cmFileModel; // cm
   late final TextureModel textureModel; //session
+  late final ShortcutModel shortcutModel; // session
   late final Peers recentPeersModel; // global
   late final Peers favoritePeersModel; // global
   late final Peers lanPeersModel; // global
@@ -5039,6 +5059,7 @@ class FFI {
     elevationModel = ElevationModel(WeakReference(this));
     cmFileModel = CmFileModel(WeakReference(this));
     textureModel = TextureModel(WeakReference(this));
+    shortcutModel = ShortcutModel(WeakReference(this));
     recentPeersModel = Peers(
         name: PeersModelName.recent,
         loadEvent: LoadEvent.recent,
@@ -5080,6 +5101,7 @@ class FFI {
     // Android display panel: the main engine's cached peer data, which a desktop window
     // asks its tab window for.
     String? cachedPeerDataJson,
+    String loginMethod = '',
   }) {
     closed = false;
     if (isMobile) mobileReset();
@@ -5125,6 +5147,7 @@ class FFI {
         password: password ?? '',
         isSharedPassword: isSharedPassword ?? false,
         connToken: connToken,
+        loginMethod: loginMethod,
       );
     } else if (display != null) {
       if (displays == null) {
@@ -5373,6 +5396,7 @@ class FFI {
     imageModel.callbacksOnFirstImage.clear();
     // Not awaited: a display panel's engine may be going down with its channel.
     imageModel.closeSurface();
+    shortcutModel.clear();
     await imageModel.update(null);
     cursorModel.clear();
     ffiModel.clear();

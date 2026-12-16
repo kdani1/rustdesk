@@ -177,8 +177,7 @@ fn create_broadcast_sockets() -> BroadcastSockets {
     for interface in default_net::get_interfaces() {
         for ipv4 in &interface.ipv4 {
             ipv4s.push(ipv4.addr.clone());
-            // fork: borrowed, default-net 0.14 MacAddr is not Copy (upstream uses its netdev fork)
-            if let Some(mac) = &interface.mac_addr {
+            if let Some(mac) = interface.mac_addr {
                 broadcast
                     .local_macs
                     .entry(IpAddr::V4(ipv4.addr))

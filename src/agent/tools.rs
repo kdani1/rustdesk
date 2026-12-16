@@ -72,6 +72,7 @@ fn start_session(id: &str, conn_type: ConnType, args: Vec<String>) -> AgentSessi
         None,  // adapter_luid
         None,  // shared_password
         None,  // conn_token
+        "",    // login_method (upstream 1.5.5): none, keep the stored one
     );
 
     let s = session.clone();

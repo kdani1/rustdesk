@@ -1,5 +1,6 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -36,8 +37,83 @@ class GroupModel {
         loadEvent: LoadEvent.group);
   }
 
+  /// Fork: this build has the fork feed (src/fork_feed.rs), so without an account the
+  /// "Accessible devices" tab shows the owner's own device list.
+  bool? _forkFeedBuilt;
+  bool _forkFeedHandler = false;
+  bool get forkFeed {
+    _forkFeedBuilt ??=
+        bind.mainGetCommonSync(key: 'fork-feed-enabled') == 'true';
+    return _forkFeedBuilt! && !gFFI.userModel.isLogin;
+  }
+
+  Future<void> _pullForkFeed() async {
+    final status = bind.mainGetLocalOption(key: 'fork-feed-status');
+    final List<Peer> tmpPeers = [];
+    try {
+      final raw = bind.mainGetLocalOption(key: 'fork-feed-devices');
+      // Only an approved device (or one whose last refresh failed) shows the list.
+      if (raw.isNotEmpty &&
+          (status == 'approved' || status.startsWith('error'))) {
+        for (final d in (jsonDecode(raw) as List)) {
+          if (d is! Map || d['id'] is! String) continue;
+          final os = (d['os'] ?? '').toString().toLowerCase();
+          tmpPeers.add(Peer.fromJson({
+            'id': d['id'],
+            'hostname': d['name'] ?? '',
+            'platform': os == 'windows'
+                ? kPeerPlatformWindows
+                : os == 'android'
+                    ? kPeerPlatformAndroid
+                    : os == 'macos'
+                        ? kPeerPlatformMacOS
+                        : os == 'linux'
+                            ? kPeerPlatformLinux
+                            : '',
+          }));
+        }
+      }
+    } catch (e) {
+      debugPrint('fork feed devices: $e');
+    }
+    final oldOnlineIDs = peers.where((e) => e.online).map((e) => e.id).toList();
+    deviceGroups.clear();
+    users.clear();
+    peers.value = tmpPeers;
+    peers.where((e) => oldOnlineIDs.contains(e.id)).forEach((e) => e.online = true);
+    if (status == 'pending') {
+      final fp = bind.mainGetLocalOption(key: 'fork-feed-fingerprint');
+      final id = gFFI.serverModel.serverId.text.replaceAll(' ', '');
+      groupLoadError.value =
+          '${translate('fork-feed-pending-tip')} fork_feed.py approve $id $fp';
+    } else if (status.startsWith('error')) {
+      groupLoadError.value = '${translate('pull_group_failed_tip')}: $status';
+    } else {
+      groupLoadError.value = '';
+    }
+    _callbackPeerUpdate();
+    initialized = true;
+    platformFFI.tryHandle({'name': LoadEvent.group});
+  }
+
   Future<void> pull({force = true, quiet = false}) async {
     if (bind.isDisableGroupPanel()) return;
+    if (forkFeed) {
+      if (!_forkFeedHandler) {
+        _forkFeedHandler = true;
+        // Sent by the native side when a refresh has finished.
+        platformFFI.registerEventHandler('fork_feed_updated', 'group_model',
+            (Map<String, dynamic> evt) async {
+          await _pullForkFeed();
+          groupLoading.value = false;
+        });
+      }
+      groupLoading.value = !quiet && bind.mainGetLocalOption(key: 'fork-feed-status').isEmpty;
+      // Shows what is stored, then starts a background refresh (enroll, list, update check).
+      await _pullForkFeed();
+      if (force || !initialized) bind.mainGetSoftwareUpdateUrl();
+      return;
+    }
     if (!gFFI.userModel.isLogin || groupLoading.value) return;
     if (gFFI.userModel.networkError.isNotEmpty) return;
     if (!force && initialized) return;
@@ -349,6 +425,7 @@ class GroupModel {
     users.clear();
     peers.clear();
     selectedAccessibleItemName.value = '';
+    searchAccessibleItemNameText.value = '';
     await bind.mainClearGroup();
   }
 

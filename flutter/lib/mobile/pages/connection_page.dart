@@ -120,6 +120,19 @@ class _ConnectionPageState extends State<ConnectionPage> {
   /// UI for software update.
   /// If _updateUrl] is not empty, shows a button to update the software.
   Widget _buildUpdateUI(String updateUrl) {
+    // Fork feed: notice only, the APK is installed by the owner.
+    if (updateUrl.startsWith('fork-build:')) {
+      final parts = updateUrl.substring('fork-build:'.length).split(':');
+      return Container(
+          alignment: AlignmentDirectional.center,
+          width: double.infinity,
+          color: Colors.pinkAccent,
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          child: Text(
+              "${translate('fork-new-build-tip')} b${parts.isNotEmpty ? parts[0] : ''}${parts.length > 1 ? ' (${parts[1]})' : ''}",
+              style: const TextStyle(
+                  color: Colors.white, fontWeight: FontWeight.bold)));
+    }
     return updateUrl.isEmpty
         ? const SizedBox(height: 0)
         : InkWell(

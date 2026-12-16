@@ -37,6 +37,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import com.hjq.permissions.XXPermissions
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterView
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import kotlin.concurrent.thread
@@ -63,7 +64,8 @@ class MainActivity : FlutterActivity() {
         data class ExportFiles(
             val sources: List<File>,
             val rejected: Int,
-            val result: MethodChannel.Result
+            val result: MethodChannel.Result,
+            val documentLogs: Boolean = false
         ) : PendingPicker()
     }
 
@@ -73,6 +75,7 @@ class MainActivity : FlutterActivity() {
     )
 
     private var pendingPicker: PendingPicker? = null
+    private val documentPicker by lazy { DocumentPicker(this) }
 
     private var isAudioStart = false
     private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
@@ -130,6 +133,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (documentPicker.onResult(requestCode, resultCode, data)) return
         if (requestCode == REQ_IMPORT_FILES) {
             val pending = pendingPicker as? PendingPicker.ImportFiles ?: return
             pendingPicker = null
@@ -225,6 +229,14 @@ class MainActivity : FlutterActivity() {
                 } catch (e: Exception) {
                     Log.e(logTag, "Failed to export selected files", e)
                     failed += pending.sources.size - processed
+                }
+                if (pending.documentLogs) {
+                    try {
+                        exported += (application as MainApplication).documentStorage.logs.exportTo(treeUri)
+                    } catch (error: Exception) {
+                        Log.e(logTag, "Failed to export document logs", error)
+                        failed++
+                    }
                 }
                 runOnUiThread {
                     pending.result.success(mapOf("exported" to exported, "failed" to failed))
@@ -323,6 +335,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        documentPicker.close()
         Log.e(logTag, "onDestroy finishing=$isFinishing gameMode=${GameMode.active}")
         // Sends the owed off = true and lets go of the capture before any session closes.
         QuestGamepadCapture.release()
@@ -368,6 +381,7 @@ class MainActivity : FlutterActivity() {
 
     private fun initFlutterChannel(flutterMethodChannel: MethodChannel) {
         flutterMethodChannel.setMethodCallHandler { call, result ->
+            if (documentPicker.handle(call, result)) return@setMethodCallHandler
             // make sure result will be invoked, otherwise flutter will await forever
             when (call.method) {
                 "init_service" -> {
@@ -467,6 +481,18 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(true)
 
+                }
+                "get_scroll_factor" -> {
+                    // What Flutter's AndroidTouchProcessor multiplies AXIS_VSCROLL by, in dp,
+                    // which stays the same when the density changes under the running activity.
+                    result.success(
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            android.view.ViewConfiguration.get(this).scaledVerticalScrollFactor.toDouble() /
+                                resources.displayMetrics.density
+                        } else {
+                            null
+                        }
+                    )
                 }
                 "try_sync_clipboard" -> {
                     rdClipboardManager?.syncClipboard(true)
@@ -707,19 +733,22 @@ class MainActivity : FlutterActivity() {
                 }
                 EXPORT_FILES -> {
                     val paths = (call.arguments as? Map<*, *>)?.get("paths") as? List<*>
-                    if (paths.isNullOrEmpty()) {
+                    val documentLogs = (call.arguments as? Map<*, *>)?.get("documentLogs") == true
+                    if (paths == null || (paths.isEmpty() && !documentLogs)) {
                         result.error("invalid_source", "The selected files are outside app-scoped storage", null)
                     } else {
                         val sources = paths.mapNotNull {
                             (it as? String)?.let(::canonicalExportSource)
                         }
                         val rejected = paths.size - sources.size
-                        if (sources.isEmpty()) {
+                        if (sources.isEmpty() && (!documentLogs ||
+                            !(application as MainApplication).documentStorage.logs.hasPermission())) {
                             result.success(mapOf("exported" to 0, "failed" to rejected))
                         } else if (pendingPicker != null) {
                             result.error("picker_in_progress", "Another document picker is already open", null)
                         } else {
-                            pendingPicker = PendingPicker.ExportFiles(sources, rejected, result)
+                            pendingPicker = PendingPicker.ExportFiles(
+                                sources, rejected, result, documentLogs = documentLogs)
                             try {
                                 startActivityForResult(
                                     Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
@@ -1207,6 +1236,11 @@ class MainActivity : FlutterActivity() {
         if (QuestMouseCapture.onKey(event)) return true
         if (QuestGamepadCapture.onKey(event)) return true
         if (QuestInput.onKey(flutterMethodChannel, event)) return true
+        if (event.action == KeyEvent.ACTION_DOWN &&
+            KeyEvent.isModifierKey(event.keyCode) && currentFocus == null) {
+            // Android can drop modifier-first input when the native view has no focus.
+            findViewById<FlutterView>(FlutterActivity.FLUTTER_VIEW_ID)?.requestFocus()
+        }
         return super.dispatchKeyEvent(event)
     }
 

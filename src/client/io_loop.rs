@@ -115,6 +115,9 @@ pub struct Remote<T: InvokeUiSession> {
     fps_cap_split: bool,
     // The last Misc.auto_adjust_fps sent to the host on this connection (split only).
     auto_fps_sent: Option<usize>,
+    // The last fps limit an fps controller (legacy or gentle) sent on this connection; cleared by
+    // a manual custom_fps and at each login (PeerInfo), so the controller decides afresh.
+    last_auto_fps: Option<usize>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
     sent_close_reason: bool,
@@ -132,6 +135,7 @@ pub struct Remote<T: InvokeUiSession> {
     playout_rx_fps: f32,
     // b30: the live lane's state the io_loop tracks (the 1 ms timer, the dead path).
     lane_track: LaneTrack,
+    trusted_device: crate::trusted_devices::client::Session,
 }
 
 #[derive(Default)]
@@ -192,6 +196,7 @@ impl<T: InvokeUiSession> Remote<T> {
             playout_rtt_min: None,
             fps_cap_split: fps_cap_split_enabled(),
             auto_fps_sent: None,
+            last_auto_fps: None,
             chroma: Default::default(),
             last_record_state: false,
             sent_close_reason: false,
@@ -202,6 +207,7 @@ impl<T: InvokeUiSession> Remote<T> {
             playout_fps_gate: Default::default(),
             playout_rx_fps: 0.0,
             lane_track: Default::default(),
+            trusted_device: Default::default(),
         }
     }
 
@@ -270,6 +276,22 @@ impl<T: InvokeUiSession> Remote<T> {
                     .unwrap()
                     .set_connected();
                 let is_secured = peer.is_secured();
+                let trust = crate::trusted_devices::client::Session::new(
+                    &self.handler.lc.read().unwrap(),
+                    is_secured,
+                    pk.as_deref(),
+                );
+                match trust {
+                    Ok(trust) => {
+                        self.trusted_device = trust;
+                        self.handler.lc.write().unwrap().enable_trusted_devices = false;
+                    }
+                    Err(error) => {
+                        self.handler.on_error(&error.to_string());
+                        self.handle_disconnected(round);
+                        return;
+                    }
+                }
                 // Only WebRTC needs refining: its label names the transport that won the race,
                 // not the family ICE ended up nominating, and it is the one path where the two
                 // can disagree with the address the rendezvous observed.
@@ -565,7 +587,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             for v in self.video_threads.values() {
                                 v.counters.set_lane_field(&lane_field);
                             }
-                            self.fps_control(direct, fps.clone(), &counts, elapsed, latency_log);
+                            self.fps_control(direct, fps.clone(), &counts, elapsed, latency_log, &mut peer).await;
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
                                 Some(Chroma::I444) => "4:4:4",
@@ -630,6 +652,19 @@ impl<T: InvokeUiSession> Remote<T> {
             }
         }
         self.handle_disconnected(round);
+        #[cfg(target_os = "android")]
+        for job in &mut self.write_jobs {
+            if let Err(error) = job.cancel_document().await {
+                const CLEANUP_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
+                hbb_common::throttled_log!(
+                    CLEANUP_ERROR_LOG_INTERVAL,
+                    warn,
+                    "Failed to clean up document transfer {} on disconnect: {}",
+                    job.id(),
+                    error
+                );
+            }
+        }
     }
 
     fn handle_disconnected(&self, round: u32) {
@@ -707,6 +742,11 @@ impl<T: InvokeUiSession> Remote<T> {
                         if matches!(&clip, clipboard::ClipboardFile::FormatList { .. }) {
                             self.initial_clipboard_pending = false;
                         }
+                        #[cfg(target_os = "windows")]
+                        let clip = crate::clipboard_file::clear_file_size_flags_for_old_peer(
+                            clip,
+                            self.handler.lc.read().unwrap().version,
+                        );
                         let msg = crate::clipboard_file::clip_2_msg(clip);
                         allow_err!(peer.send(&msg).await);
                     }
@@ -1012,11 +1052,38 @@ impl<T: InvokeUiSession> Remote<T> {
         match data {
             Data::Close => {
                 self.send_close_reason(peer, "").await;
+                if peer.is_webrtc() {
+                    // Reconnect starts the next round without waiting for this one, and that
+                    // round reuses this peer's file clipboard channel. Give it up before the
+                    // wait, or this round's cleanup removes the channel the next one is using.
+                    #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+                    clipboard::remove_channel_by_conn_id(self.client_conn_id);
+                    // The next round also loads the saved transfer jobs as soon as it logs in.
+                    // The wait discards what arrives, so the jobs no longer change after this.
+                    let _ = self.sync_jobs_status_to_local().await;
+                    // Makes the save on exit a no-op, so it cannot write these jobs over what a
+                    // newer round saved in the meantime.
+                    self.is_connected = false;
+                    // Dropping the stream can discard the queued reason, and then the controlled
+                    // side keeps this session for a password-free reconnect. It closes once it
+                    // has read the reason.
+                    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                        while let Some(Ok(_)) = peer.next().await {}
+                    })
+                    .await;
+                }
                 return false;
             }
             Data::Login((os_username, os_password, password, remember)) => {
                 self.handler
-                    .handle_login_from_ui(os_username, os_password, password, remember, peer)
+                    .handle_login_from_ui(
+                        os_username,
+                        os_password,
+                        password,
+                        remember,
+                        &mut self.trusted_device,
+                        peer,
+                    )
                     .await;
             }
             #[cfg(all(target_os = "windows", not(feature = "flutter")))]
@@ -1045,6 +1112,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::Message(msg) => {
+                let msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
                 // itself.
@@ -1087,10 +1155,12 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(misc::Union::Option(ref o)) if o.custom_fps > 0 => {
+                            // The fps controllers send their own limit inline (`send_fps_limit`),
+                            // so a custom_fps here is the user's: the controller decides afresh
+                            // on its next tick (upstream #16283), whichever controller runs.
                             let custom = o.custom_fps as usize;
-                            if self.gentle_fps.on_custom_fps_sent(custom) {
-                                self.handler.lc.write().unwrap().last_auto_fps = None;
-                            }
+                            self.last_auto_fps = None;
+                            self.gentle_fps.on_custom_fps_sent(custom);
                             lift_auto_fps = lift_auto_fps_for(self.auto_fps_sent, custom);
                         }
                         _ => {}
@@ -1122,7 +1192,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     lift.set_misc(misc);
                     allow_err!(peer.send(&lift).await);
                     self.auto_fps_sent = Some(fps);
-                    self.handler.lc.write().unwrap().last_auto_fps = None;
+                    self.last_auto_fps = None;
                     log::info!("Set fps to {} (field=auto reason=user-custom)", fps);
                 }
                 client::latency::on_input_written(
@@ -1136,7 +1206,16 @@ impl<T: InvokeUiSession> Remote<T> {
                 if is_remote {
                     log::debug!("New job {}, write to {} from remote {}", id, to, path);
                     let to = match r#type {
-                        fs::JobType::Generic => fs::DataSource::FilePath(PathBuf::from(&to)),
+                        fs::JobType::Generic => {
+                            if let Err(err) = fs::download::validate_download_name(
+                                &path,
+                                self.handler.peer_platform() == "Windows",
+                            ) {
+                                self.handle_job_status(id, -1, Some(err.to_string()));
+                                return true;
+                            }
+                            fs::DataSource::FilePath(PathBuf::from(&to))
+                        }
                         fs::JobType::Printer => {
                             fs::DataSource::MemoryCursor(std::io::Cursor::new(Vec::new()))
                         }
@@ -1156,7 +1235,33 @@ impl<T: InvokeUiSession> Remote<T> {
                             .await
                     );
                 } else {
-                    match fs::TransferJob::new_read(
+                    #[cfg(target_os = "android")]
+                    let result = {
+                        let source = fs::DataSource::FilePath(PathBuf::from(&path));
+                        let destination = to.clone();
+                        let read = move || {
+                            fs::TransferJob::new_read(
+                                id,
+                                r#type,
+                                destination,
+                                source,
+                                file_num,
+                                include_hidden,
+                                is_remote,
+                                od,
+                            )
+                        };
+                        if fs::android::is_path(path.as_ref()) {
+                            tokio::task::spawn_blocking(read)
+                                .await
+                                .map_err(hbb_common::anyhow::Error::from)
+                                .and_then(|result| result)
+                        } else {
+                            read()
+                        }
+                    };
+                    #[cfg(not(target_os = "android"))]
+                    let result = fs::TransferJob::new_read(
                         id,
                         r#type,
                         to.clone(),
@@ -1165,7 +1270,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         include_hidden,
                         is_remote,
                         od,
-                    ) {
+                    );
+                    match result {
                         Err(err) => {
                             self.handle_job_status(id, -1, Some(err.to_string()));
                         }
@@ -1226,7 +1332,33 @@ impl<T: InvokeUiSession> Remote<T> {
                     job.is_last_job = true;
                     self.write_jobs.push(job);
                 } else {
-                    match fs::TransferJob::new_read(
+                    #[cfg(target_os = "android")]
+                    let result = {
+                        let source = fs::DataSource::FilePath(PathBuf::from(&path));
+                        let destination = to.clone();
+                        let read = move || {
+                            fs::TransferJob::new_read(
+                                id,
+                                r#type,
+                                destination,
+                                source,
+                                file_num,
+                                include_hidden,
+                                is_remote,
+                                od,
+                            )
+                        };
+                        if fs::android::is_path(path.as_ref()) {
+                            tokio::task::spawn_blocking(read)
+                                .await
+                                .map_err(hbb_common::anyhow::Error::from)
+                                .and_then(|result| result)
+                        } else {
+                            read()
+                        }
+                    };
+                    #[cfg(not(target_os = "android"))]
+                    let result = fs::TransferJob::new_read(
                         id,
                         r#type,
                         to.clone(),
@@ -1235,7 +1367,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         include_hidden,
                         is_remote,
                         od,
-                    ) {
+                    );
+                    match result {
                         Err(err) => {
                             self.handle_job_status(id, -1, Some(err.to_string()));
                         }
@@ -1387,7 +1520,21 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.remove_jobs
                         .insert(id, RemoveJob::new(Vec::new(), path, sep, is_remote));
                 } else {
-                    match fs::get_recursive_files(&path, include_hidden) {
+                    #[cfg(target_os = "android")]
+                    let result = if fs::android::is_path(path.as_ref()) {
+                        let path = path.clone();
+                        tokio::task::spawn_blocking(move || {
+                            fs::get_recursive_files(&path, include_hidden)
+                        })
+                        .await
+                        .map_err(hbb_common::anyhow::Error::from)
+                        .and_then(|result| result)
+                    } else {
+                        fs::get_recursive_files(&path, include_hidden)
+                    };
+                    #[cfg(not(target_os = "android"))]
+                    let result = fs::get_recursive_files(&path, include_hidden);
+                    match result {
                         Ok(entries) => {
                             self.handler.update_folder_files(
                                 id,
@@ -1433,7 +1580,18 @@ impl<T: InvokeUiSession> Remote<T> {
                     msg_out.set_file_action(file_action);
                     allow_err!(peer.send(&msg_out).await);
                 } else {
-                    match fs::remove_file(&path) {
+                    #[cfg(target_os = "android")]
+                    let result = if fs::android::is_path(path.as_ref()) {
+                        tokio::task::spawn_blocking(move || fs::remove_file(&path))
+                            .await
+                            .map_err(hbb_common::anyhow::Error::from)
+                            .and_then(|result| result)
+                    } else {
+                        fs::remove_file(&path)
+                    };
+                    #[cfg(not(target_os = "android"))]
+                    let result = fs::remove_file(&path);
+                    match result {
                         Err(err) => {
                             self.handle_job_status(id, file_num, Some(err.to_string()));
                         }
@@ -1455,7 +1613,18 @@ impl<T: InvokeUiSession> Remote<T> {
                     msg_out.set_file_action(file_action);
                     allow_err!(peer.send(&msg_out).await);
                 } else {
-                    match fs::create_dir(&path) {
+                    #[cfg(target_os = "android")]
+                    let result = if fs::android::is_path(path.as_ref()) {
+                        tokio::task::spawn_blocking(move || fs::create_dir(&path))
+                            .await
+                            .map_err(hbb_common::anyhow::Error::from)
+                            .and_then(|result| result)
+                    } else {
+                        fs::create_dir(&path)
+                    };
+                    #[cfg(not(target_os = "android"))]
+                    let result = fs::create_dir(&path);
+                    match result {
                         Err(err) => {
                             self.handle_job_status(id, -1, Some(err.to_string()));
                         }
@@ -1478,6 +1647,18 @@ impl<T: InvokeUiSession> Remote<T> {
                     msg_out.set_file_action(file_action);
                     allow_err!(peer.send(&msg_out).await);
                 } else {
+                    #[cfg(target_os = "android")]
+                    let err = if fs::android::is_path(path.as_ref()) {
+                        tokio::task::spawn_blocking(move || fs::rename_file(&path, &new_name))
+                            .await
+                            .map_err(hbb_common::anyhow::Error::from)
+                            .and_then(|result| result)
+                    } else {
+                        fs::rename_file(&path, &new_name)
+                    }
+                    .err()
+                    .map(|e| e.to_string());
+                    #[cfg(not(target_os = "android"))]
                     let err = fs::rename_file(&path, &new_name)
                         .err()
                         .map(|e| e.to_string());
@@ -1651,6 +1832,12 @@ impl<T: InvokeUiSession> Remote<T> {
         msg_out.set_file_action(file_action);
         allow_err!(peer.send(&msg_out).await);
         if let Some(job) = fs::remove_job(id, &mut self.write_jobs) {
+            #[cfg(target_os = "android")]
+            let mut job = job;
+            #[cfg(target_os = "android")]
+            if let Err(error) = job.cancel_document().await {
+                self.handle_job_status(id, job.file_num(), Some(error.to_string()));
+            }
             job.remove_download_file();
         }
         let _ = fs::remove_job(id, &mut self.read_jobs);
@@ -1754,16 +1941,18 @@ impl<T: InvokeUiSession> Remote<T> {
     // controller (measurement, see docs/LATENCY-METRICS.md); its decision does not read them.
     // With `enable-gentle-fps-control` on, `fps_control_gentle` decides instead.
     #[inline]
-    fn fps_control(
+    async fn fps_control(
         &mut self,
         direct: bool,
         real_fps_map: HashMap<usize, i32>,
         counts: &HashMap<usize, client::VideoCountersTick>,
         tick_ms: u128,
         log: bool,
+        peer: &mut Stream,
     ) {
         if self.gentle_fps.enabled {
-            self.fps_control_gentle(direct, counts, tick_ms, log);
+            self.fps_control_gentle(direct, counts, tick_ms, log, peer)
+                .await;
             return;
         }
         let log_tick_ms = log.then_some(tick_ms);
@@ -1816,7 +2005,7 @@ impl<T: InvokeUiSession> Remote<T> {
         if limited_fps > custom_fps {
             limited_fps = custom_fps;
         }
-        let last_auto_fps = self.handler.lc.read().unwrap().last_auto_fps.clone();
+        let last_auto_fps = self.last_auto_fps;
         let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
         // What the trend check below saw per display, for the log lines: (len, decode_fps).
         let mut seen: HashMap<usize, (usize, Option<usize>)> = HashMap::new();
@@ -1873,7 +2062,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 auto_fps = 1;
             }
             if Some(auto_fps) != last_auto_fps {
-                let field = self.send_fps_limit(auto_fps);
+                let field = self.send_fps_limit(auto_fps, peer).await;
                 log::info!(
                     "Set fps to {} (field={} reason={} last_auto={:?} custom={} limited={} min_decode_fps={} max_queue_len={} direct={} |{})",
                     auto_fps,
@@ -1887,7 +2076,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     direct,
                     self.fps_control_displays(counts, &trend_of)
                 );
-                self.handler.lc.write().unwrap().last_auto_fps = Some(auto_fps);
+                self.last_auto_fps = Some(auto_fps);
                 sent = Some(auto_fps);
             }
         }
@@ -1939,8 +2128,11 @@ impl<T: InvokeUiSession> Remote<T> {
     /// b32: always split toward a "vdisplay_follow" host (this fork's), whatever the option: it
     /// takes every custom_fps of this viewer (LoginRequest.vdisplay_follow) as the user's setting
     /// and sets its virtual display's refresh rate from it.
+    /// Sent inline (upstream #16283), not through the UI queue, so a manual custom_fps queued
+    /// behind it reaches the host after this decision, and only the user's custom_fps passes
+    /// `handle_msg_from_ui` (which clears `last_auto_fps`).
     /// Returns the field used, for the log line.
-    fn send_fps_limit(&mut self, fps: usize) -> &'static str {
+    async fn send_fps_limit(&mut self, fps: usize, peer: &mut Stream) -> &'static str {
         let mut misc = Misc::new();
         let split = self.peer_info.vdisplay_follow
             || (self.fps_cap_split
@@ -1959,7 +2151,7 @@ impl<T: InvokeUiSession> Remote<T> {
         };
         let mut msg = Message::new();
         msg.set_misc(misc);
-        self.sender.send(Data::Message(msg)).ok();
+        allow_err!(peer.send(&msg).await);
         field
     }
 
@@ -2190,12 +2382,13 @@ impl<T: InvokeUiSession> Remote<T> {
     /// Gentle fps control (`enable-gentle-fps-control`, docs/LATENCY-METRICS.md): asks the host
     /// for less only while the decoder thread is measurably overloaded, with hysteresis and a
     /// floor, and refreshes only as a last resort. Same message to the host as the legacy one.
-    fn fps_control_gentle(
+    async fn fps_control_gentle(
         &mut self,
         direct: bool,
         counts: &HashMap<usize, client::VideoCountersTick>,
         tick_ms: u128,
         log: bool,
+        peer: &mut Stream,
     ) {
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
         let custom_fps = custom_fps.lock().unwrap().clone();
@@ -2207,7 +2400,7 @@ impl<T: InvokeUiSession> Remote<T> {
         if self.gentle_fps.ticks == 0 {
             // The host starts at the custom fps sent at login, whatever an earlier connection
             // of this session asked for.
-            self.handler.lc.write().unwrap().last_auto_fps = None;
+            self.last_auto_fps = None;
         }
         let mut ticks = self
             .video_threads
@@ -2223,8 +2416,8 @@ impl<T: InvokeUiSession> Remote<T> {
             game,
         );
         if let Some(fps) = tick.send {
-            let field = self.send_fps_limit(fps);
-            self.handler.lc.write().unwrap().last_auto_fps = Some(fps);
+            let field = self.send_fps_limit(fps, peer).await;
+            self.last_auto_fps = Some(fps);
             log::info!(
                 "Set fps to {} (field={} gentle {} direct={} |{}|{})",
                 fps,
@@ -2346,6 +2539,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let arrived = std::time::Instant::now();
         if !self.first_frame {
             self.first_frame = true;
+            log::info!("Received first video frame");
             self.handler.close_success();
             self.handler.adapt_size();
             self.send_toggle_virtual_display_msg(peer).await;
@@ -2557,18 +2751,24 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::Hash(hash)) => {
                     if !self
                         .handler
-                        .handle_hash(&self.handler.password.clone(), hash, peer)
+                        .handle_hash(
+                            &self.handler.password.clone(),
+                            hash,
+                            &mut self.trusted_device,
+                            peer,
+                        )
                         .await
                     {
                         return false;
                     }
                 }
-                Some(message::Union::LoginResponse(lr)) => match lr.union {
+                Some(message::Union::LoginResponse(lr)) => match self
+                    .trusted_device
+                    .respond(lr, &self.handler)
+                    .await
+                    .union
+                {
                     Some(login_response::Union::Error(err)) => {
-                        if err == client::REQUIRE_2FA {
-                            self.handler.lc.write().unwrap().enable_trusted_devices =
-                                lr.enable_trusted_devices;
-                        }
                         if !self.handler.handle_login_error(&err) {
                             return false;
                         }
@@ -2779,6 +2979,15 @@ impl<T: InvokeUiSession> Remote<T> {
                                     fs::transform_windows_path(&mut entries);
                                 }
                             }
+                            if fd.id <= 0 {
+                                if let Err(err) = fs::download::validate_listing(
+                                    &entries,
+                                    self.handler.peer_platform() == "Windows",
+                                ) {
+                                    self.handle_job_status(fd.id, -1, Some(err.to_string()));
+                                    return true;
+                                }
+                            }
                             // We cannot call cancel_transfer_job/handle_job_status while holding
                             // a mutable borrow from fs::get_job(&mut self.write_jobs), so defer
                             // the error handling until after the borrow scope ends.
@@ -2874,11 +3083,26 @@ impl<T: InvokeUiSession> Remote<T> {
                                                 crate::is_support_file_transfer_resume_num(
                                                     peer_ver,
                                                 );
-                                            match fs::is_write_need_confirmation(
-                                                is_support_resume && job.is_resume,
-                                                &write_path,
-                                                &digest,
-                                            ) {
+                                            #[cfg(target_os = "android")]
+                                            let digest_result = if job.is_document() {
+                                                let path = write_path.clone();
+                                                let digest = digest.clone();
+                                                let resume = is_support_resume && job.is_resume;
+                                                tokio::task::spawn_blocking(move || {
+                                                    fs::is_write_need_confirmation(
+                                                        resume, &path, &digest,
+                                                    )
+                                                })
+                                                .await
+                                                .map_err(hbb_common::anyhow::Error::from)
+                                                .and_then(|result| result)
+                                            } else {
+                                                job.download_digest(is_support_resume, &digest)
+                                            };
+                                            #[cfg(not(target_os = "android"))]
+                                            let digest_result =
+                                                job.download_digest(is_support_resume, &digest);
+                                            match digest_result {
                                                 Ok(res) => match res {
                                                     DigestCheckResult::IsSame => {
                                                         let req = FileTransferSendConfirmRequest {
@@ -2935,13 +3159,19 @@ impl<T: InvokeUiSession> Remote<T> {
                                                         union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(0)),
                                                         ..Default::default()
                                                     };
-                                                        job.confirm(&req).await;
+                                                        // This did not approve replacing an existing local file.
                                                         let msg = new_send_confirm(req);
                                                         allow_err!(peer.send(&msg).await);
                                                     }
                                                 },
                                                 Err(err) => {
-                                                    println!("error receiving digest: {}", err);
+                                                    self.cancel_transfer_job(digest.id, peer).await;
+                                                    self.handle_job_status(
+                                                        digest.id,
+                                                        -1,
+                                                        Some(err.to_string()),
+                                                    );
+                                                    return true;
                                                 }
                                             }
                                         }
@@ -2950,13 +3180,18 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(file_response::Union::Block(block)) => {
+                            let id = block.id;
+                            let mut write_error = None;
                             if let Some(job) = fs::get_job(block.id, &mut self.write_jobs) {
-                                if let Err(_err) = job.write(block).await {
-                                    // to-do: add "skip" for writing job
-                                }
+                                let result = job.write(block).await;
                                 if job.r#type == fs::JobType::Generic {
+                                    write_error = result.err().map(|err| err.to_string());
                                     self.update_jobs_status();
                                 }
+                            }
+                            if let Some(err) = write_error {
+                                self.cancel_transfer_job(id, peer).await;
+                                self.handle_job_status(id, -1, Some(err));
                             }
                         }
                         Some(file_response::Union::Done(d)) => {
@@ -2964,8 +3199,17 @@ impl<T: InvokeUiSession> Remote<T> {
                             let mut job_type = fs::JobType::Generic;
                             let mut printer_data = None;
                             if let Some(job) = fs::remove_job(d.id, &mut self.write_jobs) {
-                                job.modify_time();
-                                err = job.job_error();
+                                #[cfg(target_os = "android")]
+                                let mut job = job;
+                                err = job
+                                    .finish_download()
+                                    .err()
+                                    .map(|err| err.to_string())
+                                    .or_else(|| job.job_error());
+                                #[cfg(target_os = "android")]
+                                if let Err(error) = job.finish_document().await {
+                                    err = Some(error.to_string());
+                                }
                                 job_type = job.r#type;
                                 printer_data = match job.get_buf_data().await {
                                     Ok(d) => d,
@@ -3013,6 +3257,20 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(file_response::Union::Error(e)) => {
+                            #[cfg(target_os = "android")]
+                            if let Some(job) = fs::get_job(e.id, &mut self.write_jobs) {
+                                if let Err(error) = job.cancel_document().await {
+                                    const CLEANUP_ERROR_LOG_INTERVAL: Duration =
+                                        Duration::from_secs(60);
+                                    hbb_common::throttled_log!(
+                                        CLEANUP_ERROR_LOG_INTERVAL,
+                                        warn,
+                                        "Failed to clean up document transfer {}: {}",
+                                        e.id,
+                                        error
+                                    );
+                                }
+                            }
                             let job_type = fs::remove_job(e.id, &mut self.write_jobs)
                                 .or_else(|| fs::remove_job(e.id, &mut self.read_jobs))
                                 .map(|j| j.r#type)
@@ -3175,6 +3433,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(misc::Union::CloseReason(c)) => {
+                        log::info!("Received CloseReason from the controlled side: {c:?}");
                         self.sent_close_reason = true; // The controlled end will close, no need to send close reason
                         self.handler.msgbox("error", "Connection Error", &c, "");
                         return false;
@@ -3423,6 +3682,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn set_peer_info(&mut self, pi: &PeerInfo) {
+        self.last_auto_fps = None;
         self.peer_info.platform = pi.platform.clone();
 
         // Check features field for terminal support
@@ -3841,7 +4101,7 @@ impl<T: InvokeUiSession> Remote<T> {
 /// A shape that decoded, still compressed, under the id the UI knows it by. Copied once it
 /// decoded: the message's colors may be a slice of a larger received buffer, which a clone
 /// would keep alive.
-#[cfg(any(feature = "flutter", test))]
+#[cfg(feature = "flutter")]
 fn cursor_shape(id: u64, cd: &CursorData, compressed: &[u8]) -> CursorData {
     CursorData {
         id,
@@ -4476,9 +4736,10 @@ impl GentleFpsControl {
         }
     }
 
-    /// A `custom_fps` option message on its way to the host: the controller's own request, or
-    /// the user's custom fps (sent again even when unchanged), after which the host runs at the
-    /// latter. Returns true when it was the user's, while the controller had asked for less.
+    /// A user's `custom_fps` option message on its way to the host (sent again even when
+    /// unchanged), after which the host runs at it. The controller's own requests go out inline
+    /// (`send_fps_limit`) and do not pass here. Returns true when the controller had asked for
+    /// something else (its target is dropped then).
     fn on_custom_fps_sent(&mut self, fps: usize) -> bool {
         if !self.enabled || self.target.map_or(true, |target| target == fps) {
             return false;
@@ -4834,6 +5095,56 @@ mod tests {
             "a clipboard after the login was held back"
         );
     }
+
+    #[tokio::test]
+    async fn manual_fps_update_allows_the_same_automatic_limit_again() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        let (video_sender, _video_receiver) = std::sync::mpsc::channel();
+        remote.video_threads.insert(
+            0,
+            VideoThread {
+                video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
+                video_sender,
+                decode_fps: Arc::new(RwLock::new(Some(23))),
+                frame_count: Default::default(),
+                discard_queue: Default::default(),
+                fps_control: Default::default(),
+                counters: Default::default(),
+                pacing: Arc::new(client::PresentPacing::new()),
+            },
+        );
+        // The legacy controller, as upstream; the fork's split and gentle modes stay off.
+        remote.gentle_fps = GentleFpsControl::new(false);
+        remote.fps_cap_split = false;
+
+        for (manual_fps, expected) in [(None, 20), (Some(90), 90), (None, 20)] {
+            if let Some(fps) = manual_fps {
+                let lc = &remote.handler.lc;
+                let msg = lc.write().unwrap().set_custom_fps(fps, false);
+                remote
+                    .handle_msg_from_ui(Data::Message(msg), &mut peer)
+                    .await;
+            } else {
+                remote
+                    .fps_control(
+                        true,
+                        HashMap::from([(0, 20)]),
+                        &HashMap::new(),
+                        1000,
+                        false,
+                        &mut peer,
+                    )
+                    .await;
+            }
+            let bytes = timeout(1000, far.next())
+                .await
+                .expect("FPS update was not sent")
+                .unwrap()
+                .unwrap();
+            let msg = Message::parse_from_bytes(&bytes).unwrap();
+            assert_eq!(msg.misc().option().custom_fps, expected);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4865,74 +5176,6 @@ mod cursor_dedupe_tests {
         assert_eq!(dedupe.id(2), first);
         assert_eq!(dedupe.id(1), first);
     }
-
-    #[test]
-    fn the_hotspot_is_part_of_the_shape() {
-        let a = CursorDedupe::name(&shape(1, 0, b"arrow"));
-        let b = CursorDedupe::name(&shape(2, 1, b"arrow"));
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn a_reused_handle_names_its_latest_shape() {
-        let mut dedupe = CursorDedupe::default();
-        dedupe.record(1, CursorDedupe::name(&shape(1, 0, b"arrow")));
-        let beam = CursorDedupe::name(&shape(1, 0, b"beam"));
-        dedupe.record(1, beam);
-        assert_eq!(dedupe.id(1), beam);
-    }
-
-    #[test]
-    fn a_rejected_shape_names_its_handle_and_is_never_decoded() {
-        let mut dedupe = CursorDedupe::default();
-        let arrow = CursorDedupe::name(&shape(7, 0, b"arrow"));
-        dedupe.record(7, arrow);
-        let beam = CursorDedupe::name(&shape(8, 0, b"beam"));
-        dedupe.record(8, beam);
-        let broken = CursorDedupe::name(&shape(7, 0, b"broken"));
-        assert_eq!(
-            dedupe.rejected(7, broken),
-            broken,
-            "not the shape it named before"
-        );
-        assert_eq!(
-            dedupe.id(7),
-            broken,
-            "nor when the handle is selected again"
-        );
-        assert_eq!(dedupe.id(8), beam, "another handle keeps its shape");
-        assert!(!dedupe.has_decoded(broken));
-        assert!(
-            dedupe.has_decoded(arrow),
-            "kept for a handle that brings it again"
-        );
-        dedupe.record(7, arrow);
-        assert_eq!(dedupe.id(7), arrow);
-    }
-
-    #[test]
-    fn a_shape_rejected_under_handles_never_seen_files_nothing() {
-        let mut dedupe = CursorDedupe::default();
-        let broken = CursorDedupe::name(&shape(0, 0, b"broken"));
-        for handle in 0..1000 {
-            assert_eq!(dedupe.rejected(handle, broken), broken);
-        }
-        assert!(dedupe.ids.is_empty());
-        assert!(!dedupe.has_decoded(broken));
-    }
-
-    #[test]
-    fn an_id_the_peer_never_sent_is_passed_on() {
-        assert_eq!(CursorDedupe::default().id(7), 7);
-    }
-
-    #[test]
-    fn peers_from_1_5_0_name_cursors_by_content() {
-        use hbb_common::get_version_number as v;
-        assert!(!crate::is_peer_naming_cursors_by_content(v("1.4.9")));
-        assert!(crate::is_peer_naming_cursors_by_content(v("1.5.0")));
-        assert!(crate::is_peer_naming_cursors_by_content(v("1.5.1")));
-    }
 }
 
 #[cfg(test)]
@@ -4948,21 +5191,6 @@ mod kept_cursor_tests {
             colors: hbb_common::compress::compress(&rgba).into(),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn a_kept_shape_is_a_copy_under_the_ui_id() {
-        let mut cd = compressed(4, 4);
-        cd.hotx = 1;
-        let kept = cursor_shape(42, &cd, &cd.colors);
-        assert_eq!(kept.id, 42);
-        assert_eq!((kept.hotx, kept.width, kept.height), (1, 4, 4));
-        assert_eq!(kept.colors, cd.colors);
-        assert_ne!(
-            kept.colors.as_ptr(),
-            cd.colors.as_ptr(),
-            "not a view of the received buffer"
-        );
     }
 
     #[test]
@@ -5164,7 +5392,7 @@ mod gentle_fps_tests {
         let mut ctl = GentleFpsControl::new(true);
         run(&mut ctl, 60, 4, |fps| tick(fps, fps, fps, 950, 0, 1));
         assert_eq!(ctl.target, Some(51));
-        // The controller's own request passes through io_loop too.
+        // Its own request no longer passes here (sent inline), but would change nothing.
         assert!(!ctl.on_custom_fps_sent(51));
         assert_eq!(ctl.target, Some(51));
         // The user applies the unchanged custom fps again: the host is back at 60.

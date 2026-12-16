@@ -127,6 +127,8 @@ macro_rules! bail_switch {
     }};
 }
 
+mod static_refresh;
+
 #[cfg(windows)]
 const DXGI_RECOVERY_LIMIT: usize = 3;
 #[cfg(windows)]
@@ -1158,6 +1160,10 @@ fn run(vs: VideoService) -> ResultType<()> {
             bail!(e);
         }
     }
+    #[cfg(windows)]
+    if vs.source.is_monitor() {
+        announce_privacy_mode_display(&sp, display_idx, &c)?;
+    }
     {
         let mut qos = VIDEO_QOS.lock().unwrap();
         qos.store_bitrate_at(encoder.bitrate(), quality);
@@ -1251,9 +1257,25 @@ fn run(vs: VideoService) -> ResultType<()> {
     let repeat_encode_max = 10;
     let mut encode_fail_counter = 0;
     let mut first_frame = true;
+    // Set once the encoder emits its first packet; until then it may legitimately return nothing.
+    let mut encoder_warmed_up = false;
     // The encoder's size (the recorder and kept frames); below the display's with stream scaling.
     let capture_width = encoder_size.0 as usize;
     let capture_height = encoder_size.1 as usize;
+    let mut static_refresh = static_refresh::StaticRefresh::new(
+        vs.source,
+        codec_format,
+        &encoder_cfg,
+        &sp,
+        &recorder,
+        display_idx,
+        capture_width,
+        capture_height,
+    );
+    // Upstream's static refresh (re-encodes of the last image on a static screen) is off with
+    // `enable-static-refine=N`, as the fork's own static refine is.
+    let static_refresh_on =
+        Config::get_option(base::config::keys::OPTION_ENABLE_STATIC_REFINE) != "N";
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
     let mut latency_stats =
         super::latency_stats::LatencyStats::new(vs.source, display_idx, encoder.bitrate());
@@ -1454,7 +1476,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                 }
             }
         }
-        if sp.is_option_true(OPTION_REFRESH) {
+        // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
+        // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
+        // one that never does is still switched away from by max_fail_times in handle_one_frame.
+        if sp.is_option_true(OPTION_REFRESH)
+            && refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free())
+        {
             #[cfg(windows)]
             let keyframe = refresh_keyframe_enabled();
             #[cfg(not(windows))]
@@ -1859,7 +1886,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                     }
 
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
-                    let (send_conn_ids, _encoded) = handle_one_frame(
+                    static_refresh.on_frame(&frame);
+                    let (result, _encoded) = handle_one_frame(
                         display_idx,
                         &sp,
                         frame,
@@ -1868,11 +1896,14 @@ fn run(vs: VideoService) -> ResultType<()> {
                         recorder.clone(),
                         &mut encode_fail_counter,
                         &mut first_frame,
+                        &mut encoder_warmed_up,
                         capture_width,
                         capture_height,
                         &mut latency_stats,
                         &mut rfi,
                     )?;
+                    static_refresh.on_frame_encoded(&result);
+                    let send_conn_ids = result.send_conn_ids;
                     #[cfg(windows)]
                     if let Some(encoded) = _encoded {
                         static_refine.on_frame(encoded);
@@ -2080,7 +2111,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
-                        let (send_conn_ids, _) = handle_one_frame(
+                        let send_conn_ids = handle_one_frame(
                             display_idx,
                             &sp,
                             EncodeInput::YUV(&yuv),
@@ -2089,13 +2120,49 @@ fn run(vs: VideoService) -> ResultType<()> {
                             recorder.clone(),
                             &mut encode_fail_counter,
                             &mut first_frame,
+                            &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
                             &mut latency_stats,
                             &mut rfi,
-                        )?;
+                        )?
+                        .0
+                        .send_conn_ids;
+                        static_refresh.on_encoded(!send_conn_ids.is_empty());
                         frame_controller.set_send(now, send_conn_ids);
                         send_counter += 1;
+                    }
+                }
+                // Upstream's static refresh encodes outside the fork's frame bookkeeping (forced
+                // key frames, RFI recovery points, latency stats): on Windows it waits while a key
+                // frame or a recovery frame is pending, leaves an encoder with the fork's own
+                // static refine (M14, small VBV) to that, and a kept-image encode above (they
+                // clear `wait_sample`) restarts its interval.
+                #[cfg(windows)]
+                if !wait_sample {
+                    static_refresh.on_encoded(false);
+                }
+                #[cfg(windows)]
+                let static_refresh_ok = static_refresh_on
+                    && !key_refresh.pending()
+                    && !rfi.pending()
+                    && !encoder.small_vbv();
+                #[cfg(not(windows))]
+                let static_refresh_ok = static_refresh_on;
+                if static_refresh_ok {
+                    let sent_before = !frame_controller.send_conn_ids.is_empty();
+                    static_refresh.try_encode(
+                        &yuv,
+                        spf,
+                        quality,
+                        now,
+                        ms,
+                        &mut encoder,
+                        &mut frame_controller,
+                    )?;
+                    // `wait` is sampled for captured frames only.
+                    if !sent_before && !frame_controller.send_conn_ids.is_empty() {
+                        wait_sample = false;
                     }
                 }
             }
@@ -2737,6 +2804,48 @@ fn check_privacy_mode_changed(
     Ok(())
 }
 
+// Privacy mode 2 can switch to the virtual display between two runs of this service: one run
+// exits before the switch, the next starts on the new display with the new privacy id, and no
+// check sees a change. Announce the display whenever capture starts in privacy mode 2.
+#[cfg(windows)]
+fn announce_privacy_mode_display(
+    sp: &GenericService,
+    display_idx: usize,
+    ci: &CapturerInfo,
+) -> ResultType<()> {
+    if ci.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+        || !is_current_privacy_mode_impl(crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY)
+    {
+        return Ok(());
+    }
+    crate::display_service::check_displays_changed().ok();
+    // `make_display_changed_msg` falls back to `display_idx`'s info; resolved here, so the
+    // stream-size note below records the display the message describes.
+    let display = display_service::get_display_info(ci.current)
+        .or_else(|| display_service::get_display_info(display_idx));
+    let Some(msg_out) =
+        make_display_changed_msg(display_idx, display.clone(), VideoSource::Monitor)
+    else {
+        return Ok(());
+    };
+    let msg_out = Arc::new(msg_out);
+    sp.send_shared(msg_out.clone());
+    // What the viewers were told (stream size), as for every SwitchDisplay of this service.
+    if let Some(display) = &display {
+        super::stream_size::note_switch_display(VideoSource::Monitor, display_idx, display);
+    }
+    sp.snapshot(move |sps| {
+        sps.send_shared(msg_out.clone());
+        Ok(())
+    })
+}
+
+#[inline]
+fn refresh_allowed(unfed: bool, warmed_up: bool, latency_free: bool) -> bool {
+    // Only VideoToolbox has been seen to need this; other platforms keep refreshing as before.
+    !cfg!(target_os = "macos") || unfed || warmed_up || latency_free
+}
+
 #[inline]
 fn handle_one_frame(
     display: usize,
@@ -2747,15 +2856,17 @@ fn handle_one_frame(
     recorder: Arc<Mutex<Option<Recorder>>>,
     encode_fail_counter: &mut usize,
     first_frame: &mut bool,
+    encoder_warmed_up: &mut bool,
     width: usize,
     height: usize,
     latency_stats: &mut super::latency_stats::LatencyStats,
     rfi: &mut RfiPending,
-) -> ResultType<(HashSet<i32>, Option<Encoded>)> {
+) -> ResultType<(static_refresh::FrameEncodeResult, Option<Encoded>)> {
     check_new_subscriber(sp)?;
 
     let mut send_conn_ids: HashSet<i32> = Default::default();
     let mut encoded = None;
+    let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
     let result = encoder.encode_to_message(frame, ms);
@@ -2770,6 +2881,7 @@ fn handle_one_frame(
     match result {
         Ok(vf) => {
             *encode_fail_counter = 0;
+            *encoder_warmed_up = true;
             let recovery = rfi.take(encoder);
             let (ids, info) = send_encoded(
                 display,
@@ -2786,6 +2898,7 @@ fn handle_one_frame(
             encoded = Some(info);
         }
         Err(e) => {
+            vpx_no_output = e.is::<scrap::VpxNoOutput>();
             *encode_fail_counter += 1;
             // Encoding errors are not frequent except on Android
             if !cfg!(target_os = "android") {
@@ -2816,7 +2929,13 @@ fn handle_one_frame(
             }
         }
     }
-    Ok((send_conn_ids, encoded))
+    Ok((
+        static_refresh::FrameEncodeResult {
+            send_conn_ids,
+            vpx_no_output,
+        },
+        encoded,
+    ))
 }
 
 fn check_new_subscriber(sp: &GenericService) -> ResultType<()> {
@@ -3325,6 +3444,19 @@ mod tests {
         assert!(!r.settled(true, t1));
         assert!(!r.settled(false, t1 + ms(1)));
         assert!(r.settled(false, t1 + ms(1) + RFI_RESTORE_SETTLE));
+    }
+
+    #[test]
+    fn refresh_waits_for_hw_encoder_warmup() {
+        // Deferred on macOS only; everywhere else a refresh is always allowed.
+        assert_eq!(
+            refresh_allowed(false, false, false),
+            !cfg!(target_os = "macos")
+        );
+        assert!(refresh_allowed(false, true, false));
+        assert!(refresh_allowed(false, false, true));
+        // Nothing fed yet: no warm-up to lose, and a refresh can restart a stalled capturer.
+        assert!(refresh_allowed(true, false, false));
     }
 }
 

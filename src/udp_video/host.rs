@@ -3472,12 +3472,13 @@ fn silence_limit(active: u32, timeout: Duration) -> Duration {
 }
 
 /// b30 `u`: `key_refresh::first_of_episode` (the capture loop's episode bookkeeping).
-#[cfg(not(target_os = "ios"))]
+#[cfg(windows)]
 fn episode_first(display: usize, now: Instant) -> bool {
     crate::server::video_qos::first_of_episode(display, now)
 }
 
-#[cfg(target_os = "ios")]
+/// key_refresh is Windows-only (server.rs), so other hosts never merge a lane key into an episode.
+#[cfg(not(windows))]
 fn episode_first(_display: usize, _now: Instant) -> bool {
     false
 }

@@ -18,14 +18,18 @@ use hbb_common::{
     bytes::Bytes,
     log, ResultType,
 };
+pub use hwcodec::common::Driver;
 use hwcodec::{
-    common::{DataFormat, Driver, MAX_GOP},
+    common::{DataFormat, MAX_GOP},
     vram::{
         decode::{self, DecodeFrame, Decoder},
         encode::{self, EncodeFrame, Encoder},
         Available, DecodeContext, DynamicContext, EncodeContext, FeatureContext,
     },
 };
+
+#[cfg(test)]
+mod repeat_tests;
 
 // https://www.reddit.com/r/buildapc/comments/d2m4ny/two_graphics_cards_two_monitors/
 // https://www.reddit.com/r/techsupport/comments/t2v9u6/dual_monitor_setup_with_dual_gpu/
@@ -256,7 +260,15 @@ impl EncoderApi for VRamEncoder {
         frame: EncodeInput,
         ms: i64,
     ) -> ResultType<base::message_proto::VideoFrame> {
-        let (texture, rotation) = frame.texture()?;
+        #[cfg(all(windows, feature = "vram"))]
+        let repeated = matches!(&frame, EncodeInput::Repeat);
+        #[cfg(not(all(windows, feature = "vram")))]
+        let repeated = false;
+        let (texture, rotation) = if repeated {
+            (std::ptr::null_mut(), 0)
+        } else {
+            frame.texture()?
+        };
         if rotation != 0 {
             // to-do: support rotation
             // Both the encoder and display(w,h) information need to be changed.
@@ -264,10 +276,12 @@ impl EncoderApi for VRamEncoder {
         }
         let mut vf = VideoFrame::new();
         let mut frames = Vec::new();
-        for frame in self
-            .encode(texture, ms)
-            .with_context(|| "Failed to encode")?
-        {
+        let result = if repeated {
+            self.encode_repeat(ms)
+        } else {
+            self.encode(texture, ms)
+        };
+        for frame in result.with_context(|| "Failed to encode")? {
             // 2: a recovery point after `invalidate_refs` (M22), sent as a P frame.
             self.recovery |= frame.key == 2;
             frames.push(EncodedVideoFrame {
@@ -278,29 +292,36 @@ impl EncoderApi for VRamEncoder {
                 ..Default::default()
             });
         }
+        if repeated && frames.is_empty() {
+            return Ok(vf);
+        }
         if frames.len() > 0 {
             // This kind of problem is occurred after a period of time when using the AMD SDK,
-            // the encoding length is fixed at about 40, and the picture is still
+            // the encoding length is fixed at about 40, and the picture is still.
+            // Fork: hwcodec still has the AMF SDK driver, so the check stays; a static repeat
+            // keeps the detection state as it is.
             const MIN_BAD_LEN: usize = 100;
             const MAX_BAD_COUNTER: usize = 30;
-            let this_frame_len = frames[0].data.len();
-            if self.ctx.f.driver == Driver::AMF
-                && this_frame_len < MIN_BAD_LEN
-                && this_frame_len == self.last_frame_len
-            {
-                self.same_bad_len_counter += 1;
-                if self.same_bad_len_counter >= MAX_BAD_COUNTER {
-                    log::info!(
-                        "{} times encoding len is {}, switch",
-                        self.same_bad_len_counter,
-                        self.last_frame_len
-                    );
-                    bail!(crate::codec::ENCODE_NEED_SWITCH);
+            if !repeated {
+                let this_frame_len = frames[0].data.len();
+                if self.ctx.f.driver == Driver::AMF
+                    && this_frame_len < MIN_BAD_LEN
+                    && this_frame_len == self.last_frame_len
+                {
+                    self.same_bad_len_counter += 1;
+                    if self.same_bad_len_counter >= MAX_BAD_COUNTER {
+                        log::info!(
+                            "{} times encoding len is {}, switch",
+                            self.same_bad_len_counter,
+                            self.last_frame_len
+                        );
+                        bail!(crate::codec::ENCODE_NEED_SWITCH);
+                    }
+                } else {
+                    self.same_bad_len_counter = 0;
                 }
-            } else {
-                self.same_bad_len_counter = 0;
+                self.last_frame_len = this_frame_len;
             }
-            self.last_frame_len = this_frame_len;
             let frames = EncodedVideoFrames {
                 frames: frames.into(),
                 ..Default::default()
@@ -641,6 +662,8 @@ impl VRamEncoder {
         true
     }
 
+    // Upstream returns a `Drain` here; the fork keeps an owned Vec: the caller's loop also
+    // updates `recovery` and reads `gdr_mark()`, which a borrow of the encoder would forbid.
     pub fn encode(&mut self, texture: *mut c_void, ms: i64) -> ResultType<Vec<EncodeFrame>> {
         let nv_started = (self.ctx.f.driver == Driver::NV).then(std::time::Instant::now);
         let result = self.encoder.encode(texture, ms);
@@ -648,12 +671,24 @@ impl VRamEncoder {
             self.hw_encode_us = Some(t.elapsed().as_micros().min(u32::MAX as u128) as u32);
         }
         match result {
-            Ok(v) => {
-                let mut data = Vec::<EncodeFrame>::new();
-                data.append(v);
-                Ok(data)
-            }
-            Err(code) => Err(anyhow!("hwcodec encode produced no packet, code: {code}")),
+            Ok(v) => Ok(v.drain(..).collect()),
+            Err(code) => Err(anyhow!("VRAM encode failed: {}", code)),
+        }
+    }
+
+    // Upstream's static refresh (`EncodeInput::Repeat`): the last input encoded again. Upstream
+    // hwcodec calls it `encode_repeat`; the fork's hwcodec has the same entry point as
+    // `encode_last` (FFmpeg driver, and the NV SDK driver opened with RFI; AMF/MFX and the NV
+    // SDK driver without RFI return an error, which the static refresh tolerates).
+    fn encode_repeat(&mut self, ms: i64) -> ResultType<Vec<EncodeFrame>> {
+        let nv_started = (self.ctx.f.driver == Driver::NV).then(std::time::Instant::now);
+        let result = self.encoder.encode_last(ms);
+        if let Some(t) = nv_started {
+            self.hw_encode_us = Some(t.elapsed().as_micros().min(u32::MAX as u128) as u32);
+        }
+        match result {
+            Ok(v) => Ok(v.drain(..).collect()),
+            Err(code) => Err(anyhow!("VRAM repeat encode failed: {}", code)),
         }
     }
 

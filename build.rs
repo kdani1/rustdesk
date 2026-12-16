@@ -2,7 +2,12 @@
 fn build_windows() {
     let file = "src/platform/windows.cc";
     let file2 = "src/platform/windows_delete_test_cert.cc";
-    cc::Build::new().file(file).file(file2).compile("windows");
+    let mut build = cc::Build::new();
+    if !cfg!(feature = "flutter") {
+        build.cpp(true).std("c++17").define("RUSTDESK_SCITER", None);
+        println!("cargo:rerun-if-changed=flutter/windows/runner/service_control.h");
+    }
+    build.file(file).file(file2).compile("windows");
     println!("cargo:rustc-link-lib=WtsApi32");
     println!("cargo:rerun-if-changed={}", file);
     println!("cargo:rerun-if-changed={}", file2);
@@ -93,7 +98,16 @@ fn install_android_deps() {
 /// build without it would silently move that machine to the public RustDesk servers.
 /// `ALLOW_BUILD_WITHOUT_SERVER=1` builds one anyway.
 fn require_build_time_server() {
-    for var in ["RENDEZVOUS_SERVER", "RS_PUB_KEY", "RELAY_SERVER", "ALLOW_BUILD_WITHOUT_SERVER"] {
+    for var in [
+        "RENDEZVOUS_SERVER",
+        "RS_PUB_KEY",
+        "RELAY_SERVER",
+        "ALLOW_BUILD_WITHOUT_SERVER",
+        // src/fork_feed.rs
+        "FORK_FEED_URL",
+        "FORK_FEED_CERT_B64",
+        "FORK_BUILD",
+    ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
     let set = |var: &str| std::env::var(var).map_or(false, |v| !v.trim().is_empty());
@@ -102,6 +116,15 @@ fn require_build_time_server() {
         && std::env::var("ALLOW_BUILD_WITHOUT_SERVER").as_deref() != Ok("1")
     {
         panic!("release build without RENDEZVOUS_SERVER/RS_PUB_KEY: use the build wrapper that reads server-build.env, or set ALLOW_BUILD_WITHOUT_SERVER=1");
+    }
+    // src/fork_feed.rs: a feed build must know its own number, or it could never be offered the
+    // right update (and the UI could not tell which build it is).
+    if std::env::var("PROFILE").as_deref() == Ok("release") && set("FORK_FEED_URL") {
+        let build = std::env::var("FORK_BUILD").unwrap_or_default();
+        let n: u32 = build.trim().trim_start_matches(['b', 'B']).parse().unwrap_or(0);
+        if n == 0 {
+            panic!("FORK_FEED_URL is set but FORK_BUILD ({build:?}) is not a build number such as 40 or b40");
+        }
     }
 }
 
