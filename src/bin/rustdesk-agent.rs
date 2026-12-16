@@ -10,6 +10,9 @@
 // console because the MCP transport is newline-delimited JSON-RPC over
 // stdin/stdout. Do NOT rename the executable to anything containing `host=` or
 // `--`; core's custom-server parsing keys off the exe name.
+//
+// `rustdesk-agent view --peer <id> --dur <s> [...]` runs the harness Tier R measuring viewer
+// instead of MCP (dispatched in `agent::run`; usage in src/agent/view.rs).
 
 fn main() {
     #[cfg(all(

@@ -28,7 +28,7 @@
 //! mode" and "Host: fast bitrate adaptation live".
 
 use base::{config::keys, message_proto::Message};
-use hbb_common::{config::Config, log};
+use hbb_common::log;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -145,6 +145,321 @@ const FB_LOSS_SPACING_US: u64 = 1_000_000;
 /// The viewer's arrival-to-shown delay this large while the network queue is under `T_lo`: the
 /// viewer (decode, present) is the limit, not the network; no cut.
 const FB_RECEIVER_MS: f64 = 100.0;
+/// b26, internet viewer: a delay cut is 0.85 x min(applied, delivered), at most -15 % of the
+/// applied rate, at most one per 3 s.
+const INTERNET_CUT_STEP: f64 = 0.85;
+const INTERNET_CUT_SPACING_US: u64 = 3_000_000;
+/// b26: app-limited and sending under this share of the applied rate: no delay cut, no `C`.
+const INTERNET_APP_SHARE: f64 = 0.7;
+/// b27: internet `T_hi` is learned from NORMAL samples as on LAN, clamped to 30..60 ms; `T_lo`
+/// is `T_hi` / 1.5 (a jittery cellular path never has its p90 under a third of it). b26 learned
+/// from all samples and followed its own queue to 120 ms.
+const INTERNET_T_HI_GAIN: f64 = 1.5;
+const INTERNET_T_HI_MIN_MS: f64 = 30.0;
+// b26c: 60, not 120: a 100-120 ms standing queue was tolerated as "radio jitter" (conn=1241,
+// q p95 120-390 ms for 90 s, felt as lag).
+const INTERNET_T_HI_MAX_MS: f64 = 60.0;
+/// b26: OVERUSE needs the queue above `T_hi` this long (radio retransmit spikes are shorter).
+const INTERNET_OVERUSE_WINDOW_US: u64 = 200_000;
+/// b26: x1.08/s up to the ceiling after this long without OVERUSE, also app-limited.
+const INTERNET_INCREASE_AFTER_US: u64 = 3_000_000;
+/// b26: a learned `C` is forgotten after this long.
+const INTERNET_C_EXPIRE_US: u64 = 10_000_000;
+/// b26c, internet viewer: the latency guard. The median queue over the last second above this
+/// (at least `INTERNET_GUARD_MIN_SAMPLES` samples spanning `INTERNET_GUARD_SPAN_US`) cuts by
+/// `INTERNET_GUARD_STEP` of the applied rate, whatever the content or the 3 s spacing, at most
+/// once per `INTERNET_GUARD_SPACING_US`.
+const INTERNET_GUARD_Q_MS: f64 = 60.0;
+const INTERNET_GUARD_WINDOW_US: u64 = 1_000_000;
+const INTERNET_GUARD_SPAN_US: u64 = 800_000;
+const INTERNET_GUARD_MIN_SAMPLES: usize = 5;
+const INTERNET_GUARD_STEP: f64 = 0.78;
+const INTERNET_GUARD_SPACING_US: u64 = 1_000_000;
+/// b26c: internet recovery x1.04/s (was x1.08/s), and none while the median queue over the last
+/// second is above this.
+const INTERNET_MULT_INCREASE_PER_S: f64 = 1.04;
+const INTERNET_INCREASE_Q_MAX_MS: f64 = 35.0;
+/// b26c review: the no-increase limit follows the path's own jitter floor (0.8 x the learned
+/// p95, at least `INTERNET_INCREASE_Q_MAX_MS`) up to this.
+const INTERNET_INCREASE_Q_CAP_MS: f64 = 50.0;
+/// b26c review: at most this many guard cuts per queue episode (0.78^3 is about 0.47); the
+/// episode ends once the median is back under the no-increase limit. Later the b26 rule.
+const INTERNET_GUARD_MAX_CUTS: u8 = 3;
+
+/// Harness seam (host option `video-fast-tune`, a `k=v;...` list with the lower-case names
+/// below; empty: every default): the estimator's tunables, LAN set (`T_HI_*`, `BETA`,
+/// `OVERUSE_STEP`, `MULT_INCREASE_PER_S`) and internet set. `Default` is the constants above;
+/// the product never sets the option.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FastTune {
+    /// `T_HI_INIT_MS`.
+    pub t_hi_init_ms: f64,
+    /// `T_HI_MIN_MS`.
+    pub t_hi_min_ms: f64,
+    /// `T_HI_MAX_MS`.
+    pub t_hi_max_ms: f64,
+    /// `T_HI_GAIN`.
+    pub t_hi_gain: f64,
+    /// `BETA`.
+    pub beta: f64,
+    /// `OVERUSE_STEP`.
+    pub overuse_step: f64,
+    /// `MULT_INCREASE_PER_S`.
+    pub mult_increase_per_s: f64,
+    /// `INTERNET_T_HI_MIN_MS`.
+    pub internet_t_hi_min_ms: f64,
+    /// `INTERNET_T_HI_MAX_MS`.
+    pub internet_t_hi_max_ms: f64,
+    /// `INTERNET_T_HI_GAIN`.
+    pub internet_t_hi_gain: f64,
+    /// `INTERNET_CUT_STEP`.
+    pub internet_cut_step: f64,
+    /// `INTERNET_CUT_SPACING_US`.
+    pub internet_cut_spacing_us: u64,
+    /// `INTERNET_GUARD_Q_MS`.
+    pub internet_guard_q_ms: f64,
+    /// `INTERNET_GUARD_STEP`.
+    pub internet_guard_step: f64,
+    /// `INTERNET_GUARD_MAX_CUTS`.
+    pub internet_guard_max_cuts: u8,
+    /// `INTERNET_MULT_INCREASE_PER_S`.
+    pub internet_mult_increase_per_s: f64,
+    /// `INTERNET_INCREASE_Q_MAX_MS`.
+    pub internet_increase_q_max_ms: f64,
+    /// `INTERNET_INCREASE_Q_CAP_MS`.
+    pub internet_increase_q_cap_ms: f64,
+    /// `INTERNET_INCREASE_AFTER_US`.
+    pub internet_increase_after_us: u64,
+    /// `INTERNET_C_EXPIRE_US`.
+    pub internet_c_expire_us: u64,
+    /// `FB_LOSS_HIGH`.
+    pub fb_loss_high: f64,
+    /// `FB_LOSS_LOW`.
+    pub fb_loss_low: f64,
+}
+
+impl Default for FastTune {
+    fn default() -> Self {
+        Self {
+            t_hi_init_ms: T_HI_INIT_MS,
+            t_hi_min_ms: T_HI_MIN_MS,
+            t_hi_max_ms: T_HI_MAX_MS,
+            t_hi_gain: T_HI_GAIN,
+            beta: BETA,
+            overuse_step: OVERUSE_STEP,
+            mult_increase_per_s: MULT_INCREASE_PER_S,
+            internet_t_hi_min_ms: INTERNET_T_HI_MIN_MS,
+            internet_t_hi_max_ms: INTERNET_T_HI_MAX_MS,
+            internet_t_hi_gain: INTERNET_T_HI_GAIN,
+            internet_cut_step: INTERNET_CUT_STEP,
+            internet_cut_spacing_us: INTERNET_CUT_SPACING_US,
+            internet_guard_q_ms: INTERNET_GUARD_Q_MS,
+            internet_guard_step: INTERNET_GUARD_STEP,
+            internet_guard_max_cuts: INTERNET_GUARD_MAX_CUTS,
+            internet_mult_increase_per_s: INTERNET_MULT_INCREASE_PER_S,
+            internet_increase_q_max_ms: INTERNET_INCREASE_Q_MAX_MS,
+            internet_increase_q_cap_ms: INTERNET_INCREASE_Q_CAP_MS,
+            internet_increase_after_us: INTERNET_INCREASE_AFTER_US,
+            internet_c_expire_us: INTERNET_C_EXPIRE_US,
+            fb_loss_high: FB_LOSS_HIGH,
+            fb_loss_low: FB_LOSS_LOW,
+        }
+    }
+}
+
+impl FastTune {
+    /// From the option text; unknown keys and bad values are ignored (logged once).
+    pub fn from_text(text: &str) -> Self {
+        use crate::udp_video::opt;
+        let mut t = Self::default();
+        opt::apply_kv(opt::OPTION_VIDEO_FAST_TUNE, text, &mut t, Self::set);
+        t
+    }
+
+    /// `video-fast-tune` (through the harness override).
+    pub fn from_option() -> Self {
+        use crate::udp_video::opt;
+        Self::from_text(&opt::get(opt::OPTION_VIDEO_FAST_TUNE))
+    }
+
+    /// Sets one tunable by its key (a number of at least 0; shares and gains as given).
+    pub fn set(&mut self, key: &str, v: &str) -> Result<(), crate::udp_video::opt::KvError> {
+        use crate::udp_video::opt::{kv_f64, kv_int, KvError};
+        match key {
+            "t_hi_init_ms" => self.t_hi_init_ms = kv_f64(v)?,
+            "t_hi_min_ms" => self.t_hi_min_ms = kv_f64(v)?,
+            "t_hi_max_ms" => self.t_hi_max_ms = kv_f64(v)?,
+            "t_hi_gain" => self.t_hi_gain = kv_f64(v)?,
+            "beta" => self.beta = kv_f64(v)?,
+            "overuse_step" => self.overuse_step = kv_f64(v)?,
+            "mult_increase_per_s" => self.mult_increase_per_s = kv_f64(v)?,
+            "internet_t_hi_min_ms" => self.internet_t_hi_min_ms = kv_f64(v)?,
+            "internet_t_hi_max_ms" => self.internet_t_hi_max_ms = kv_f64(v)?,
+            "internet_t_hi_gain" => self.internet_t_hi_gain = kv_f64(v)?,
+            "internet_cut_step" => self.internet_cut_step = kv_f64(v)?,
+            "internet_cut_spacing_us" => self.internet_cut_spacing_us = kv_int::<u64>(v)?,
+            "internet_guard_q_ms" => self.internet_guard_q_ms = kv_f64(v)?,
+            "internet_guard_step" => self.internet_guard_step = kv_f64(v)?,
+            "internet_guard_max_cuts" => self.internet_guard_max_cuts = kv_int::<u8>(v)?,
+            "internet_mult_increase_per_s" => self.internet_mult_increase_per_s = kv_f64(v)?,
+            "internet_increase_q_max_ms" => self.internet_increase_q_max_ms = kv_f64(v)?,
+            "internet_increase_q_cap_ms" => self.internet_increase_q_cap_ms = kv_f64(v)?,
+            "internet_increase_after_us" => self.internet_increase_after_us = kv_int::<u64>(v)?,
+            "internet_c_expire_us" => self.internet_c_expire_us = kv_int::<u64>(v)?,
+            "fb_loss_high" => self.fb_loss_high = kv_f64(v)?,
+            "fb_loss_low" => self.fb_loss_low = kv_f64(v)?,
+            _ => return Err(KvError::Unknown),
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// b30 (area 5): the internet lane flags the bitrate control and the encoder read.
+
+/// b30 `a`: no cut while the 1 s send rate is under this share of the applied rate.
+const APPLIM_NO_CUT_SHARE: f64 = 0.5;
+/// b30 `a`: the pre-idle target is restored once the send rate is back at this share.
+const APPLIM_RESTORE_SHARE: f64 = 0.6;
+/// b30 `a`: at most one restore per this long.
+const APPLIM_RESTORE_SPACING_US: u64 = 10_000_000;
+/// b30 `o`: an overuse cut goes to this share of the lane's receive rate, not below the floor
+/// (measured kbps).
+const OWD_CUT_SHARE: f64 = 0.85;
+const OWD_CUT_FLOOR_KBPS: f64 = 1500.0;
+/// b30 `o`: recovery per second below the learned ceiling.
+const OWD_INCREASE_PER_S: f64 = 1.08;
+/// b30 `o`: the one-way excess rose over this window by more than `OWD_RISE_MS`: growing.
+const OWD_RISE_WINDOW_US: u64 = 100_000;
+const OWD_RISE_MS: f64 = 5.0;
+/// b30 `o`: one-way samples kept.
+const OWD_KEEP_US: u64 = 1_000_000;
+const MAX_OWD: usize = 256;
+
+/// b30: host option of the `c` bitrate ceiling on internet lanes, kbps (default and clamp).
+pub const OPTION_WAN_CEILING_KBPS: &str = "udp-video-wan-ceiling-kbps";
+pub const WAN_CEILING_DEFAULT_KBPS: u32 = 8000;
+pub const WAN_CEILING_RANGE_KBPS: (u32, u32) = (4800, 10_000);
+
+/// b30: the internet lane flag letters area 5 acts on. All false is b27.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AbrFlags {
+    /// `a`: no cut while app-limited; restore the pre-idle target when content returns.
+    pub applim: bool,
+    /// `o`: the lane's one-way delay excess is the queue signal.
+    pub owd: bool,
+    /// `c`: the internet bitrate cap is `udp-video-wan-ceiling-kbps`.
+    pub ceiling: bool,
+    /// `l`: live resolution ladder 1080p -> 720p.
+    pub ladder: bool,
+    /// `v`: virtual fps scale capped at 1.2.
+    pub vfps_cap: bool,
+}
+
+impl AbrFlags {
+    /// The letters `a o c l v` (either case); anything else is ignored.
+    #[allow(dead_code)] // tests and the lane simulator (`ConnFastAbr::set_flags`)
+    pub fn parse(s: &str) -> Self {
+        let mut f = Self::default();
+        for c in s.chars() {
+            match c.to_ascii_lowercase() {
+                'a' => f.applim = true,
+                'o' => f.owd = true,
+                'c' => f.ceiling = true,
+                'l' => f.ladder = true,
+                'v' => f.vfps_cap = true,
+                _ => {}
+            }
+        }
+        f
+    }
+
+    /// The letters set, in `aoclv` order ("-" for none).
+    pub fn letters(&self) -> String {
+        let s: String = [
+            (self.applim, 'a'),
+            (self.owd, 'o'),
+            (self.ceiling, 'c'),
+            (self.ladder, 'l'),
+            (self.vfps_cap, 'v'),
+        ]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, c)| *c)
+        .collect();
+        if s.is_empty() {
+            "-".to_owned()
+        } else {
+            s
+        }
+    }
+}
+
+/// `udp-video-wan-ceiling-kbps` as text: unset or invalid is the default, a value is clamped.
+pub fn wan_ceiling_from(v: &str) -> u32 {
+    v.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|v| *v > 0)
+        .unwrap_or(WAN_CEILING_DEFAULT_KBPS)
+        .clamp(WAN_CEILING_RANGE_KBPS.0, WAN_CEILING_RANGE_KBPS.1)
+}
+
+/// b30: the area-5 flags active for connection `conn` now (the A/B profile in effect).
+pub fn abr_flags(conn: i32) -> AbrFlags {
+    b30_flags::now(conn)
+}
+
+/// b30: `udp-video-wan-ceiling-kbps` now (read through the harness override, about once a
+/// second).
+pub fn wan_ceiling_kbps() -> u32 {
+    b30_flags::ceiling()
+}
+
+// The one place the flags are read: `udp_video::host::wan_flags_now` (area 2: the profile in
+// effect, cap letters only with their capability negotiated), and the ceiling option through
+// `opt`, cached for 1 s.
+mod b30_flags {
+    use super::AbrFlags;
+    use crate::udp_video::opt;
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    const TTL: Duration = Duration::from_secs(1);
+
+    lazy_static::lazy_static! {
+        static ref CEILING: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    }
+
+    pub fn now(conn: i32) -> AbrFlags {
+        let f = crate::udp_video::host::wan_flags_now(conn);
+        AbrFlags {
+            applim: f.abr_applim,
+            owd: f.owd,
+            ceiling: f.ceiling,
+            ladder: f.ladder,
+            vfps_cap: f.vfps_cap,
+        }
+    }
+
+    pub fn ceiling() -> u32 {
+        let now = Instant::now();
+        if let Ok(g) = CEILING.lock() {
+            if let Some((at, v)) = *g {
+                if now.saturating_duration_since(at) < TTL {
+                    return v;
+                }
+            }
+        }
+        let v = super::wan_ceiling_from(&opt::get(super::OPTION_WAN_CEILING_KBPS));
+        if let Ok(mut g) = CEILING.lock() {
+            *g = Some((now, v));
+        }
+        v
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // The estimator: pure, clock passed in, so recorded traces replay deterministically.
@@ -351,10 +666,22 @@ pub struct Counters {
     /// Per-frame feedback batches taken (M23), and the cuts their UDP loss made.
     pub feedback: u32,
     pub loss_cuts: u32,
+    /// b23: evaluations held because a live lane's signals went silent (`hold=silence`).
+    pub silence_holds: u32,
+    /// b23: stall reports inside a paced write's expected time (`tcp-video-pace`), not counted.
+    pub pace_stalls: u32,
     /// Live: decisions `VideoQoS::on_fast` applied, and refused.
     pub applied: u32,
     pub refused: u32,
     pub react_max_ms: f64,
+    /// b26: the last cut, or delay cut not made, of the window ("overuse", "severe", "rto",
+    /// "loss"; "app_lim", "spacing"), and the rate it came from (configured kbps).
+    pub cut_reason: &'static str,
+    pub cut_base_kbps: Option<f64>,
+    /// b30 `a`: cuts not made because the send rate was under half the applied rate, and
+    /// pre-idle targets restored.
+    pub applim_held: u32,
+    pub restores: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -372,6 +699,28 @@ struct Pending {
     enq: u64,
     begin: u64,
     bytes: u32,
+    // b23 (`tcp-video-pace`): how long the paced write is expected to take, and how long it
+    // waited for the pacer (known at its end). Both 0 when unpaced.
+    pace_us: u64,
+    paced_us: u64,
+    // b23: the part of the queue wait (`enq`..`begin`) spent behind the previous write's expected
+    // paced time: the pacer's, not the link's (`hol_from == hol_to` when none).
+    hol_from: u64,
+    hol_to: u64,
+}
+
+impl Pending {
+    // The part of the time since `enq` the pacer is expected to account for at `now`: the wait
+    // behind the previous paced write, then this write's own expected paced time.
+    fn pace_credit(&self, now: u64) -> u64 {
+        now.clamp(self.hol_from, self.hol_to) - self.hol_from
+            + now.saturating_sub(self.begin).min(self.pace_us)
+    }
+
+    // The queue wait behind the previous paced write, in all.
+    fn hol_us(&self) -> u64 {
+        self.hol_to - self.hol_from
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -404,6 +753,8 @@ pub struct FastEstimator {
     // The last second's frames went over a live lane and no viewer feedback is fresh: no
     // congestion signal at all, so no decision ("udp").
     lane_blind: bool,
+    // b23: the newest lane ACK round trip excess over its baseline (time, ms): a queue term.
+    lane_rtt: Option<(u64, f64)>,
     tcp: VecDeque<TcpInput>,
     // Per-frame feedback batches (M23), last 2 s.
     fb: VecDeque<FeedbackSample>,
@@ -431,6 +782,8 @@ pub struct FastEstimator {
     last_cut_at: Option<u64>,
     // A stall report was SEVERE and this connection's write has not ended since.
     severe_episode: bool,
+    // b23 (`tcp-video-pace`): the last paced write's begin and expected end.
+    last_paced: Option<(u64, u64)>,
     app_limited: bool,
     displays_seen: usize,
     r_send_1s: f64,
@@ -440,12 +793,48 @@ pub struct FastEstimator {
     last_q: f64,
     last_rates: Rates,
     pub counters: Counters,
+    // b26: the viewer is on an internet address: the internet cut, threshold and recovery rules.
+    internet: bool,
+    // b26: where `t_hi` comes from: "init", "normal" (NORMAL samples; b27: also internet).
+    t_hi_src: &'static str,
+    last_overuse_at: Option<u64>,
+    c_learned_at: Option<u64>,
+    // b26: the lane's send window last held the capture loop (network-limited, not content).
+    last_lane_hold: Option<u64>,
+    // b26c: the learned queue p95 (internet), for `increase_q_max`. b27: of NORMAL samples
+    // only, and no longer `T_lo`.
+    q_p95_all: Option<f64>,
+    // b26c review: evaluation queue samples only (time, ms) over `INTERNET_GUARD_WINDOW_US`:
+    // each one carries the viewer's q_owd and the lane term, unlike the per-write TCP samples.
+    qs_eval: VecDeque<(u64, f32)>,
+    // b26c review: guard cuts in the current queue episode, and no guard until this time (a
+    // receiver-limited or SEVERE episode is still in the 1 s window).
+    guard_cuts: u8,
+    guard_quiet_until: u64,
+    // Harness seam: the tunables (`FastTune::default()`: the constants).
+    tune: FastTune,
+    // b30: the internet lane flags in effect (default: none, b27). Internet viewers only.
+    flags: AbrFlags,
+    // b30 `o`: the lane's one-way delay excess (time, ms), last second, newest last; and its
+    // receive rate (time, kbps).
+    owd: VecDeque<(u64, f32)>,
+    owd_recv: Option<(u64, f64)>,
+    // b30 `a`: the target when the send rate fell under half the applied rate (restored once
+    // when it comes back), and when the last restore ran.
+    pre_idle: Option<f64>,
+    last_restore: Option<u64>,
 }
 
 impl FastEstimator {
     /// `ack`: the viewer acknowledges frames (`video_ack_required`), so the capture loop's wait
     /// for this connection includes the network round trip; its stalls never cut.
+    #[allow(dead_code)] // tests and the lane simulator; connections use `with_tune`
     pub fn new(ack: bool) -> Self {
+        Self::with_tune(ack, FastTune::default())
+    }
+
+    /// Harness seam: `new` with the tunables of `tune`.
+    pub fn with_tune(ack: bool, tune: FastTune) -> Self {
         Self {
             ack,
             first_us: None,
@@ -458,6 +847,7 @@ impl FastEstimator {
             frames: VecDeque::new(),
             lane: VecDeque::new(),
             lane_blind: false,
+            lane_rtt: None,
             tcp: VecDeque::new(),
             fb: VecDeque::new(),
             last_loss_cut_at: None,
@@ -475,11 +865,12 @@ impl FastEstimator {
             last_inc: 0,
             last_eval: None,
             onset: None,
-            t_hi: T_HI_INIT_MS,
+            t_hi: tune.t_hi_init_ms,
             t_hi_at: 0,
             timeouts_seen: None,
             rto_watch: None,
             last_cut_at: None,
+            last_paced: None,
             severe_episode: false,
             app_limited: true,
             displays_seen: 0,
@@ -489,7 +880,177 @@ impl FastEstimator {
             last_q: 0.0,
             last_rates: Rates::default(),
             counters: Counters::default(),
+            internet: false,
+            t_hi_src: "init",
+            last_overuse_at: None,
+            c_learned_at: None,
+            last_lane_hold: None,
+            q_p95_all: None,
+            qs_eval: VecDeque::new(),
+            guard_cuts: 0,
+            guard_quiet_until: 0,
+            tune,
+            flags: AbrFlags::default(),
+            owd: VecDeque::new(),
+            owd_recv: None,
+            pre_idle: None,
+            last_restore: None,
         }
+    }
+
+    /// b30: the internet lane flags in effect (`a`, `o`; the others are read elsewhere). They
+    /// act on internet viewers only.
+    pub fn set_flags(&mut self, flags: AbrFlags) {
+        self.flags = flags;
+    }
+
+    pub fn flags(&self) -> AbrFlags {
+        self.flags
+    }
+
+    // b30: `a` and `o` in effect (internet viewers only; LAN keeps its rules).
+    fn a_on(&self) -> bool {
+        self.internet && self.flags.applim
+    }
+
+    fn o_on(&self) -> bool {
+        self.internet && self.flags.owd
+    }
+
+    /// b30 `o`: the lane's one-way delay excess over its 10 s minimum (ms) measured at `at`,
+    /// and the viewer's receive rate then (kbps) if known.
+    pub fn on_lane_owd(&mut self, at: u64, excess_ms: f64, recv_kbps: Option<f64>) {
+        if self.owd.back().is_some_and(|(t, _)| at <= *t) {
+            return;
+        }
+        self.owd.push_back((at, excess_ms.max(0.0) as f32));
+        while self.owd.len() > MAX_OWD
+            || self
+                .owd
+                .front()
+                .is_some_and(|(t, _)| t + OWD_KEEP_US < at)
+        {
+            self.owd.pop_front();
+        }
+        if let Some(r) = recv_kbps.filter(|r| *r > 0.0) {
+            self.owd_recv = Some((at, r));
+        }
+    }
+
+    // b30 `o`: the newest one-way excess (ms), if `o` is on and it is fresh.
+    fn fresh_owd(&self, now: u64) -> Option<f64> {
+        if !self.o_on() {
+            return None;
+        }
+        self.owd
+            .back()
+            .filter(|(at, _)| now.saturating_sub(*at) <= FB_FRESH_US)
+            .map(|(_, q)| *q as f64)
+    }
+
+    // b30 `o`: the lane's receive rate (kbps), if `o` is on and it is fresh.
+    fn fresh_owd_recv(&self, now: u64) -> Option<f64> {
+        if !self.o_on() {
+            return None;
+        }
+        self.owd_recv
+            .filter(|(at, _)| now.saturating_sub(*at) <= FB_FRESH_US)
+            .map(|(_, r)| r)
+    }
+
+    // b30 `o`: the one-way excess rose by more than `OWD_RISE_MS` over the last 100 ms.
+    fn owd_rising(&self, now: u64) -> bool {
+        if !self.o_on() {
+            return false;
+        }
+        let from = now.saturating_sub(OWD_RISE_WINDOW_US);
+        let mut it = self.owd.iter().filter(|(at, _)| *at >= from && *at <= now);
+        let Some(first) = it.next() else {
+            return false;
+        };
+        let last = it.last().unwrap_or(first);
+        last.0 > first.0 && last.1 as f64 > first.1 as f64 + OWD_RISE_MS
+    }
+
+    // b30 `a`: what was sent over the last second at `now` (kbps): the lane's frames and the
+    // TCP writes (the meter's rate when no lane frame), so the hold does not wait for
+    // `on_second` (the b27 trace's first idle second still read the full second before it).
+    fn send_rate_1s(&self, now: u64) -> f64 {
+        let from = now.saturating_sub(1_000_000);
+        let lane: u64 = self
+            .lane
+            .iter()
+            .filter(|f| f.0 > from && f.0 <= now)
+            .map(|f| f.1 as u64)
+            .sum();
+        if lane == 0 {
+            if let Some((r_send, _)) = self.tcp_rate(now, 1_000_000, 500_000) {
+                return r_send;
+            }
+        }
+        let tcp: u64 = self
+            .frames
+            .iter()
+            .filter(|f| f.end > from && f.end <= now)
+            .map(|f| f.bytes as u64)
+            .sum();
+        (lane + tcp) as f64 * 8.0 / 1000.0
+    }
+
+    // b30 `a`: once a second, the pre-idle target: noted when the send rate falls under half
+    // the applied rate, restored once (at most every 10 s) when it is back at 0.6 of it.
+    fn applim_restore(&mut self, now: u64, ctx: Context) -> Option<Decision> {
+        let target = self.target?;
+        let applied = self.applied_kbps(target);
+        if applied <= 0.0 {
+            return None;
+        }
+        if self.r_send_1s < APPLIM_NO_CUT_SHARE * applied {
+            self.pre_idle.get_or_insert(target);
+            return None;
+        }
+        if self.r_send_1s < APPLIM_RESTORE_SHARE * applied {
+            return None;
+        }
+        let pre = self.pre_idle.take()?;
+        if self
+            .last_restore
+            .is_some_and(|t| now < t + APPLIM_RESTORE_SPACING_US)
+        {
+            return None;
+        }
+        let ceil = ctx.ceil_kbps as f64 * self.k;
+        let to = if ceil > 0.0 { pre.min(ceil) } else { pre };
+        if to <= target * (1.0 + MIN_CHANGE) {
+            return None;
+        }
+        self.last_restore = Some(now);
+        self.counters.restores += 1;
+        if self.restore.is_some_and(|r| to >= r) {
+            self.restore = None;
+        }
+        self.target = Some(to);
+        self.last_inc = now;
+        self.last_eval = Some(now);
+        let (q, rates) = (self.last_q, self.last_rates);
+        Some(self.decision(Kind::Increase, now, target, to, q, rates, 0.0, None))
+    }
+
+    /// Harness: the tunables in use.
+    #[allow(dead_code)] // tests and the lane simulator
+    pub fn tune(&self) -> &FastTune {
+        &self.tune
+    }
+
+    /// b26: the viewer is on an internet address (its `VideoQoS` WAN caps); LAN keeps the rules
+    /// it had.
+    pub fn set_internet(&mut self, on: bool) {
+        self.internet = on;
+    }
+
+    /// b26: `t_hi=`'s source for the log.
+    pub fn t_hi_src(&self) -> &'static str {
+        self.t_hi_src
     }
 
     pub fn target(&self) -> Option<f64> {
@@ -514,6 +1075,16 @@ impl FastEstimator {
 
     pub fn last_q(&self) -> f64 {
         self.last_q
+    }
+
+    /// b23: the newest lane ACK round trip excess, ms (`q_rtt=`).
+    pub fn lane_rtt_ms(&self) -> Option<f64> {
+        self.lane_rtt.map(|(_, q)| q)
+    }
+
+    /// b30: the newest lane one-way delay excess, ms (`q_owd1=`).
+    pub fn lane_owd_ms(&self) -> Option<f64> {
+        self.owd.back().map(|(_, q)| *q as f64)
     }
 
     pub fn last_rates(&self) -> (f64, f64) {
@@ -591,7 +1162,39 @@ impl FastEstimator {
     /// write starts at `begin`.
     pub fn on_write_begin(&mut self, enq: u64, begin: u64, bytes: u32) {
         self.first_us.get_or_insert(enq.min(begin));
-        self.pending = Some(Pending { enq, begin, bytes });
+        // b23: a frame queued while the previous write was paced waited for the pacer until
+        // that write's expected end; only a wait past it (an overrun) is queue.
+        let (hol_from, hol_to) = match self.last_paced {
+            Some((from, until)) => {
+                let a = enq.max(from);
+                (a, begin.min(until).max(a))
+            }
+            None => (enq, enq),
+        };
+        self.pending = Some(Pending {
+            enq,
+            begin,
+            bytes,
+            pace_us: 0,
+            paced_us: 0,
+            hol_from,
+            hol_to,
+        });
+    }
+
+    /// b23: the pending write is paced and expected to take `expected_us`.
+    pub fn on_pace(&mut self, expected_us: u64) {
+        if let Some(p) = self.pending.as_mut() {
+            p.pace_us = expected_us;
+            self.last_paced = Some((p.begin, p.begin + expected_us));
+        }
+    }
+
+    /// b23: the pending paced write waited `waited_us` for the pacer in all.
+    pub fn on_paced(&mut self, waited_us: u64) {
+        if let Some(p) = self.pending.as_mut() {
+            p.paced_us = waited_us;
+        }
     }
 
     /// The write that `on_write_begin` started ended at `end`.
@@ -602,8 +1205,14 @@ impl FastEstimator {
         // here lets fresh frames show whether the link really falls short after it.
         if std::mem::take(&mut self.severe_episode) {
             self.hold_until = self.hold_until.max(end + HOLD_MIN_US);
+            // b26d: the episode's queue samples age out of the guard's 1 s window first.
+            self.guard_quiet_until = self.guard_quiet_until.max(end + INTERNET_GUARD_WINDOW_US);
         }
-        let delay = end.saturating_sub(p.enq);
+        // b23: the pacer's own waits are not queue, nor the wait behind the previous paced write.
+        let delay = end
+            .saturating_sub(p.enq)
+            .saturating_sub(p.paced_us)
+            .saturating_sub(p.hol_us());
         self.update_base(end, delay);
         let base = self.base();
         // A frame much larger than average (key frame, scene change) is allowed its excess
@@ -623,7 +1232,8 @@ impl FastEstimator {
         };
         self.frames.push_back(FrameRec {
             enq: p.enq,
-            begin: p.begin,
+            // b23: the writer was not busy on the socket while it waited for the pacer.
+            begin: (p.begin + p.paced_us).min(end),
             end,
             bytes: p.bytes,
             display,
@@ -656,6 +1266,42 @@ impl FastEstimator {
         {
             self.lane.pop_front();
         }
+    }
+
+    /// b26: the lane's send window held a frame at `at` (the sender waits for the network).
+    pub fn on_lane_hold(&mut self, at: u64) {
+        if self.last_lane_hold.map_or(true, |t| at > t) {
+            self.last_lane_hold = Some(at);
+        }
+    }
+
+    /// b23: the newest lane ACK round trip excess over the lane's baseline, measured at `at`.
+    pub fn on_lane_rtt(&mut self, at: u64, excess_ms: f64) {
+        if self.lane_rtt.map_or(true, |(t, _)| at > t) {
+            self.lane_rtt = Some((at, excess_ms.max(0.0)));
+        }
+    }
+
+    /// b23: a live lane frame went out: evaluates if a tick is due (the lane's ACK term reaches
+    /// the estimator without a TCP write).
+    pub fn on_lane_tick(&mut self, now: u64) -> Option<Decision> {
+        self.maybe_eval(now)
+    }
+
+    fn fresh_lane_rtt(&self, now: u64) -> Option<f64> {
+        self.lane_rtt
+            .filter(|(at, _)| now.saturating_sub(*at) <= FB_FRESH_US)
+            .map(|(_, q)| q)
+    }
+
+    // b23: lane frames went out in the last 300 ms and neither feedback nor a lane ACK is that
+    // fresh: no signal now, so HOLD (no cut, no increase) rather than a NORMAL read from silence.
+    fn lane_silent(&self, now: u64) -> bool {
+        let from = now.saturating_sub(FB_FRESH_US);
+        self.lane.back().is_some_and(|f| f.0 > from)
+            && self.fresh_fb(now).is_none()
+            && self.fresh_lane_rtt(now).is_none()
+            && self.fresh_owd(now).is_none()
     }
 
     /// One TCP meter reading.
@@ -714,6 +1360,17 @@ impl FastEstimator {
 
     /// The capture loop has waited `waited` for this connection to take its frame.
     pub fn on_stall(&mut self, now: u64, waited: u64) -> Option<Decision> {
+        let mut waited = waited;
+        // b23: the write that holds the frame up is paced. Inside its expected time the wait is
+        // the pacer's, not the link's; past it only the overrun counts.
+        if let Some(p) = self.pending.filter(|p| p.pace_us > 0) {
+            let paced_end = p.begin + p.pace_us;
+            if now < paced_end {
+                self.counters.pace_stalls += 1;
+                return self.maybe_eval(now);
+            }
+            waited = waited.min(now - paced_end);
+        }
         self.counters.stalls += 1;
         self.evaluate(now, Some(waited))
     }
@@ -770,7 +1427,10 @@ impl FastEstimator {
             Some((r_send, _)) => r_send,
             None => bytes_1s as f64 * 8.0 / 1000.0,
         };
-        self.lane_blind = lane_1s > 0 && self.fresh_fb(now).is_none();
+        self.lane_blind = lane_1s > 0
+            && self.fresh_fb(now).is_none()
+            && self.fresh_lane_rtt(now).is_none()
+            && self.fresh_owd(now).is_none();
         self.r_send_1s = r1;
         let full = ctx.fps > 0 && frames_1s as f64 >= 0.8 * ctx.fps as f64;
         let mut k_decayed = false;
@@ -813,11 +1473,22 @@ impl FastEstimator {
                 if *t > stream * (1.0 + MIN_CHANGE) {
                     *t = stream;
                     self.counters.resync += 1;
+                } else if self.internet && *t < stream * (1.0 - MIN_CHANGE) {
+                    // b26: also up to the applied rate, so a target set in the idle first
+                    // seconds does not size a cut of the rate really applied.
+                    *t = stream;
+                    self.counters.resync += 1;
                 }
             }
         }
         self.app_limited = (ctx.fps > 0 && (frames_1s as f64) < 0.7 * ctx.fps as f64)
             || self.target.is_some_and(|t| r1 < 0.7 * t);
+        // b30 `a`: the pre-idle target back once the content returns (eligible estimators).
+        if self.a_on() && self.ineligible().is_none() {
+            if let Some(d) = self.applim_restore(now, ctx) {
+                return Some(d);
+            }
+        }
         self.maybe_eval(now)
     }
 
@@ -862,6 +1533,57 @@ impl FastEstimator {
         {
             self.qs.pop_front();
         }
+    }
+
+    // b26: the stream's applied rate in measured kbps (live; read once a second), else `target`.
+    fn applied_kbps(&self, target: f64) -> f64 {
+        match self.ctx {
+            Some(c) if c.live && c.stream_kbps > 0 => c.stream_kbps as f64 * self.k,
+            _ => target,
+        }
+    }
+
+    // b26c: the median queue (ms) over the last `INTERNET_GUARD_WINDOW_US`, when there are
+    // enough samples spanning `INTERNET_GUARD_SPAN_US`.
+    fn q_median_1s(&self, now: u64) -> Option<f64> {
+        let from = now.saturating_sub(INTERNET_GUARD_WINDOW_US);
+        let mut v: Vec<f32> = Vec::new();
+        let mut first = None;
+        for &(at, q) in self.qs_eval.iter().filter(|s| s.0 >= from && s.0 <= now) {
+            first.get_or_insert(at);
+            v.push(q);
+        }
+        let span = first.map_or(0, |f| now.saturating_sub(f));
+        if v.len() < INTERNET_GUARD_MIN_SAMPLES || span < INTERNET_GUARD_SPAN_US {
+            return None;
+        }
+        let mid = v.len() / 2;
+        v.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+        Some(v[mid] as f64)
+    }
+
+    // b26c review: the no-increase limit on this path (see `INTERNET_INCREASE_Q_CAP_MS`).
+    fn increase_q_max(&self) -> f64 {
+        let t = &self.tune;
+        self.q_p95_all
+            .map_or(t.internet_increase_q_max_ms, |p| {
+                t.internet_increase_q_max_ms.max(0.8 * p)
+            })
+            .min(t.internet_increase_q_cap_ms)
+    }
+
+    // b26: app-limited and sending well under `target` (the applied rate on an internet
+    // viewer): a cut would change nothing on the wire. Not while the lane's send window held
+    // the capture loop within the last second: then the network, not the content, limits.
+    // b30 `a`: without the lane-hold override (b27 trace: 13 kbps sent, the window held by a
+    // slow ACK path, and the guard cut it anyway).
+    fn content_limited(&self, target: f64, now: u64) -> bool {
+        self.app_limited
+            && self.r_send_1s < INTERNET_APP_SHARE * target
+            && (self.a_on()
+                || !self
+                    .last_lane_hold
+                    .is_some_and(|t| now.saturating_sub(t) < 1_000_000))
     }
 
     fn fresh_tcp(&self, now: u64) -> Option<&TcpInput> {
@@ -944,7 +1666,7 @@ impl FastEstimator {
         }
         let paused = self
             .pending
-            .is_some_and(|p| p.begin + PAUSE_WINDOW_US <= now)
+            .is_some_and(|p| p.begin + p.pace_us + PAUSE_WINDOW_US <= now)
             && self
                 .frames
                 .back()
@@ -953,10 +1675,17 @@ impl FastEstimator {
         // verdict that a queue builds up.
         let fb_rate = self.fb_rate(now);
         let fb_overuse = self.fresh_fb(now).is_some_and(|f| f.overuse);
+        // b30 `o`: the lane's receive rate when no batch rate is fresh; a rising one-way excess
+        // is a growing queue.
         Rates {
             r_send: sent as f64 * 8.0 / w_ms,
-            r_acked: fb_rate.unwrap_or(done as f64 * 8.0 / w_ms),
-            growing: self.writer_saturated(now) || self.delays_rising(now) || fb_overuse,
+            r_acked: fb_rate
+                .or_else(|| self.fresh_owd_recv(now))
+                .unwrap_or(done as f64 * 8.0 / w_ms),
+            growing: self.writer_saturated(now)
+                || self.delays_rising(now)
+                || fb_overuse
+                || self.owd_rising(now),
             paused,
             metered: false,
         }
@@ -976,7 +1705,7 @@ impl FastEstimator {
             writes += 1;
         }
         if let Some(p) = self.pending {
-            busy += now.saturating_sub(p.begin.max(from));
+            busy += now.saturating_sub((p.begin + p.pace_us).max(from));
         }
         writes >= BUSY_MIN_WRITES
             && busy.min(BUSY_WINDOW_US) as f64 >= BUSY_SHORTFALL * BUSY_WINDOW_US as f64
@@ -1007,12 +1736,26 @@ impl FastEstimator {
             }
         }
         if let Some(p) = self.pending {
-            q = q.max(now.saturating_sub(p.enq).saturating_sub(self.base()) as f64 / 1000.0);
+            let delay = now.saturating_sub(p.enq).saturating_sub(p.pace_credit(now));
+            q = q.max(delay.saturating_sub(self.base()) as f64 / 1000.0);
         }
         // The viewer's queueing one-way delay (M23): sees a queue past the socket (hbbr, the
         // viewer's own link) and a live UDP lane's, which no TCP term does.
         if let Some(q_owd) = self.fresh_fb(now).and_then(|f| f.q_owd_ms) {
             q = q.max(q_owd);
+        }
+        // b30 `o`: the lane's one-way delay excess (downlink only: uplink jitter is not in it).
+        let owd = self.fresh_owd(now);
+        if let Some(o) = owd {
+            q = q.max(o);
+        }
+        // b23: a live lane's ACK round trip excess, once per frame and over UDP, so it is not
+        // held up behind the session stream as feedback batches are. b30 `o`: only while the
+        // one-way excess is above half the threshold (the rest is the uplink's).
+        if let Some(q_rtt) = self.fresh_lane_rtt(now) {
+            if owd.map_or(true, |o| o > self.t_hi / 2.0) {
+                q = q.max(q_rtt);
+            }
         }
         q.max(self.tcp_q(now, rates.r_acked))
     }
@@ -1050,7 +1793,7 @@ impl FastEstimator {
         }
         // A write pending since before the window kept the queue above this all along.
         if let Some(p) = self.pending {
-            let since = p.enq + self.base();
+            let since = p.enq + self.base() + p.pace_credit(from);
             if since < from {
                 m = m.max((from - since) as f64 / 1000.0);
             }
@@ -1060,7 +1803,8 @@ impl FastEstimator {
 
     fn is_normal(&self, now: u64, t_lo: f64) -> bool {
         if let Some(p) = self.pending {
-            if now.saturating_sub(p.enq) as f64 / 1000.0 >= t_lo {
+            let delay = now.saturating_sub(p.enq).saturating_sub(p.pace_credit(now));
+            if delay as f64 / 1000.0 >= t_lo {
                 return false;
             }
         }
@@ -1114,11 +1858,32 @@ impl FastEstimator {
         self.t_hi_at = now.max(1);
         let mut v: Vec<f32> = self.qs.iter().filter(|q| q.2).map(|q| q.1).collect();
         if v.len() < THRESHOLD_MIN_SAMPLES {
+            // b27 review: an internet path no longer NORMAL goes back to the initial 60 ms, as
+            // one that never was, rather than keeping a calm start's 30 ms.
+            if self.internet && self.t_hi_src == "normal" {
+                self.t_hi = self.tune.t_hi_init_ms.min(self.tune.internet_t_hi_max_ms);
+                self.q_p95_all = None;
+                self.t_hi_src = "init";
+            }
             return;
         }
         v.sort_unstable_by(|a, b| a.total_cmp(b));
         let i = ((v.len() as f64 * 0.95).ceil() as usize).clamp(1, v.len()) - 1;
-        self.t_hi = (T_HI_GAIN * v[i] as f64).clamp(T_HI_MIN_MS, T_HI_MAX_MS);
+        if self.internet {
+            // b27: NORMAL samples as on LAN, in the internet clamp; a path not NORMAL over the
+            // window goes back to 60 ms (above).
+            self.q_p95_all = Some(v[i] as f64);
+            let t = &self.tune;
+            self.t_hi = (t.t_hi_gain * v[i] as f64).clamp(
+                t.internet_t_hi_min_ms,
+                t.internet_t_hi_max_ms.max(t.internet_t_hi_min_ms),
+            );
+        } else {
+            let t = &self.tune;
+            self.t_hi = (t.t_hi_gain * v[i] as f64)
+                .clamp(t.t_hi_min_ms, t.t_hi_max_ms.max(t.t_hi_min_ms));
+        }
+        self.t_hi_src = "normal";
     }
 
     fn evaluate(&mut self, now: u64, stall: Option<u64>) -> Option<Decision> {
@@ -1133,12 +1898,27 @@ impl FastEstimator {
         }
         let q = self.q_now(now, &rates);
         self.push_q(now, q);
+        self.qs_eval.push_back((now, q as f32));
+        while self
+            .qs_eval
+            .front()
+            .is_some_and(|s| s.0 + INTERNET_GUARD_WINDOW_US < now)
+        {
+            self.qs_eval.pop_front();
+        }
         let t_hi = self.t_hi;
-        let t_lo = t_hi / 3.0;
+        let t_lo = if self.internet {
+            // b27: not t_hi / 3: at the 30 ms floor that is 10 ms, which a cellular path's
+            // p90 never reaches (b26 conn=1188, st=0/97/0/0/0).
+            t_hi / self.tune.internet_t_hi_gain
+        } else {
+            t_hi / 3.0
+        };
         if q > t_hi {
             if self.onset.is_none() {
                 let onset = match self.pending {
-                    Some(p) => (p.enq + self.base() + (t_hi * 1000.0) as u64).min(now),
+                    Some(p) => (p.enq + self.base() + p.pace_credit(now) + (t_hi * 1000.0) as u64)
+                        .min(now),
                     None => now,
                 };
                 self.onset = Some(onset);
@@ -1177,12 +1957,20 @@ impl FastEstimator {
         // grows now or has stood above T_hi for 500 ms (a pause drains faster than that) and
         // is not draining (metered: delivery over 1.05 x send).
         let draining = rates.metered && rates.r_acked > DRAINING_SHARE * rates.r_send;
+        let overuse_window = if self.internet {
+            INTERNET_OVERUSE_WINDOW_US
+        } else {
+            OVERUSE_WINDOW_US
+        };
         let overuse = !rates.paused
-            && self.q_min(now, OVERUSE_WINDOW_US) > t_hi
+            && self.q_min(now, overuse_window) > t_hi
             && (rates.growing || (self.q_min(now, STANDING_WINDOW_US) > t_hi && !draining));
         let normal = self.is_normal(now, t_lo);
+        let silent = !severe && self.lane_silent(now);
         let state = if severe {
             State::Severe
+        } else if silent {
+            State::Hold
         } else if receiver {
             State::Receiver
         } else if overuse {
@@ -1194,6 +1982,9 @@ impl FastEstimator {
         };
         self.state = state;
         self.counters.states[state.index()] += 1;
+        if matches!(state, State::Overuse | State::Severe) {
+            self.last_overuse_at = Some(now);
+        }
         if state == State::Normal {
             self.normal_since.get_or_insert(now);
         } else {
@@ -1202,6 +1993,10 @@ impl FastEstimator {
         self.last_q = q;
         self.last_rates = rates;
         if self.ineligible().is_some() {
+            return None;
+        }
+        if silent {
+            self.counters.silence_holds += 1;
             return None;
         }
         let (Some(target), Some(ctx)) = (self.target, self.ctx) else {
@@ -1233,13 +2028,52 @@ impl FastEstimator {
             },
         };
         let fb_loss = self.fresh_fb(now).and_then(|f| f.loss).unwrap_or(0.0);
-        let loss_cut = fb_loss > FB_LOSS_HIGH
+        let loss_cut = fb_loss > self.tune.fb_loss_high
             && self
                 .last_loss_cut_at
                 .map_or(true, |t| now >= t + FB_LOSS_SPACING_US);
+        // b26c: the latency guard (internet viewers only). b26c review: only a queue that is
+        // still up now (200 ms minimum) and not draining, not while the content leaves the rate
+        // unused, not within 1 s of a receiver-limited moment, a SEVERE cut or a pause, and at most
+        // INTERNET_GUARD_MAX_CUTS per episode.
+        let med = if self.internet {
+            self.q_median_1s(now)
+        } else {
+            None
+        };
+        // The moment of SEVERE, not `severe_episode`: on a live lane that flag is only cleared by
+        // a TCP write, so it would keep the guard off for the rest of the connection.
+        // b26d: also while a SEVERE stall episode is open on a stall-driven (TCP) evaluation;
+        // live-lane evaluations pass no stall, so the lane is not held off by the flag.
+        if receiver || severe || rates.paused || (self.severe_episode && stall.is_some()) {
+            self.guard_quiet_until = self.guard_quiet_until.max(now + INTERNET_GUARD_WINDOW_US);
+        }
+        // The queue now: the minimum of the evaluation samples over the last 200 ms.
+        let q_min_eval = self
+            .qs_eval
+            .iter()
+            .rev()
+            .take_while(|s| s.0 + 200_000 > now)
+            .map(|s| s.1 as f64)
+            .fold(f64::INFINITY, f64::min);
+        if med.is_some_and(|m| m <= self.increase_q_max()) {
+            self.guard_cuts = 0;
+        }
+        let guard = self.internet
+            && !receiver
+            && !rates.paused
+            && !draining
+            && now >= self.guard_quiet_until
+            && self.guard_cuts < self.tune.internet_guard_max_cuts
+            && q_min_eval.is_finite()
+            && q_min_eval > self.tune.internet_guard_q_ms
+            && self
+                .target
+                .is_some_and(|t| !self.content_limited(self.applied_kbps(t), now))
+            && med.is_some_and(|m| m > self.tune.internet_guard_q_ms);
         let kind = if severe {
             Some(Kind::Severe)
-        } else if overuse && !receiver {
+        } else if (overuse || guard) && !receiver {
             Some(Kind::Cut)
         } else if rto_cut && !receiver {
             Some(Kind::Rto)
@@ -1250,16 +2084,82 @@ impl FastEstimator {
         };
         let srtt_us = self.fresh_tcp(now).map(|t| t.rtt_us as u64).unwrap_or(0);
         if let Some(kind) = kind {
-            if now < self.hold_until {
+            // b30 `a`: never a cut (SEVERE aside) while the 1 s send rate is under half the
+            // applied rate: the content, not the link, leaves it unused.
+            if self.a_on()
+                && kind != Kind::Severe
+                && self.r_send_1s.min(self.send_rate_1s(now))
+                    < APPLIM_NO_CUT_SHARE * self.applied_kbps(target)
+            {
+                self.counters.applim_held += 1;
+                self.counters.cut_reason = "app_lim";
+                self.counters.cut_base_kbps =
+                    Some(self.applied_kbps(target) / self.k.max(K_MIN));
+                return None;
+            }
+            // b26c: a guard cut waits only for its own spacing, not the post-cut hold.
+            let guard_cut = guard && kind == Kind::Cut;
+            if guard_cut {
+                if self
+                    .last_cut_at
+                    .is_some_and(|c| now < c + INTERNET_GUARD_SPACING_US)
+                {
+                    self.counters.held += 1;
+                    return None;
+                }
+            } else if now < self.hold_until {
                 self.counters.held += 1;
                 return None;
             }
+            // b26: an internet delay cut starts from the rate applied now, not the target.
+            let target = if self.internet && kind == Kind::Cut {
+                self.applied_kbps(target)
+            } else {
+                target
+            };
+            let base_kbps = target / self.k.max(K_MIN);
+            if self.internet && kind == Kind::Cut && !guard_cut {
+                // b26: a delay cut while the content leaves the rate unused changes nothing on
+                // the wire (hold), and one queue episode is cut at most once per 3 s.
+                let why = if self.content_limited(target, now) {
+                    Some("app_lim")
+                } else if self
+                    .last_cut_at
+                    .is_some_and(|c| now < c + self.tune.internet_cut_spacing_us)
+                {
+                    self.counters.held += 1;
+                    Some("spacing")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    self.counters.cut_reason = why;
+                    self.counters.cut_base_kbps = Some(base_kbps);
+                    return None;
+                }
+            }
+            let tn = self.tune;
             let to = match kind {
                 Kind::Severe => 0.5 * target,
-                Kind::Rto => (BETA * rto_acked).max(0.5 * target),
+                Kind::Rto => (tn.beta * rto_acked).max(0.5 * target),
                 Kind::Loss => (1.0 - 0.5 * fb_loss.min(1.0)) * target,
-                _ => (OVERUSE_STEP * target)
-                    .min(BETA * rates.r_acked)
+                // b26c: the latency guard, -22 % of the applied rate.
+                Kind::Cut if guard_cut => tn.internet_guard_step * target,
+                // b30 `o`: 0.85 x the lane's receive rate, not under 1500 kbps.
+                Kind::Cut if self.o_on() => {
+                    match self
+                        .fresh_owd_recv(now)
+                        .or((rates.r_acked > 0.0).then_some(rates.r_acked))
+                    {
+                        Some(r) => (OWD_CUT_SHARE * r).max(OWD_CUT_FLOOR_KBPS),
+                        None => tn.internet_cut_step * target,
+                    }
+                }
+                // b26: at most -15 % of the applied rate.
+                Kind::Cut if self.internet => (tn.internet_cut_step * target.min(rates.r_acked))
+                    .max(tn.internet_cut_step * target),
+                _ => (tn.overuse_step * target)
+                    .min(tn.beta * rates.r_acked)
                     .max(0.5 * target),
             }
             .max(floor);
@@ -1270,7 +2170,9 @@ impl FastEstimator {
             if kind == Kind::Loss {
                 self.last_loss_cut_at = Some(now);
             }
-            if !matches!(kind, Kind::Severe | Kind::Loss) && rates.r_acked > 0.0 {
+            // b26: an internet viewer's content-limited delivery says nothing about the link.
+            let c_unused = self.internet && self.content_limited(target, now);
+            if !matches!(kind, Kind::Severe | Kind::Loss) && rates.r_acked > 0.0 && !c_unused {
                 let mut c = self.ceiling_c.map_or(rates.r_acked, |c| {
                     (1.0 - CEILING_EWMA) * c + CEILING_EWMA * rates.r_acked
                 });
@@ -1282,13 +2184,23 @@ impl FastEstimator {
                 }
                 self.ceiling_c = Some(c);
                 self.c_reached_at = None;
+                self.c_learned_at = Some(now);
             }
+            self.counters.cut_reason = match kind {
+                Kind::Cut if guard_cut => "guard",
+                Kind::Cut => "overuse",
+                _ => kind.name(),
+            };
+            self.counters.cut_base_kbps = Some(base_kbps);
             self.restore = Some(self.restore.map_or(target, |r| r.max(target)));
             self.target = Some(to);
             self.hold_until = now + HOLD_MIN_US.max(2 * srtt_us);
             self.last_inc = now;
             self.normal_since = None;
             self.last_cut_at = Some(now);
+            if guard_cut {
+                self.guard_cuts = self.guard_cuts.saturating_add(1);
+            }
             // An RTO being watched belongs to the episode this cut covers.
             self.rto_watch = None;
             let react_ms = self
@@ -1311,6 +2223,9 @@ impl FastEstimator {
             self.counters.react_max_ms = self.counters.react_max_ms.max(react_ms);
             return Some(self.decision(kind, now, target, to, q, rates, react_ms, false_cut));
         }
+        if self.internet {
+            return self.internet_increase(now, state, target, ceil, fb_loss, q, rates);
+        }
         let (increase_after, inc_ceil) = if self.app_limited {
             let c = match (self.restore, self.frames_1s > 0) {
                 (Some(r), true) => r.min(self.ceiling_c.unwrap_or(r)).min(ceil),
@@ -1321,7 +2236,7 @@ impl FastEstimator {
             (INCREASE_AFTER_US, ceil)
         };
         if state == State::Normal
-            && fb_loss < FB_LOSS_LOW
+            && fb_loss < self.tune.fb_loss_low
             && now >= self.hold_until
             && self
                 .normal_since
@@ -1334,7 +2249,7 @@ impl FastEstimator {
             let to = if near {
                 target + ADD_INCREASE_KBPS_PER_S.max(ADD_INCREASE_SHARE_PER_S * target) * dt
             } else {
-                target * MULT_INCREASE_PER_S.powf(dt)
+                target * self.tune.mult_increase_per_s.powf(dt)
             }
             .min(inc_ceil);
             // Only a used target says anything about the ceiling.
@@ -1359,6 +2274,70 @@ impl FastEstimator {
             return Some(self.decision(Kind::Increase, now, target, to, q, rates, 0.0, None));
         }
         None
+    }
+
+    // b26, internet viewer: recovery does not wait for NORMAL (cellular jitter keeps the queue
+    // between the thresholds): x1.08/s up to the ceiling after 3 s without OVERUSE, also while
+    // app-limited; near a learned `C` (younger than 10 s) the additive step.
+    #[allow(clippy::too_many_arguments)]
+    fn internet_increase(
+        &mut self,
+        now: u64,
+        state: State,
+        target: f64,
+        ceil: f64,
+        fb_loss: f64,
+        q: f64,
+        rates: Rates,
+    ) -> Option<Decision> {
+        if self
+            .c_learned_at
+            .is_some_and(|t| now.saturating_sub(t) >= self.tune.internet_c_expire_us)
+        {
+            self.ceiling_c = None;
+            self.c_reached_at = None;
+            self.c_learned_at = None;
+        }
+        let quiet_since = self.last_overuse_at.max(self.last_cut_at).unwrap_or(0);
+        if !matches!(state, State::Normal | State::Hold)
+            || fb_loss >= self.tune.fb_loss_low
+            || now < self.hold_until
+            || now < quiet_since + self.tune.internet_increase_after_us
+            || now < self.last_inc + INCREASE_SPACING_US
+            || target >= ceil
+            // b26c: not while the queue is still up.
+            || self
+                .q_median_1s(now)
+                .is_some_and(|m| m > self.increase_q_max())
+        {
+            return None;
+        }
+        let dt = now.saturating_sub(self.last_inc).min(1_000_000) as f64 / 1e6;
+        let near = self.ceiling_c.is_some_and(|c| target >= 0.9 * c);
+        // b30 `o`: 8 %/s below the learned ceiling.
+        let mult = if self.o_on() && self.ceiling_c.is_some() {
+            OWD_INCREASE_PER_S
+        } else {
+            self.tune.internet_mult_increase_per_s
+        };
+        let to = if near {
+            target + ADD_INCREASE_KBPS_PER_S.max(ADD_INCREASE_SHARE_PER_S * target) * dt
+        } else {
+            target * mult.powf(dt)
+        }
+        .min(ceil);
+        if self.app_limited {
+            self.counters.app_incs += 1;
+        } else if !near && self.ceiling_c.is_some_and(|c| to >= 0.9 * c) {
+            self.c_reached_at = Some(now);
+        }
+        if self.restore.is_some_and(|r| to >= r) {
+            self.restore = None;
+        }
+        self.target = Some(to);
+        self.last_inc = now;
+        self.counters.incs += 1;
+        Some(self.decision(Kind::Increase, now, target, to, q, rates, 0.0, None))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1407,7 +2386,7 @@ lazy_static::lazy_static! {
 /// enable-fast-abr-shadow: on unless "N" on Windows (where the TCP meter pairs with it); off
 /// unless "Y" elsewhere, so other platforms behave as before by default.
 pub fn shadow_option() -> bool {
-    let v = Config::get_option(keys::OPTION_ENABLE_FAST_ABR_SHADOW);
+    let v = crate::udp_video::opt::get(keys::OPTION_ENABLE_FAST_ABR_SHADOW);
     if cfg!(windows) {
         v != "N"
     } else {
@@ -1415,14 +2394,145 @@ pub fn shadow_option() -> bool {
     }
 }
 
-/// enable-fast-abr (roadmap M16): the decisions set the bitrate. Off unless "Y", everywhere.
-pub fn live_option() -> bool {
-    Config::get_option(keys::OPTION_ENABLE_FAST_ABR) == "Y"
+/// enable-fast-abr: "Y" live for every connection (roadmap M16); empty or "auto" (b23
+/// default) live per connection while its `auto_gate` holds; anything else off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveMode {
+    Off,
+    On,
+    Auto,
 }
 
-/// Whether a connection runs an estimator at all: shadow or live.
+impl LiveMode {
+    pub fn from_option(v: &str) -> Self {
+        match v.trim() {
+            "Y" => LiveMode::On,
+            "" | "auto" => LiveMode::Auto,
+            _ => LiveMode::Off,
+        }
+    }
+
+    /// Whether a connection whose auto gate is `gate` is live.
+    pub fn live(self, gate: bool) -> bool {
+        match self {
+            LiveMode::On => true,
+            LiveMode::Off => false,
+            LiveMode::Auto => gate,
+        }
+    }
+}
+
+pub fn live_mode() -> LiveMode {
+    LiveMode::from_option(&crate::udp_video::opt::get(keys::OPTION_ENABLE_FAST_ABR))
+}
+
+/// b23, enable-fast-abr=auto: live for a connection while the viewer is on the internet, sends
+/// per-frame feedback, and the host's pointer is captured by a game or was released less than
+/// 120 s ago. One display is the estimator's own eligibility rule ("displays").
+pub fn auto_gate(internet: bool, feedback: bool, game: bool) -> bool {
+    internet && feedback && game
+}
+
+/// b27: `auto_gate`, also open without a game while a live UDP lane carries the video (all
+/// three b26c stops ran with the legacy controller raising the rate into overuse).
+pub fn auto_gate_lane(internet: bool, feedback: bool, game: bool, lane_live: bool) -> bool {
+    auto_gate(internet, feedback, game || lane_live)
+}
+
+/// b27: the ratio a new live lane starts the stream at after a TCP fallback: `last` (the fast
+/// ABR's rate when the last lane stopped) within `[min, max]` (the floor, the latest quality
+/// with the WAN cap); None when the stream is already within `MIN_CHANGE` of it.
+pub fn lane_restart_ratio(last: f32, now: f32, min: f32, max: f32) -> Option<f32> {
+    let to = last.clamp(min, max.max(min));
+    ((to - now).abs() > MIN_CHANGE as f32 * now).then_some(to)
+}
+
+/// b27: the stream's configured kbps while connection `id`'s fast ABR drives it (live, on, its
+/// target registered with the stream), read when its live lane stops; None otherwise.
+pub fn lane_stop_kbps(id: i32) -> Option<(u32, u32)> {
+    let c = REGISTRY.lock().ok()?.get(&id).and_then(|w| w.upgrade())?;
+    if !c.drives() {
+        return None;
+    }
+    let qos = super::super::video_service::VIDEO_QOS.lock().ok()?;
+    qos.users.get(&id).and_then(|u| u.fast_ratio)?;
+    let kbps = qos
+        .kbps_at(qos.ratio)
+        .map(|k| k.round() as u32)
+        .filter(|k| *k > 0)?;
+    // b27 review: with the quality epoch, so a quality chosen while on TCP wins.
+    Some((kbps, qos.fast_epoch))
+}
+
+/// b27: a new live lane after a TCP fallback: the stream back at `kbps` (from `lane_stop_kbps`)
+/// instead of where the TestDelay loop took it on TCP, under the same conditions as a fast
+/// report (`VideoQoS::on_fast`). Returns the ratio change.
+pub fn lane_restart(id: i32, kbps: u32, epoch: u32) -> Option<(f32, f32)> {
+    let mut qos = super::super::video_service::VIDEO_QOS.lock().ok()?;
+    if !qos.in_vbr_state()
+        || qos.displays.len() != 1
+        || epoch != qos.fast_epoch
+        || !qos.users.get(&id).is_some_and(|u| u.counts())
+    {
+        return None;
+    }
+    let last = qos.ratio_for_kbps(kbps as f64)?;
+    let min = qos.min_ratio();
+    // b27 review: never above another counting viewer's fast target (as `fast_increase`).
+    let lowest = qos
+        .users
+        .iter()
+        .filter(|(uid, u)| **uid != id && u.counts())
+        .filter_map(|(_, u)| u.fast_ratio)
+        .fold(f32::INFINITY, f32::min);
+    let max = (qos.latest_quality().ratio() * super::MAX_BR_MULTIPLE)
+        .min(lowest)
+        .max(min);
+    let from = qos.ratio;
+    let to = lane_restart_ratio(last, from, min, max)?;
+    let now = qos.now();
+    qos.ratio = to;
+    qos.fast_change_at = Some(now);
+    Some((from, to))
+}
+
+// b23: the host pointer captured by a game now, and when it was last released (the cursor
+// service reports changes, Windows only).
+static POINTER_CAPTURED: AtomicBool = AtomicBool::new(false);
+static POINTER_RELEASED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// b23: the game counts as active this long after the pointer was released (as the viewer's
+/// playout policy).
+pub const GAME_HOLD: Duration = Duration::from_secs(120);
+
+/// b23: the host pointer is captured (`true`) by a game or not, at every cursor poll.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn on_pointer_captured(captured: bool) {
+    if !captured && POINTER_CAPTURED.load(Ordering::Relaxed) {
+        if let Ok(mut at) = POINTER_RELEASED_AT.lock() {
+            *at = Some(Instant::now());
+        }
+    }
+    POINTER_CAPTURED.store(captured, Ordering::Relaxed);
+}
+
+/// b23: a game holds the host pointer, or released it less than `GAME_HOLD` ago.
+pub fn pointer_game_active() -> bool {
+    POINTER_CAPTURED.load(Ordering::Relaxed)
+        || POINTER_RELEASED_AT
+            .lock()
+            .ok()
+            .and_then(|at| *at)
+            .is_some_and(|at| at.elapsed() < GAME_HOLD)
+}
+
+/// Whether a connection runs an estimator at all: shadow or live. `auto` counts on Windows
+/// only, the one platform with per-frame feedback (elsewhere it never goes live).
 pub fn enabled() -> bool {
-    live_option() || shadow_option()
+    match live_mode() {
+        LiveMode::On => true,
+        LiveMode::Auto if cfg!(windows) => true,
+        _ => shadow_option(),
+    }
 }
 
 /// The capture loop's wait slice while any connection runs an estimator: 2 frame periods,
@@ -1471,6 +2581,8 @@ struct LogState {
 struct Inner {
     est: FastEstimator,
     log: LogState,
+    // b30 harness: flags given by `set_flags` instead of the options.
+    flags_fixed: Option<AbrFlags>,
     #[cfg(windows)]
     tcp: Option<Arc<crate::platform::windows_qos::HostSocket>>,
 }
@@ -1482,19 +2594,27 @@ pub struct ConnFastAbr {
     on: AtomicBool,
     // enable-fast-abr=Y: decisions go to `VideoQoS::on_fast`. Flipped by the 1 s timer only.
     live: AtomicBool,
+    // b23, enable-fast-abr=auto: the connection's `auto_gate`, set by its 1 s timer.
+    gate: AtomicBool,
+    // b23: shared with the connection's live UDP lanes (ACK excess in, `fast_live` out).
+    signal: std::sync::OnceLock<Arc<crate::udp_video::host::LaneSignal>>,
     inner: Mutex<Inner>,
 }
 
 impl ConnFastAbr {
     pub fn new(id: i32, ack: bool) -> Arc<Self> {
-        let live = live_option();
+        let live = live_mode().live(false);
+        // Harness seam: `video-fast-tune` (unset in the product: the constants).
+        let tune = FastTune::from_option();
         let c = Arc::new(Self {
             id,
             epoch: Instant::now(),
             on: AtomicBool::new(true),
             live: AtomicBool::new(live),
+            gate: AtomicBool::new(false),
+            signal: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner {
-                est: FastEstimator::new(ack),
+                est: FastEstimator::with_tune(ack, tune),
                 log: LogState {
                     latency_log: latency_log_enabled(),
                     live_state: "-",
@@ -1503,6 +2623,7 @@ impl ConnFastAbr {
                     last_line: None,
                     skipped: 0,
                 },
+                flags_fixed: None,
                 #[cfg(windows)]
                 tcp: None,
             }),
@@ -1512,11 +2633,59 @@ impl ConnFastAbr {
         }
         LIVE.fetch_add(1, Ordering::Relaxed);
         log::info!("FASTABR {} conn={} ack={}", mode_name(live), id, ack as u8);
+        if tune != FastTune::default() {
+            log::info!("FASTABR {} conn={} tune {:?}", mode_name(live), id, tune);
+        }
         c
     }
 
     fn mode(&self) -> &'static str {
         mode_name(self.live.load(Ordering::Relaxed))
+    }
+
+    /// b23: the connection's lane signal (its live lanes' ACK excess; whether this estimator is
+    /// live, for the lane's QoS sample).
+    pub fn set_lane_signal(&self, signal: Arc<crate::udp_video::host::LaneSignal>) {
+        let _ = self.signal.set(signal);
+    }
+
+    /// b23, enable-fast-abr=auto: whether this connection's `auto_gate` holds now (the 1 s
+    /// timer, before `on_second`).
+    pub fn set_auto_gate(&self, gate: bool) {
+        self.gate.store(gate, Ordering::Relaxed);
+    }
+
+    // b23: the lane's newest ACK excess into the estimator (read, never called back into).
+    fn feed_lane(&self, inner: &mut Inner) {
+        if let Some((excess_us, at)) = self.signal.get().and_then(|s| s.rtt_excess()) {
+            inner
+                .est
+                .on_lane_rtt(self.us(at), excess_us as f64 / 1000.0);
+        }
+        if let Some(at) = self.signal.get().and_then(|s| s.win_hold()) {
+            inner.est.on_lane_hold(self.us(at));
+        }
+        // b30 `o`: the lane's one-way delay excess and receive rate (always read; the
+        // estimator uses them only with `o` on an internet viewer).
+        if let Some((excess_us, at, recv)) = self.signal.get().and_then(|s| lane_owd(s)) {
+            inner.est.on_lane_owd(
+                self.us(at),
+                excess_us as f64 / 1000.0,
+                recv.map(|r| r as f64),
+            );
+        }
+    }
+
+    /// b30 harness seam: the flags the once-a-second evaluation reads from the options
+    /// (`abr_flags`), given instead; None reads the options again.
+    #[allow(dead_code)] // tests and the lane simulator
+    pub fn set_flags(&self, flags: Option<AbrFlags>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.flags_fixed = flags;
+            if let Some(f) = flags {
+                inner.est.set_flags(f);
+            }
+        }
     }
 
     /// The TCP meter of the session socket (metered sockets only).
@@ -1549,6 +2718,26 @@ impl ConnFastAbr {
         }
     }
 
+    /// b23 (`tcp-video-pace`): the frame just dequeued is written paced, in about `expected`.
+    pub fn on_pace(&self, expected: Duration) {
+        if !self.on.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.est.on_pace(expected.as_micros() as u64);
+        }
+    }
+
+    /// b23: the paced write waited `waited` for the pacer in all (before `on_sent`).
+    pub fn on_paced(&self, waited: Duration) {
+        if !self.on.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.est.on_paced(waited.as_micros() as u64);
+        }
+    }
+
     /// A live UDP lane took a video frame off TCP now (no TCP write follows).
     pub fn on_lane(&self, msg: &Message) {
         if !self.on.load(Ordering::Relaxed) {
@@ -1563,6 +2752,12 @@ impl ConnFastAbr {
         let now = Instant::now();
         if let Ok(mut inner) = self.inner.lock() {
             inner.est.on_lane_frame(self.us(now), bytes as u32, vf.display);
+            // b23: the lane's ACK excess is a queue term between feedback batches.
+            if self.signal.get().is_some() {
+                self.feed_lane(&mut inner);
+                let d = inner.est.on_lane_tick(self.us(now));
+                self.after_eval(&mut inner, d);
+            }
         }
     }
 
@@ -1580,6 +2775,7 @@ impl ConnFastAbr {
         };
         #[cfg(windows)]
         self.feed_tcp(&mut inner);
+        self.feed_lane(&mut inner);
         let d = inner.est.on_write_end(self.us(now), vf.display);
         self.after_eval(&mut inner, d);
     }
@@ -1594,6 +2790,10 @@ impl ConnFastAbr {
         };
         #[cfg(windows)]
         self.feed_tcp(&mut inner);
+        self.feed_lane(&mut inner);
+        if let Some(loss) = input.loss {
+            super::ladder::note_loss(loss);
+        }
         let sample = FeedbackSample {
             at_us: self.us(input.at),
             q_owd_ms: input.q_owd_ms,
@@ -1622,6 +2822,7 @@ impl ConnFastAbr {
         };
         #[cfg(windows)]
         self.feed_tcp(&mut inner);
+        self.feed_lane(&mut inner);
         let d = inner.est.on_stall(self.us(now), waited.as_micros() as u64);
         self.after_eval(&mut inner, d);
     }
@@ -1629,8 +2830,12 @@ impl ConnFastAbr {
     /// From the connection's 1 s timer: the options, the encoder context, the report to the
     /// stream (live), the report window.
     pub fn on_second(&self) {
-        let live = live_option();
-        let on = live || shadow_option();
+        let mode = live_mode();
+        let gate = self.gate.load(Ordering::Relaxed);
+        let live = mode.live(gate);
+        // auto: the estimator keeps running in shadow while the gate is closed, so it has a
+        // target when the gate opens.
+        let on = live || shadow_option() || (mode == LiveMode::Auto && cfg!(windows));
         if self.on.swap(on, Ordering::Relaxed) != on {
             // Only this timer flips `on`; `Drop` reads it to undo this connection's share.
             if on {
@@ -1647,7 +2852,21 @@ impl ConnFastAbr {
         }
         let was_live = self.live.swap(live, Ordering::Relaxed);
         if was_live != live && on {
-            log::info!("FASTABR {} conn={} mode", mode_name(live), self.id);
+            log::info!(
+                "FASTABR {} conn={} mode{}",
+                mode_name(live),
+                self.id,
+                if mode == LiveMode::Auto {
+                    // Hand-back (live -> shadow): the ratio stays where it is, the TestDelay
+                    // loop and the lane's QoS sample take over again.
+                    format!(" live=auto gate={}", gate as u8)
+                } else {
+                    String::new()
+                }
+            );
+        }
+        if let Some(s) = self.signal.get().filter(|_| !(live && on)) {
+            s.set_fast_live(false);
         }
         let Ok(mut inner) = self.inner.lock() else {
             return;
@@ -1666,20 +2885,88 @@ impl ConnFastAbr {
         let now = Instant::now();
         #[cfg(windows)]
         self.feed_tcp(&mut inner);
+        self.feed_lane(&mut inner);
         let ctx = super::super::video_service::VIDEO_QOS
             .lock()
             .unwrap()
             .fast_context(self.id, live);
+        // b26: the connection classified the viewer as internet at login (`user_wan`).
+        let internet = super::super::video_service::VIDEO_QOS
+            .lock()
+            .unwrap()
+            .users
+            .get(&self.id)
+            .is_some_and(|u| u.wan.is_some());
+        inner.est.set_internet(internet);
+        self.second_locked(&mut inner, now, ctx, live, was_live);
+    }
+
+    /// Harness seam (lane simulator): `on_second` with the encoder context `ctx` given instead
+    /// of read from `VIDEO_QOS`, and no option re-read (the mode is what `on_second` last set,
+    /// or the creation's). Runs the same once-a-second evaluation, report to the stream and log
+    /// window as `on_second`, and returns the report the stream got (`set_kbps` None while not
+    /// live). The internet rules follow `set_internet`.
+    #[allow(dead_code)] // tests and the lane simulator
+    pub fn on_second_with(&self, now: Instant, ctx: Context) -> Report {
+        let none = Report {
+            epoch: ctx.epoch,
+            set_kbps: None,
+            step: None,
+        };
+        if !self.on.load(Ordering::Relaxed) {
+            return none;
+        }
+        let live = self.live.load(Ordering::Relaxed);
+        let Ok(mut inner) = self.inner.lock() else {
+            return none;
+        };
+        self.feed_lane(&mut inner);
+        self.second_locked(&mut inner, now, ctx, live, live);
+        let mut report = inner.est.report(None);
+        if !live {
+            report.set_kbps = None;
+            report.step = None;
+        }
+        report
+    }
+
+    /// Harness seam: the viewer is on an internet address (`on_second` takes it from
+    /// `VIDEO_QOS` instead).
+    #[allow(dead_code)] // tests and the lane simulator
+    pub fn set_internet(&self, on: bool) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.est.set_internet(on);
+        }
+    }
+
+    // The once-a-second evaluation with the inner lock held: `on_second` after its option and
+    // context reads, and `on_second_with`.
+    fn second_locked(
+        &self,
+        inner: &mut Inner,
+        now: Instant,
+        ctx: Context,
+        live: bool,
+        was_live: bool,
+    ) {
+        // b30: the flags of the profile in effect, through the options (`opt`), once a second.
+        let flags = inner.flags_fixed.unwrap_or_else(|| abr_flags(self.id));
+        inner.est.set_flags(flags);
         let d = inner.est.on_second(self.us(now), ctx);
-        self.after_eval(&mut inner, d);
+        self.after_eval(inner, d);
+        // b23: the lane leaves its ACK excess and loss penalty to this estimator only while it
+        // really sets the bitrate.
+        if let Some(s) = self.signal.get() {
+            s.set_fast_live(live && inner.est.ineligible().is_none());
+        }
         if live || was_live {
             // Once a second, decision or not: registers this connection's target with the
             // stream, or drops it (shadow again, not eligible).
-            self.push(&mut inner, None);
+            self.push(inner, None);
         }
         if inner.log.window_start.elapsed() >= crate::client::latency::REPORT_INTERVAL {
             if inner.log.latency_log {
-                self.log_window(&inner, ctx);
+                self.log_window(inner, ctx);
             }
             inner.est.counters = Counters::default();
             inner.log.q.clear();
@@ -1735,6 +3022,9 @@ impl ConnFastAbr {
     }
 
     fn after_eval(&self, inner: &mut Inner, d: Option<Decision>) {
+        if matches!(inner.est.state(), State::Overuse | State::Severe) {
+            super::ladder::note_congested();
+        }
         if inner.log.latency_log {
             let q = inner.est.last_q();
             inner.log.q.push(Duration::from_micros((q * 1000.0) as u64));
@@ -1797,9 +3087,15 @@ impl ConnFastAbr {
         let (r_send, r_acked) = e.last_rates();
         let target = e.target();
         log::info!(
-            "LATENCY fast conn={} mode={} live={} elig={} state={} meter={} ack={} k={:.2} set_kbps={} stream_kbps={} target_kbps={} would_set_kbps={} floor_kbps={} ceil_kbps={} c_kbps={} r_send_1s={:.0} r_send={:.0} r_acked={:.0} app_lim={} q={} t_hi_ms={:.0} st={}/{}/{}/{}/{} cuts={} severe={} rto={} rto_ign={} incs={} app_incs={} held={} floor={} fc={} stalls={} react_max_ms={:.0} k_rej={} applied={} refused={} resync={} fps_cap={}/{} fb={} loss_cuts={}",
+            "LATENCY fast conn={} mode={} opt={} gate={} live={} elig={} state={} meter={} ack={} k={:.2} set_kbps={} stream_kbps={} target_kbps={} would_set_kbps={} floor_kbps={} ceil_kbps={} c_kbps={} r_send_1s={:.0} r_send={:.0} r_acked={:.0} app_lim={} q={} q_rtt={} t_hi_ms={:.0} st={}/{}/{}/{}/{} cuts={} severe={} rto={} rto_ign={} incs={} app_incs={} held={} hold_silence={} floor={} fc={} stalls={} react_max_ms={:.0} k_rej={} applied={} refused={} resync={} fps_cap={}/{} fb={} loss_cuts={} pace_stall_ign={} cut_reason={} base_kbps={} t_hi_src={} abr={} applim_held={} restores={} q_owd1={} {}{}",
             self.id,
             self.mode(),
+            match live_mode() {
+                LiveMode::On => "Y",
+                LiveMode::Off => "N",
+                LiveMode::Auto => "auto",
+            },
+            self.gate.load(Ordering::Relaxed) as u8,
             inner.log.live_state,
             e.ineligible().unwrap_or("yes"),
             e.state().letter(),
@@ -1818,6 +3114,8 @@ impl ConnFastAbr {
             r_acked,
             e.app_limited() as u8,
             crate::client::latency::format_summary(inner.log.q.summary()),
+            e.lane_rtt_ms()
+                .map_or_else(|| "-".to_owned(), |q| format!("{q:.1}")),
             e.t_hi(),
             c.states[0],
             c.states[1],
@@ -1831,6 +3129,7 @@ impl ConnFastAbr {
             c.incs,
             c.app_incs,
             c.held,
+            c.silence_holds,
             c.floor,
             c.false_cuts,
             c.stalls,
@@ -1843,6 +3142,27 @@ impl ConnFastAbr {
             fmt_fps(ctx.auto_fps),
             c.feedback,
             c.loss_cuts,
+            c.pace_stalls,
+            if c.cut_reason.is_empty() {
+                "-"
+            } else {
+                c.cut_reason
+            },
+            fmt_kbps(c.cut_base_kbps),
+            e.t_hi_src(),
+            // b30: the area-5 flags in effect, and what `a` did.
+            e.flags().letters(),
+            c.applim_held,
+            c.restores,
+            e.lane_owd_ms()
+                .map_or_else(|| "-".to_owned(), |q| format!("{q:.1}")),
+            // b30 (B30-SPEC 1.1): `prof=A|B flags=<letters> caps=<hex>`, caps active for this
+            // connection.
+            crate::udp_video::host::log_fields(
+                crate::udp_video::host::wan_flags_now(self.id).caps()
+            ),
+            // Harness: `latency-run-tag`.
+            crate::udp_video::opt::run_tag_field(),
         );
     }
 }
@@ -1874,6 +3194,9 @@ impl Drop for ConnFastAbr {
         if self.on.load(Ordering::Relaxed) {
             LIVE.fetch_sub(1, Ordering::Relaxed);
         }
+        if let Some(s) = self.signal.get() {
+            s.set_fast_live(false);
+        }
         #[cfg(windows)]
         if let Ok(inner) = self.inner.lock() {
             if let Some(t) = inner.tcp.as_ref() {
@@ -1881,6 +3204,15 @@ impl Drop for ConnFastAbr {
             }
         }
     }
+}
+
+// b30 `o`: the lane's one-way delay excess (µs), when it was measured, and the viewer's receive
+// rate (kbps, None while 0), from the connection's `LaneSignal` (area 2 publishes them from the
+// viewer's `FrameTiming`).
+fn lane_owd(signal: &crate::udp_video::host::LaneSignal) -> Option<(u32, Instant, Option<u32>)> {
+    let (excess_us, at) = signal.owd_excess()?;
+    let recv = signal.recv_rate_kbps();
+    Some((excess_us, at, (recv > 0).then_some(recv)))
 }
 
 fn mode_name(live: bool) -> &'static str {
@@ -1905,8 +3237,347 @@ fn fmt_kbps(v: Option<f64>) -> String {
 }
 
 fn latency_log_enabled() -> bool {
-    Config::get_option(keys::OPTION_ENABLE_LATENCY_LOG) == "Y"
+    crate::udp_video::opt::get(keys::OPTION_ENABLE_LATENCY_LOG) == "Y"
 }
 
 #[cfg(test)]
 mod tests;
+
+/// Harness seams (`FastTune`, `on_second_with`).
+#[cfg(test)]
+mod tune_tests;
+
+/// b30 (area 5): `a` and `o` on an internet viewer's live lane.
+#[cfg(test)]
+mod b30_tests {
+    use super::*;
+
+    const CEIL: f64 = 6000.0;
+
+    fn ctx(stream: f64) -> Context {
+        Context {
+            configured_kbps: stream as u32,
+            fps: 60,
+            floor_kbps: 500,
+            ceil_kbps: CEIL as u32,
+            quality: 0.67,
+            vbr: true,
+            stream_kbps: stream as u32,
+            displays: 1,
+            live: true,
+            ..Default::default()
+        }
+    }
+
+    fn est(internet: bool, flags: &str) -> FastEstimator {
+        let mut e = FastEstimator::new(false);
+        e.set_internet(internet);
+        e.set_flags(AbrFlags::parse(flags));
+        e
+    }
+
+    // What the lane and the viewer report at one 50 ms tick.
+    #[derive(Clone, Copy, Default)]
+    struct Path {
+        // ACK round trip excess, one-way excess (ms), lane receive rate (kbps).
+        rtt: Option<f64>,
+        owd: Option<f64>,
+        recv: Option<f64>,
+        // The feedback batch's queue and GCC verdict.
+        fb_q: f64,
+        overuse: bool,
+        // The send window held the capture loop.
+        hold: bool,
+    }
+
+    fn calm(_: u64) -> Path {
+        Path {
+            fb_q: 2.0,
+            ..Default::default()
+        }
+    }
+
+    // `secs` of 50 ms ticks: `fps` lane frames a second carrying `sent(stream)` kbps, the
+    // lane's signals and a feedback batch every tick, `on_second` every second. With `follow`
+    // the stream moves on a decision as `VideoQoS::on_fast` moves it; else it stays.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        est: &mut FastEstimator,
+        t: &mut u64,
+        stream: &mut f64,
+        secs: f64,
+        fps: u64,
+        follow: bool,
+        sent: &dyn Fn(f64) -> f64,
+        path: &dyn Fn(u64) -> Path,
+    ) -> Vec<Decision> {
+        let mut out = Vec::new();
+        let end = *t + (secs * 1e6) as u64;
+        while *t < end {
+            *t += 50_000;
+            let tick = *t / 50_000;
+            let n = tick * fps / 20 - (tick - 1) * fps / 20;
+            let kbps = sent(*stream);
+            let bytes = (kbps * 1000.0 / 8.0 / fps as f64) as u32;
+            for i in 0..n {
+                est.on_lane_frame(*t - 1_000 * (n - 1 - i), bytes, 0);
+            }
+            let p = path(*t);
+            if let Some(r) = p.rtt {
+                est.on_lane_rtt(*t, r);
+            }
+            if let Some(o) = p.owd {
+                est.on_lane_owd(*t, o, p.recv.or(Some(kbps)));
+            }
+            if p.hold {
+                est.on_lane_hold(*t);
+            }
+            let s = FeedbackSample {
+                at_us: *t,
+                q_owd_ms: Some(p.fb_q),
+                overuse: p.overuse,
+                recv_kbps: Some(kbps),
+                viewer_ms: Some(20.0),
+                loss: Some(0.0),
+            };
+            let mut ds: Vec<Decision> = est.on_feedback(s).into_iter().collect();
+            if *t % 1_000_000 == 0 {
+                ds.extend(est.on_second(*t, ctx(*stream)));
+            }
+            for d in ds {
+                if follow {
+                    *stream = match d.kind {
+                        Kind::Increase => (*stream * d.to_kbps / d.from_kbps)
+                            .min(d.set_kbps)
+                            .max(*stream),
+                        _ => d.set_kbps.min(*stream),
+                    }
+                    .min(CEIL);
+                }
+                out.push(d);
+            }
+        }
+        out
+    }
+
+    fn cuts(d: &[Decision]) -> usize {
+        d.iter().filter(|d| d.kind != Kind::Increase).count()
+    }
+
+    // The b27 trace: 13 kbps on the wire (a static screen) under 4000 applied, the ACK round
+    // trip excess 89..215 ms over a slow uplink, the send window held by those ACKs.
+    fn b27_trace(t: u64) -> Path {
+        Path {
+            rtt: Some(89.0 + ((t / 50_000 * 37) % 127) as f64),
+            fb_q: 5.0,
+            hold: true,
+            ..Default::default()
+        }
+    }
+
+    fn b27_run(e: &mut FastEstimator) -> Vec<Decision> {
+        let (mut t, mut stream) = (0u64, 4000.0);
+        let _ = run(e, &mut t, &mut stream, 5.0, 60, true, &|s| s, &calm);
+        assert_eq!(e.ineligible(), None);
+        run(e, &mut t, &mut stream, 20.0, 10, true, &|_| 13.0, &b27_trace)
+    }
+
+    #[test]
+    fn b30_abr_flags_parse_and_letters() {
+        let f = AbrFlags::parse("AhUoclvxyz");
+        assert!(f.applim && f.owd && f.ceiling && f.ladder && f.vfps_cap);
+        assert_eq!(f.letters(), "aoclv");
+        assert_eq!(AbrFlags::parse("-"), AbrFlags::default());
+        assert_eq!(AbrFlags::default().letters(), "-");
+        assert_eq!(AbrFlags::parse("hu").letters(), "-");
+    }
+
+    #[test]
+    fn b30_abr_applim_b27_trace_no_cut() {
+        // b27 (no flag): the lane-hold override made the trace "network-limited": it cut.
+        let mut b27 = est(true, "-");
+        let d = b27_run(&mut b27);
+        assert!(cuts(&d) > 0, "{:?}", d);
+        // `a`: zero cuts.
+        let mut a = est(true, "a");
+        let d = b27_run(&mut a);
+        assert_eq!(cuts(&d), 0, "{:?}", d);
+        assert_eq!(a.counters.cut_reason, "app_lim");
+        assert!(a.counters.applim_held > 0 || a.counters.held > 0, "{:?}", a.counters);
+    }
+
+    #[test]
+    fn b30_abr_applim_real_overuse_still_cuts() {
+        let mut e = est(true, "a");
+        let (mut t, mut stream) = (0u64, 4000.0);
+        let _ = run(&mut e, &mut t, &mut stream, 5.0, 60, true, &|s| s, &calm);
+        let queue = |_| Path {
+            fb_q: 150.0,
+            overuse: true,
+            hold: true,
+            ..Default::default()
+        };
+        let d = run(&mut e, &mut t, &mut stream, 3.0, 60, true, &|s| s, &queue);
+        assert!(cuts(&d) > 0, "{:?}", d);
+        assert!(stream < 3500.0, "{stream}");
+        assert_eq!(e.counters.applim_held, 0);
+    }
+
+    #[test]
+    fn b30_abr_applim_restore_once_per_10_s() {
+        let mut e = est(true, "a");
+        let (mut t, mut stream) = (0u64, 4000.0);
+        let idle = |_: f64| 13.0;
+        let full = |s: f64| s;
+        // The stream stays at 4000 (the estimator's increases are not taken).
+        let _ = run(&mut e, &mut t, &mut stream, 5.0, 60, false, &full, &calm);
+        let before = e.target().unwrap();
+        assert!((before - 4000.0).abs() < 5.0, "{before}");
+        // Idle at 4000, then the stream comes down under it (another viewer, the backstop) and
+        // the target follows it.
+        let episode = |e: &mut FastEstimator, t: &mut u64, stream: &mut f64| {
+            *stream = 4000.0;
+            let _ = run(e, t, stream, 1.0, 10, false, &idle, &calm);
+            *stream = 2000.0;
+            let _ = run(e, t, stream, 2.0, 10, false, &idle, &calm);
+            assert!(e.target().unwrap() < 0.6 * before, "{:?}", e.target());
+            // The content is back.
+            run(e, t, stream, 2.0, 60, true, &full, &calm)
+        };
+        let d = episode(&mut e, &mut t, &mut stream);
+        assert_eq!(e.counters.restores, 1, "{:?}", d);
+        // The restore is the one jump (the recovery's own steps are a few percent).
+        let jumps: Vec<_> = d
+            .iter()
+            .filter(|d| d.kind == Kind::Increase && d.to_kbps > 1.5 * d.from_kbps)
+            .collect();
+        assert_eq!(jumps.len(), 1, "{:?}", d);
+        let r = jumps[0];
+        assert!((r.to_kbps - before).abs() < 1.0, "{r:?} {before}");
+        assert!(stream > 3900.0, "{stream}");
+        // A second episode within 10 s of the restore: no restore.
+        let _ = episode(&mut e, &mut t, &mut stream);
+        assert_eq!(e.counters.restores, 1);
+        // Later than that: once again.
+        let _ = run(&mut e, &mut t, &mut stream, 1.0, 10, false, &idle, &calm);
+        let _ = episode(&mut e, &mut t, &mut stream);
+        assert_eq!(e.counters.restores, 2);
+    }
+
+    #[test]
+    fn b30_abr_flags_leave_lan_unchanged() {
+        let runs = |flags: &str| {
+            let mut e = est(false, flags);
+            let d = b27_run(&mut e);
+            d.iter()
+                .map(|d| (d.kind, d.at_us, d.to_kbps.round() as i64))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(runs("-"), runs("aoclv"));
+    }
+
+    // Uplink-only jitter: the ACK round trip excess swings 100..200 ms, the one-way excess of
+    // the downlink stays 3..8 ms.
+    fn uplink_jitter(t: u64) -> Path {
+        let i = t / 50_000;
+        Path {
+            rtt: Some(100.0 + ((i * 53) % 101) as f64),
+            owd: Some(3.0 + (i % 6) as f64),
+            fb_q: 3.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn b30_abr_owd_uplink_jitter_no_cut() {
+        let go = |flags: &str| {
+            let mut e = est(true, flags);
+            let (mut t, mut stream) = (0u64, 4000.0);
+            let calm_owd = |_| Path {
+                owd: Some(4.0),
+                fb_q: 2.0,
+                ..Default::default()
+            };
+            let _ = run(&mut e, &mut t, &mut stream, 5.0, 60, true, &|s| s, &calm_owd);
+            run(&mut e, &mut t, &mut stream, 10.0, 60, true, &|s| s, &uplink_jitter)
+        };
+        // Without `o` the ACK excess is the queue: cuts.
+        assert!(cuts(&go("-")) > 0);
+        // With `o` the uplink's share is left out.
+        let d = go("o");
+        assert_eq!(cuts(&d), 0, "{:?}", d);
+    }
+
+    #[test]
+    fn b30_abr_owd_downlink_ramp_cuts_within_300_ms() {
+        let mut e = est(true, "o");
+        let (mut t, mut stream) = (0u64, 4000.0);
+        let calm_owd = |_| Path {
+            owd: Some(4.0),
+            fb_q: 2.0,
+            ..Default::default()
+        };
+        let _ = run(&mut e, &mut t, &mut stream, 5.0, 60, true, &|s| s, &calm_owd);
+        assert_eq!(e.ineligible(), None);
+        let t_hi = e.t_hi();
+        let start = t;
+        // The downlink queue grows 0.4 ms per ms (a link at 0.7 of what is sent).
+        let ramp = move |at: u64| Path {
+            owd: Some(4.0 + 0.4 * (at - start) as f64 / 1000.0),
+            fb_q: 2.0,
+            ..Default::default()
+        };
+        let d = run(&mut e, &mut t, &mut stream, 1.0, 60, true, &|s| s, &ramp);
+        let cross = start + ((t_hi - 4.0) / 0.4 * 1000.0) as u64;
+        let cut = d
+            .iter()
+            .find(|d| d.kind == Kind::Cut)
+            .unwrap_or_else(|| panic!("no cut, t_hi {t_hi}: {d:?}"));
+        assert!(cut.at_us <= cross + 300_000, "{} {} {cut:?}", cut.at_us, cross);
+        // 0.85 x the receive rate (about what is sent at full rate).
+        assert!(
+            (cut.to_kbps - 0.85 * cut.from_kbps).abs() < 0.03 * cut.from_kbps,
+            "{cut:?}"
+        );
+    }
+
+    #[test]
+    fn b30_abr_owd_cut_floor_and_no_signal_without_flag() {
+        let mut e = est(true, "o");
+        let (mut t, mut stream) = (0u64, 4000.0);
+        let calm_owd = |_| Path {
+            owd: Some(4.0),
+            fb_q: 2.0,
+            ..Default::default()
+        };
+        let _ = run(&mut e, &mut t, &mut stream, 5.0, 60, true, &|s| s, &calm_owd);
+        let slow = |_| Path {
+            owd: Some(150.0),
+            recv: Some(1000.0),
+            fb_q: 2.0,
+            overuse: true,
+            ..Default::default()
+        };
+        let d = run(&mut e, &mut t, &mut stream, 1.0, 60, true, &|s| s, &slow);
+        let cut = d.iter().find(|d| d.kind == Kind::Cut).expect("cut");
+        assert!((cut.to_kbps - OWD_CUT_FLOOR_KBPS).abs() < 1.0, "{cut:?}");
+        // Without `o` the one-way signal is not read at all.
+        let mut e = est(true, "-");
+        e.on_lane_owd(1_000, 500.0, Some(100.0));
+        assert_eq!(e.fresh_owd(1_000), None);
+        assert_eq!(e.fresh_owd_recv(1_000), None);
+        assert!(!e.owd_rising(1_000));
+    }
+
+    #[test]
+    fn b30_abr_conn_flags_seam() {
+        let c = ConnFastAbr::new(-30_005, false);
+        c.set_internet(true);
+        c.set_flags(Some(AbrFlags::parse("ao")));
+        let _ = c.on_second_with(Instant::now(), ctx(4000.0));
+        assert_eq!(c.inner.lock().unwrap().est.flags(), AbrFlags::parse("ao"));
+        c.set_flags(Some(AbrFlags::default()));
+        let _ = c.on_second_with(Instant::now(), ctx(4000.0));
+        assert_eq!(c.inner.lock().unwrap().est.flags(), AbrFlags::default());
+    }
+}

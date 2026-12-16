@@ -22,6 +22,10 @@
 //! - `shadow`: UDP/TCP pairing and window statistics.
 //! - `rfi`: reference frame invalidation requests and recovery frames between the connections
 //!   and the capture loops (M22).
+//! - `gdr`: intra-refresh waves instead of key frames (b23): per-lane routing and the budget.
+//! - `caps`: b30 lane capability bits and the viewer's flag letters (B30-SPEC 2.2).
+//! - `retx`: b30 host retransmit ring for NACK; `nack`: b30 viewer NACK scheduling; `input`:
+//!   b30 viewer input over the lane (stubs until their areas fill them in).
 //!
 //! Platform-neutral code; only socket options are Windows-specific. Hosts offer and viewers
 //! advertise only on Windows, so other platforms compile it and never use it.
@@ -29,18 +33,37 @@
 // Parts of these are staged for M21-M24 (WAN path classes, FEC fields, accessors); the shadow
 // probe and the live lane use the rest.
 #[allow(dead_code)]
+pub mod caps;
+#[allow(dead_code)]
 pub mod crypto;
 pub mod fec;
 #[allow(dead_code)]
 pub mod fragment;
+pub mod gdr;
 pub mod host;
 #[allow(dead_code)]
+pub mod input;
+#[allow(dead_code)]
 pub mod lane;
+#[allow(dead_code)]
+pub mod nack;
 pub mod net;
+#[allow(dead_code)]
+pub mod netem;
+#[allow(dead_code)]
+pub mod opt;
 #[allow(dead_code)]
 pub mod pacing;
 #[allow(dead_code)]
 pub mod packet;
+#[allow(dead_code)]
+pub mod retx;
 pub mod rfi;
 pub mod shadow;
+/// Tier R viewer netem shim (harness only; off unless `agent::view` installs it).
+pub mod shim;
+#[cfg(feature = "lane-sim")]
+pub mod sim;
+#[allow(dead_code)]
+pub mod trace;
 pub mod viewer;

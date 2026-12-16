@@ -47,7 +47,7 @@ percentiles). `n/a` means no sample in the window.
 ### Host
 
 ```
-LATENCY server display=0 fps=29.8 spf=33ms grab=… encode=… wait=… send=… sleep=… sent=149 skipped=0 idle=12 send_slow=0 age=… kbps=8130 set_kbps=4096 maxf=61234 key=1 keymax=61234 qchg=1 qchg_key=0 gap=n/a pacing=deadline reanchor=0 rkey=0 rkept=0 rmerge=0 refine=0 vfps=0 vfchg=0 gpuprio=off rfi=0 rfi_idr=0 rfi_kept=0 rfi_max=0 qos_sig=tcp
+LATENCY server display=0 fps=29.8 spf=33ms grab=… encode=… wait=… send=… sleep=… sent=149 skipped=0 idle=12 send_slow=0 age=… kbps=8130 set_kbps=4096 maxf=61234 key=1 keymax=61234 qchg=1 qchg_key=0 gap=n/a pacing=deadline reanchor=0 rkey=0 rkept=0 rmerge=0 refine=0 vfps=0 vfchg=0 gpuprio=off rfi=0 rfi_idr=0 rfi_kept=0 rfi_max=0 qos_sig=tcp cap=- out=1920x1080 scale=vp redup=0
 ```
 
 | Field | Meaning |
@@ -85,6 +85,13 @@ LATENCY server display=0 fps=29.8 spf=33ms grab=… encode=… wait=… send=…
 | `vfps` | Windows host, virtual framerate (`nvenc-nominal-fps` > 0, nvenc encoders only): the frame rate the encoder's bitrate is scaled for at the end of the window, the QoS fps cap, or with `nvenc-fps-from-send-rate=Y` the encoded frames per second kept between half the cap and the cap. 0: off (option 0, another encoder, or the encoder refused a rate and was reset to `nvenc-nominal-fps`). When the encoder refuses a rate and also the reset to nominal (in practice only the NVENC SDK driver, whose Reconfigure can fail), it keeps the last applied value, the rate the encoder is stuck at, until the capture restarts; a warning `virtual fps: ... stays at N fps until restart` marks this. Either way later cap changes are not applied until the capture restarts. |
 | `vfchg` | how often `vfps` changed in the window (each one is an IDR-free nvenc reconfigure with the next frame) |
 | `gpuprio` | Windows host (roadmap M17): what this capture loop's start applied. `off`: neither `enable-host-gpu-priority` nor `enable-host-dwm-mmcss` was `Y` (also on other platforms). `gpu`: GPU priority on and in effect (process class `high`/`above_normal`/`held`/`kept:…`, or `SetGPUThreadPriority` on the capture device returned success); `gpu-failed`: the option is on but neither took effect. `dwm`: `DwmEnableMMCSS(TRUE)` succeeded (or was already on); `dwm-failed`: the option is on but the call failed or is unavailable. Both options on: the parts joined by `+` (`gpu+dwm`, `gpu-failed+dwm`, `gpu+dwm-failed`, `gpu-failed+dwm-failed`). Labels A/B windows; the return codes are in the `LATENCY server gpu_priority` line of the same capture start (below). |
+| `cap` / `out` / `scale` / `redup` | Host stream resolution (see "Host: stream size" below): `stream-max-resolution` (`-`: none), the size the encoder was opened at, `vp` when that is below the display's current size (scaled in hwcodec's VideoProcessor blit) or `off`, and display mode changes in the window that kept the encoder (in-place re-duplication). |
+| `nvenc_ms` | b23, hwcodec's NV SDK driver only: per frame, the encode call from the texture copy and submit to the bitstream lock's return (encode time without capture and conversion), p50/p95/max; `n/a` on other encoders |
+| `kbps_cfg` | b23: the kbps the stream's curve last gave an encoder that takes kbps (the NV SDK driver; with `wan-max-kbps` scaled); `-` for encoders on the ratio path |
+
+b23 baseline before A/B runs of the b23 tricks (same day, same hotspot, b22 build): `maxf` p99,
+`keymax`, lateness p95, D p95, `rfi_idr`, lane ends. The NV driver's pass criterion is `maxf` p99
+below that baseline (its VBV is soft) and no `nv_rfi` restart at session start.
 
 `age`, `kbps`, `maxf`, `key`, `keymax`, `qchg`, `qchg_key`, `reanchor`, `rkey`, `rkept`,
 `rmerge`, `refine`, `vfchg` and the `rfi` fields are only counted while logging is on, like the
@@ -102,6 +109,30 @@ connection's frames, so compare TCP and UDP runs field by field with care:
 
 Not covered: the re-encode of the last image that non-latency-free encoders
 (mediacodec, videotoolbox) do on idle iterations.
+
+### Host: per-frame records (harness Tier R)
+
+With `enable-latency-log=Y` and the host option `udp-video-frame-log=Y` the capture loop also
+logs one record per captured frame, batched into lines: a line is written with the first captured
+frame a second or more after the previous line (or at 256 records), and when the loop ends:
+
+```
+LATENCY frames display=0 loop=1765000123456 n=60 f=16:16702:850:4120:14210:0:1,33:33391:812:3980:13870:0:1,... run=r1206a_p0_A
+```
+
+- `loop`: the capture loop's pts origin as Unix ms; a new value means a new loop whose pts start
+  from 0 again.
+- One record per frame, `pts:cap_us:age_us:enc_us:bytes:key:sent`:
+  - `pts`: the frame's pts as sent (ms since the loop origin, truncated; the viewer sees the same).
+  - `cap_us`: when the capturer returned the frame, us since the loop origin.
+  - `age_us`: the DXGI present age at acquire (QPC minus `LastPresentTime`), `-` without one.
+    `cap_us - age_us` is the frame's present on the host clock (late by the copy after acquire).
+  - `enc_us`: from `cap_us` until the encoded frame was queued to the connections (`encode`).
+  - `bytes` / `key`: the encoder output and whether it held a key frame (`-` / `-` when the
+    encode failed); `sent`: 1 if at least one connection got it.
+- Kept-image re-encodes (refresh key frames, static refine, RFI recovery) are not recorded.
+- The option is read when the loop starts and at each 5 s window; turning it off flushes the
+  waiting records.
 
 ### Host: key frame refresh, VBV and static refine (roadmap M13/M14)
 
@@ -238,7 +269,75 @@ Log lines (always, not gated by `enable-latency-log`; hwcodec lines carry `[UTIL
 | `vram encoder: the NV SDK driver failed to open, FFmpeg nvenc stays (no RFI in this process)` / `… failed, FFmpeg nvenc from the next start` | M22: the NV SDK driver could not be opened, or its encodes failed (the capture loop's usual encode-failure restart): FFmpeg nvenc for the rest of the process, hardware encoding stays on |
 | `switch to the NV SDK driver for reference frame invalidation` | M22: a lane wants RFI while the running HEVC encoder is FFmpeg nvenc: one capture restart, `reason=nv_rfi` |
 
-### Host: capture restarts, connection loop, transport
+### Host: stream size (b23)
+
+```
+LATENCY stream_size display=0 host=2560x1440 viewers=1920x1080 cap=- out=1920x1080 reason=viewer
+LATENCY switch source=monitor display=0 reason=mode_change restarts=0 gap_ms=14 host=1920x1080 out=1920x1080
+LATENCY stream_size viewer conn=3 Unknown -> Known(1920, 1080)
+LATENCY stream_size display=0 switch_display sent at start
+LATENCY stream_size peer_info unchanged, not sent
+LATENCY client stream_size monitor=1920x1080 native=false
+LATENCY client decoder display=0 size=1920x1080
+```
+
+A Windows host with a texture encoder on hwcodec's FFmpeg or MFX driver and the in-process DXGI
+capturer (`stream-scale`, default on) encodes each display at most at the largest screen of its
+viewers, then `stream-max-resolution`, aspect kept, never up, even sizes; hwcodec scales the
+captured texture in the BGRA -> NV12 blit it runs anyway. The host reports the display at that
+size (real origin, scale 1.0) in the login `PeerInfo`, the display service's `PeerInfo` and every
+`SwitchDisplay`, maps absolute mouse input (both the control and the show-my-cursor branch) from
+that size to the real one and `CursorPosition` back; relative moves, wheel and trackpad are left
+alone. Fork desktop viewers send their largest local monitor (physical pixels) at login
+(`OptionMessage.viewer_max_resolution`) and the per-peer toggle "Native stream resolution"
+(`native-stream`, `OptionMessage.native_stream`, at login and when toggled). Stock and Android
+viewers send nothing: with no cap their displays stay native, but a display mode change of the
+same aspect ratio that is not smaller keeps the encoder's size ("latch"). A viewer's resolution
+request (Resolution menu, "Original") releases the latch for the mode change it causes.
+
+| Line / field | Meaning |
+|---|---|
+| `LATENCY stream_size display=` | once per encoder open: `host` the display's size, `viewers` what each viewer of the display reported (`WxH`, `native`, `unknown`), `cap` the host option, `out` the encoder size. `reason`: `viewer`, `cap`, `native`, `latch` (encoder can scale, no size to go by), `off` (`stream-scale=N`), `cpu_path` (not the texture encoder with the in-process DXGI capturer: GDI, portable service, magnifier privacy mode, camera, software/RAM encoders), `driver` (native AMF or NV SDK driver), `rfi` (an unscaled encoder that opens with RFI: RFI wins). A scaled encoder never opens with RFI. |
+| `reason=mode_change restarts=0` | after `ACCESS_LOST` (or the 1 s display check) the capturer duplicated the output again on the same device and the encoder kept its size: no restart, no `SwitchDisplay`, no key frame. At most 5 in 2 s per capture loop; a re-duplication that still fails after 300 ms of retries restarts capture as `dxgi_access_lost` (a DXGI recovery attempt; with the attempts used up it falls back to GDI as before). A new size (another aspect ratio, a smaller mode, a new limit) restarts as `display_changed`. |
+| `switch_display sent at start` | the capture loop's first frame has another size than the viewers were told (login prediction, a fallback to GDI or VP9, a screenshot, a restart after the latch kept the encoder's size through a mode change): a `SwitchDisplay` goes out first. Only where the stream size is or was involved (scaled, or a scale-capable encoder); otherwise as before. |
+| `peer_info unchanged` | the display list changed only in what the stream size hides: no `PeerInfo`, so the viewers do not refresh their video. |
+| `LATENCY client stream_size` | the viewer's login: the size it reported and its native request |
+| `LATENCY client decoder ... size=` | the first decoded frame's size of each decoder |
+
+Known limits: the viewer's Resolution menu and "Original" item compare against the stream size;
+the all-displays view shows gaps where a display is reported smaller; the remote cursor is drawn
+at its real bitmap size (about 1.33x at 1440p to 1080p); a mode change that moves another
+display's origin still sends `PeerInfo`; at `wan-max-image-quality` 100 the bitrate ceiling
+follows the smaller size (about 4.8 instead of 6.6 Mbps at 1080p HEVC). A viewer leaving keeps the
+stream size until the next restart.
+
+### Host: resolution ladder, QP, slices (b23)
+
+```
+LADDER shadow display=0 rung=1920x1080 -> 1600x900 bpp=0.038 qp=37 kbps_cfg=4700 fps=60 loss=0.000 lad=down (would step)
+LADDER shadow display=0 rung=1920x1080 bpp=0.053 qp=27 kbps_cfg=6600 fps=60 loss=0.000 lad=hold(ok)
+LADDER display=0 live refused: the encoder cannot change its size in place (no NV SDK driver set_size); shadow
+vram encoder: NV SDK driver kbps=6600 fps=60 vbv_frames=2 vbv_kb=27 mp=0 slices=1 gdr_frames=0
+```
+
+`stream-ladder` (host, default `shadow`; `N` off; `Y` is refused and runs as shadow until the NV
+SDK driver can change its encode size in place) runs a ladder per monitor capture loop once a
+second and only logs what it would do. Rungs: the encoder's size, then heights 1080/900/720/540
+below it at its aspect ratio (widths multiples of 8). Inputs: the configured kbps (`kbps_cfg`, or
+the encoder's bitrate on the ratio path), the loop's frame rate, the encoder's QP median of the
+second (NV SDK driver `frameAvgQP`, FFmpeg nvenc's `AV_PKT_DATA_QUALITY_STATS`; `-` elsewhere),
+whether any viewer's fast estimator was in OVERUSE/SEVERE in the last 1.5 s, and the last
+feedback loss rate. Down one rung: budget bpp < 0.040 for 3 s, or QP > 36 for 3 s with bpp < 0.06;
+a cut of 40% or more steps at once (two rungs if needed). Up: bpp at the upper rung >= 0.055, QP <
+28 for 8 s, no cut for 10 s, loss < 2%. 5 s between steps, 15 s between up-steps; an up-step
+followed by a cut within 10 s is undone (`lad=undo`) and the next up waits 30, 60, then 120 s. The
+shadow keeps its own virtual rung, so "would step" lines follow each other the way live steps
+would. Hold lines only with `enable-latency-log=Y`, every 10 s. Verify: "would step" lines match
+blocky moments, at most about 2 per minute.
+
+`nvenc-slices` (host, default 1): slices per picture of FFmpeg nvenc and the NV SDK driver (AMF
+and QSV unchanged), read at encoder open; for a one-off bit-cost A/B (try 4), no early send.
+
 
 ```
 LATENCY switch source=monitor display=0 reason=refresh restarts=1 gap_ms=187 not_logged=0
@@ -250,7 +349,7 @@ TRANSPORT host conn=3 type=TCP-punch peer=192.0.2.10:52311 secure=true detail=ac
 |---|---|
 | `LATENCY switch` | one line per completed capture restart (`gap`), with logging on, at most one per source and display per second. A capture restart is any error return of the capture loop (`run()` in `video_service.rs`), which the service restarts: a `SWITCH` (refresh, codec change, new subscriber, …) or an error. |
 | `source` / `display` | `monitor` or `camera`, and the display index. Gaps are kept per source and display. |
-| `reason` | why the first restart of the gap happened. For a `SWITCH`: `refresh` (a viewer's `RefreshVideo`; also when a requested refresh was served by a fresh capture start), the `enable-refresh-keyframe` reasons below, `codec`, `nv_rfi` (M22: switch to the NV SDK driver), `portable_service`, `i444`, `gdi_vram`, `screenshot`, `dxgi_access_lost`, `scale` (Android), `privacy_mode`, `new_subscriber`, `encode_fail`, `encoder_need_switch`, `display_changed`, `quality` (encoder that cannot change bitrate), `record`. For any other error: its text, spaces as `_`, at most 60 characters. |
+| `reason` | why the first restart of the gap happened. For a `SWITCH`: `refresh` (a viewer's `RefreshVideo`; also when a requested refresh was served by a fresh capture start), the `enable-refresh-keyframe` reasons below, `codec`, `nv_rfi` (M22: switch to the NV SDK driver), `portable_service`, `i444`, `gdi_vram`, `screenshot`, `dxgi_access_lost`, `scale` (Android), `privacy_mode`, `new_subscriber`, `encode_fail`, `encoder_need_switch`, `display_changed`, `quality` (encoder that cannot change bitrate), `record`, `stream_size` (a viewer's screen size or native request changed the stream size). A display mode change that kept the encoder logs `reason=mode_change restarts=0` with `gap_ms` the re-duplication time (always, not rate limited, see "Host: stream size"). For any other error: its text, spaces as `_`, at most 60 characters. |
 | `restarts` | restarts within this gap (a restart that failed again before sending a frame adds one). `0` with `reason=refresh_keyframe`: the refresh was served by a key frame without a restart. |
 | `gap_ms` | the gap: from the viewer's refresh request (`RefreshVideo` for one display, recorded in `refresh_video_display`) or, without one, the restart, until the restarted loop handed its first frame to at least one connection. It includes the service's error back-off sleep and the capturer/encoder re-creation. A refresh request for all displays (login, `PeerInfo`) has no request time: its gap starts at the restart. Gaps older than 60 s when the loop starts are dropped (the session that caused it is most likely gone). |
 | `not_logged` | completed gaps of this source and display not logged since the previous line (rate limit); they are still in the `gap` field |
@@ -389,6 +488,64 @@ With enable-refresh-keyframe or static refine on, `wait` still counts captured f
 so a forced refresh key frame always reaches the socket; its `gap` (`refresh_keyframe`) ends
 when the capture loop hands the frame to the connections, before the writer's queue, as the
 whole stream's gap ends before the loop's video branch.
+
+### Host: TCP video write pacing (b23)
+
+Off by default: server option `tcp-video-pace` = k (1 to 2.5, for example `1.25`; empty, `0`
+or anything else is off; read by the writer every second). Applies only to a split session
+(`enable-split-session-io`) over TCP (intranet, direct, punch, relay; never KCP, which has its
+own send window) whose viewer has an internet address, and only to video frames: SwitchDisplay,
+markers, control and bulk are written as before. A live UDP lane's frames are not on TCP.
+
+The writer encrypts the message as before (one message, one nonce, the same framing), then
+hands it to the socket in chunks of `max(3 x 1460 B, R x 4 ms)` through the UDP lane's token
+bucket (`pacing::Pacer`, 8 KB deep), waiting between chunks on a per-writer thread with the
+high-resolution timer (a tokio sleep rounds to the 1 ms or 15.6 ms tick and would clump the
+chunks). The rate, per frame:
+
+    R = clamp(frame / (0.75 x frame interval), k x ref, 2.5 x ref)
+    ref = max(encoder bitrate, frame bytes queued over the last 1 s)
+
+The output is measured at enqueue (at send it would follow R while the pacer is backlogged),
+and the encoder's 1.9-2.7x overshoot of its target is in it. No reference yet (no encoder):
+the frame goes in one piece. Each chunk is written under the send timeout and counts as writer
+progress, so a long paced key frame does not trip the send timeout or the watchdog.
+
+What else changes for a paced frame, so the pacer's own time is not read as a congested link:
+
+- fast estimator (`fast.rs`): the frame's delay is `end - enq - pacer wait` (`on_write_end`),
+  less the part of its queue wait that fell inside the previous paced write's expected time
+  (the frame behind a paced key frame waited for the pacer, not the link; only a wait past
+  that expected end counts); a write in progress counts its expected paced time (`frame / R`) neither as queue nor as
+  busy writer; a capture-loop stall report inside that time is not a stall (`pace_stall_ign`),
+  and past it only the overrun is the stall's length (a socket that holds the frame past
+  its paced time still gives SEVERE);
+- per-frame feedback (`SendLog`): the frame's send time is its last chunk's, not its dequeue,
+  so `q_owd` and the trendline do not carry the frame's own spread;
+- unchanged: "fetched" stays at dequeue, so while frame N is paced N+1 waits in the channel
+  and the capture loop skips rather than queueing stale frames behind it. `send`/`send_slow`
+  (`LATENCY conn`, `LATENCY server`) include the paced spread.
+
+Cost: cursor, audio and TestDelay wait behind a paced frame in the writer (they were behind it
+on the wire anyway); they arrive later only when R is below what the link carries, by up to
+`frame / R`. One thread per paced writer, about 100-250 wakes per second.
+
+```
+LATENCY tcp_pace conn=5 k=1.25 frames=60 chunks=212 pace_kbps=9120 pace_ref=7300 spread_ms_max=58.4 pace_wait_ms=610.2 pace_debt_ms=56.9
+```
+
+| Field | Meaning |
+|---|---|
+| `LATENCY tcp_pace` | once per second while frames are paced |
+| `frames` / `chunks` | paced frames and the chunks they took |
+| `pace_kbps` / `pace_ref` | mean R and mean `ref` of those frames, kbps |
+| `spread_ms_max` | longest write of a paced frame (serialization to last chunk) |
+| `pace_wait_ms` | time the writer spent waiting for the pacer in the second |
+| `pace_debt_ms` | the longest pacer wait of one frame: bucket debt, not a link signal (R follows the encoder, not the link) |
+
+A/B: `tcp-video-pace 1.25` against empty on the relay hotspot path, compared on `late_arr` /
+repeat / skip bursts, `LATENCY fast` cuts and `severe`, and TestDelay. Rollback: empty.
+Tests: `cargo test latency_tcp_pace`.
 
 ### Host: fast bitrate estimator, shadow mode (roadmap M15)
 
@@ -539,6 +696,7 @@ the live-mode lines, are described under "Host: fast bitrate adaptation live" be
 | `k_rej` | full-rate seconds whose `k` sample was content-limited (under 0.8 x `k`): not learned from |
 | `react_max_ms` | largest `react_ms` in the window |
 | `fb` / `loss_cuts` | per-frame feedback batches this estimator took in the window (0 without `enable-video-feedback=Y` or a viewer that sends it), and the `loss` cuts they made; see "Fast estimator input from per-frame feedback" below |
+| `pace_stall_ign` | b23: stall reports that came while the write holding the frame up was inside its expected paced time (`tcp-video-pace`); not counted in `stalls`, never SEVERE. 0 unpaced |
 
 Tests (`cargo test latency_fast`): replays of recorded `LATENCY server` windows
 (`src/server/video_qos/tests/fast_traces.txt`: 10 min Wi-Fi at 60 fps, 12 min Wi-Fi at 15-30
@@ -685,6 +843,37 @@ session: `reaction_ms`, peak `wait`/`send` and recovery time improve; on Wi-Fi, 
 no more than in shadow mode.
 
 Rollback: `enable-fast-abr` empty or `N` (shadow again), or also `enable-fast-abr-shadow N`.
+
+**b23: `enable-fast-abr=auto`, the lane's ACK term, silence HOLD, kbps.**
+
+- **Default `auto`** (empty or `auto`; `Y` and `N` keep their meaning): live per connection
+  while its gate holds: the viewer is on an internet address, it has sent per-frame feedback,
+  and the host's pointer is captured by a game or was released less than 120 s ago (one display
+  stays the estimator's own rule, `displays`). The connection's 1 s timer sets the gate before
+  `on_second`. When the gate closes mid-session (hand-back) the estimator goes to shadow: its
+  report carries no target, the stream keeps the ratio it had (frozen), the TestDelay loop
+  drives again, and a live lane's QoS sample gets its ACK excess and loss penalty back. On other
+  platforms `auto` never goes live (no feedback). Logged `FASTABR live|shadow conn= mode
+  live=auto gate=0|1`; the `LATENCY fast` line has `opt=Y|N|auto gate=0|1`.
+- **Lane ACK term.** A live lane's ACK round trip excess over its baseline (measured from the
+  frame's first datagram, without the pacer's wait) reaches the estimator through a lock-free
+  cell and counts as `q = max(q, excess)` while under 300 ms old (`q_rtt=` in `LATENCY fast`).
+  Each lane frame evaluates (on the 50 ms grid) so the term acts between feedback batches.
+- **Silence HOLD.** Lane frames in the last 300 ms with neither a feedback batch nor a lane ACK
+  that fresh: state HOLD, no cut, no increase (`hold_silence=` counts these evaluations). Over a
+  second of it the estimator is not eligible (`udp`), as before.
+- **kbps.** An encoder on hwcodec's NV SDK driver takes its bitrate in kbps from the curve QoS
+  installed when it opened (`kbps_cfg=` in `LATENCY server`); every other encoder, and the
+  custom quality slider, keep the ratio. `wan-max-kbps` (default empty: the curve's own value)
+  scales that curve so the internet quality cap stands for the given kbps at every encode size.
+- **Defaults flipped with it** (b23): `enable-video-feedback`, `video-feedback-qos` and
+  `enable-nvenc-rfi` are on unless `N`. `udp-video-fec-adaptive` stays off (when it is turned on,
+  the target needs scaling by `(1+p_old)/(1+p_new)` in the same change).
+
+Tests (`cargo test --lib latency_fast_lane`, `kbps_and_gate`, `latency_wan_rate`,
+`latency_ack_rtt`, `latency_wan_pacing`): the ACK excess raises `q` and goes stale, silence holds
+then makes the estimator ineligible, the VBV in frames, `wan-max-kbps` at two encode sizes, the
+gate truth table, the hand-back, the WAN pacing rate's worked cases and reference.
 
 ### Host: several viewers, primary viewer rule (roadmap M18)
 
@@ -1179,6 +1368,50 @@ Roadmap gate (4a/5): on a phone hotspot and another network, the live window lin
 `fec_rec`, `fec_unrec`, `rtt_ms`, `owd_var_ms`) per 5 s, and at 1-3% loss no multi-frame stall
 (`fix_ms`, the viewer's `kf_req`).
 
+### Forwarded UDP video lane
+
+Host server options `udp-video-port` (a fixed UDP port the router forwards to the host; use
+21120: RustDesk's own ports 21114–21119, 21119 being LAN discovery, and the host's
+`direct-access-port` are refused) and
+`udp-video-public-host` (the router's public DNS name or IPv4 address), on top of
+`enable-udp-video` (`live` or `shadow`) and `enable-udp-video-wan=Y`; a viewer of lane v7
+(`enable-udp-video-wan` not `N`, no proxy or WebSocket on it); any encrypted session the LAN lane
+refuses, relay included, never WebRTC (docs/UDP-VIDEO.md, "Forwarded lane"). The window lines
+are those of an internet lane (`path=wan4`). The handshake adds:
+
+```
+UDPVIDEO host conn=5 offer lane=3f2a… mode=live addr=0.0.0.0:21120 every=2 burst=8 timeout_ms=1000 fec=20 rfi=false viewer=100.88.7.6 installed=true path=wan4 forwarded=1 public=203.0.113.20:21120 public_host=home.example.org dns_ms=14
+UDPVIDEO viewer peer=123456789 accepted lane=3f2a… mode=live host=203.0.113.20:21120 local=0.0.0.0:50511 every=2 timeout_ms=1000 fec=20 path=wan4 max_datagram=1024
+UDPVIDEO host conn=5 HELLO from 100.88.7.6:31877 lane=3f2a… at_us=61250 path=wan4 punches=0
+UDPVIDEO viewer peer=123456789 ready lane=3f2a… after_ms=74 hellos=1
+UDPVIDEO host conn=5 stop lane=3f2a…: forwarded lane: no HELLO in 6 s: check the UDP 21120 forward to this PC (offered=true refused=0): …
+UDPVIDEO host conn=5 stop lane=3f2a…: forwarded lane: udp-video-public-host "home.example.org" did not resolve to IPv4 in 1000 ms
+UDPVIDEO host conn=5 not offered: udp-video-port 21120 in use (another lane?) or reserved by Windows (…): bind 0.0.0.0:21120: …
+UDPVIDEO host conn=5 forwarded lane: next offer in 10 s
+UDPVIDEO host conn=5 not offered (viewer v7): not a LAN address; forwarded lane: udp-video-port 21119 is RustDesk's own port (LAN discovery, relay WebSocket); use 21120; internet lane: …
+UDPVIDEO host conn=5 not offered (viewer v5): not a LAN address; forwarded lane: the viewer's lane v5 has none (…); internet lane: …
+```
+
+| Field | Meaning |
+|---|---|
+| `addr` | the lane socket: the IPv4 wildcard at `udp-video-port` |
+| `viewer` | the connection's peer address (on relay, the viewer's address as hbbs saw it over TCP); the HELLO may come from another address of its carrier NAT |
+| `forwarded=1` | a forwarded lane: no NAT query, no candidate, no punch |
+| `public` | the address and port the offer names: `udp-video-public-host` resolved (IPv4) and the fixed port |
+| `public_host` | the option as set |
+| `dns_ms` | the lookup time (bounded at 1000; a literal address takes 0) |
+
+Stop reasons: `no HELLO in 6 s` with `refused=0` means nothing reached the lane socket (the
+router forward, a firewall, or a viewer network that drops UDP); `refused>0` means datagrams
+came but failed the lane's authentication (the viewer's, or internet noise on the open port:
+scanners alone can make `refused` non-zero). A public host that does not resolve to a public IPv4
+address ends the lane at the next check. Both are retried after 10 s, 30 s and 120 s like an
+internet lane, then the session stays on TCP. A port held by another connection's lane (an
+old connection after a reconnect) gives `not offered` and `forwarded lane: next offer in 10 s`,
+retried on the same schedule (one forwarded lane at a time). With `udp-video-port` empty the
+`not offered` line is the M24 one, unchanged. The viewer still logs a `candidate` line
+(`mapped=false nat_ms=0`, its local port) and sends it; the host ignores it on a forwarded lane.
+
 ### Per-frame feedback (M23)
 
 Host server option `enable-video-feedback=Y` (off by default) and a fork viewer on Windows or Android
@@ -1247,7 +1480,7 @@ the congestion while the host's TCP meter `rtt` (`LATENCY tcp`) does not.
 ### Viewer (Rust)
 
 ```
-LATENCY client display=0 codec=H265 hw=false pacing=on fps=29.9 net+server(est)=… queue=… decode=… to_ui=… ui_take=… total_to_ui(est)=… offset_err<=1.5ms queue_len=2 ui_dropped=3 ui_replaced=0 rtt_min=3ms rx_fps=30.0 dec_fps=29.9 shown_fps=29.9 skip=0 decode_skip=n/a decode_skip_conv=n/a noout=0 owed_lost=0 recheck_rej=0 rej_before=0 shown_gap=… gap50=0 gap_long=0 gap_max_ms=34 discard=0 dec_fail=0 via=TCP render=soft
+LATENCY client display=0 codec=H265 hw=false pacing=on fps=29.9 net+server(est)=… queue=… decode=… to_ui=… ui_take=… total_to_ui(est)=… offset_err<=1.5ms queue_len=2 ui_dropped=3 ui_replaced=0 rtt_min=3ms rx_fps=30.0 dec_fps=29.9 shown_fps=29.9 skip=0 decode_skip=n/a decode_skip_conv=n/a noout=0 owed_lost=0 recheck_rej=0 rej_before=0 shown_gap=… gap50=0 gap_long=0 gap_max_ms=34 late=1.2/6.8/11.0 would_late_17=0 would_late_33=0 close8=0 discard=0 dec_fail=0 via=TCP render=soft
 ```
 
 | Field | Meaning |
@@ -1277,6 +1510,11 @@ LATENCY client display=0 codec=H265 hw=false pacing=on fps=29.9 net+server(est)=
 | `owed_lost` / `recheck_rej` / `rej_before` | why decoded frames were not shown, counts in the window: `owed_lost` frames present pacing would show whose picture was not out after the decode (`DecodedNoOutput`; with surface decoding nothing is rendered for them, and their late picture is lost unless the thread goes idle before the next frame), `recheck_rej` frames that had their picture but the check after the decode rejected, `rej_before` frames rejected before the decode. They do not add up to `skip`: a frame the check after the decode rejected before its picture was out is in none of them, and an `owed_lost` frame whose picture `surface::idle` renders later is also counted as shown |
 | `gap50` / `gap_long` / `gap_max_ms` | shown gaps (as `shown_gap`) over 50 ms up to 1 s (stutters), over 1 s (an idle screen or a freeze; a live lane's `UDPVIDEO viewer` `fix_ms` / `request stop` tell which), and the longest one, not clipped at 1 s. Counts per window, so TCP and UDP runs compare as gaps per minute |
 | `shown_gap` | time between two consecutive frames that reached the screen (`to_ui` done → next `to_ui` done; frames counted in `ui_dropped`, and frames a later one replaced (`ui_replaced`), are left out: the gap runs from the frame shown before the replaced one to the replacing one), p50/p95/max ms. A gap is added once the next frame did not replace its frame, so the newest one lands in the next window. Gaps over 1 s (static screen) are left out. Its p95 shows stutter: with pacing on it must not grow in calm use. |
+| `late` | arrival lateness of each decoded frame (shown or skipped), p50/p95/p99 ms: its transit (receive time − `pts`) over the clock anchor, the best frame of the last 30 s (see "Clock estimate"). The same per-frame estimate as `net+server(est)` without the `rtt_min/2` added there, so it is how much later than the best frame a frame arrived, whatever its cause (host queueing, network, retransmits). `n/a` without `pts` samples. Measurement only: no frame is held for it. |
+| `would_late_17` / `would_late_33` | of the `late` samples, those over one (16.7 ms) and two (33.3 ms) refresh periods at 60 Hz, count in the window: frames a playout buffer of that depth would still have shown late. Counted from the window's samples (at most 1024) |
+| `would_late_50` / `would_late_100` | b24: the same for 50 and 100 ms: what a smooth playout cap (`viewer-playout-max-ms`) of that many ms would leave late, so the cap trade-off reads from one run |
+| `close8` | UI hand-offs (frames not in `ui_dropped`) less than 8 ms, half a 60 Hz refresh, after the previous hand-off, count in the window. An approximation of frames that share a refresh with the next one and never reach the screen: the hand-off is the end of `to_ui`, not a vsync-aligned present, so PresentMon on the viewer window is the reference |
+| `onscreen_fps` | b24: `shown_fps` minus `close8` per second: frames that most likely reached the screen |
 | `discard` | received frames dropped undecoded, count in the window: `discard_queue` after a refresh request, or evicted by a full 120-deep queue |
 | `dec_fail` | `handle_frame` calls that returned no picture or an error (a frame decoded without output is not one) |
 | `via` | the session's transport, the `type` of the `TRANSPORT viewer` line (`TCP`, `UDP`, `IPv6`, `WebRTC`, `WebRTC/IPv6`, `Relay`, `WebSocket`) |
@@ -1486,6 +1724,28 @@ auto cap sent on the connection is followed by `auto_adjust_fps` = that custom f
 `Set fps to N (field=auto reason=user-custom)`, and both controllers start again from the
 user's fps as before.
 
+b32: toward a host that advertises platform_additions `vdisplay_follow` (this fork's Windows
+host) the split is always on, whatever the option, and the viewer says so at login
+(`LoginRequest.vdisplay_follow` = 1): every `custom_fps` it sends after login is the user's
+setting. Such a host sets the refresh rate of its RustDesk IDD displays from it (host option
+`virtual-display-hz-follow`, on unless `N`): the smallest allowed rate (60/72/90/120/144/165/
+180/240) at or above the fps, the latest setting of any viewer winning, applied on the virtual
+display worker at most one change per display in flight and mode changes at least 5 s apart.
+On every connection (once per session, not on reconnect rounds) the viewer also sets its own
+screen (local option `auto-match-local-display`, on unless `N`): its custom fps becomes the
+rate of the monitor of its session window, else the primary one (59/119/143 Hz count as
+60/120/144, at most 144, 30 on the public server without a direct link), and when the host's
+current display is one of its RustDesk IDD displays (platform_additions
+`virtual_display_names` / `rustdesk_headless_display`) a `ChangeDisplayResolution` with
+`Resolution.auto_match` and `refresh_hz` (that size and rate) goes out for it, in place of the
+saved custom resolution. The host applies an auto-match to its RustDesk IDD displays only,
+nothing at all to any other display. A plain resolution change of one of its IDD displays
+(toolbar, any viewer) joins the same per-display queue with the rate kept while the follow is
+on. A rate change keeps the current mode in the mode list; a rate the driver lacks falls back
+to the rate the display ran at, then 72/60, and is not retried for 60 s.
+Log lines: `LATENCY vdisplay follow viewer:` (viewer), `LATENCY vdisplay follow request:` and
+`LATENCY vdisplay follow apply:` (host).
+
 #### Gentle fps control
 
 `io_loop.rs` `GentleFpsControl`, local option `enable-gentle-fps-control`: on by
@@ -1537,9 +1797,35 @@ thread's load, not from the queue peak, which Wi-Fi bursts make large:
   host runs at it again, so the controller drops its lowered target and starts again
   from the custom fps.
 
+**Game policy** (local option `viewer-game-fps-policy`, Windows viewer only, on by default,
+`N` turns it off; read every status tick while it could apply). It applies while the host
+reports its pointer captured by a game (`Misc.pointer_captured`, sent by Windows hosts) and
+for 120 s after the last release, so the buy menu or a short alt-tab does not bring the rules
+above back. Fps cuts are then only for real decoder or display load; congestion is left to
+the host's bitrate control. A new connection starts outside it until the host reports a
+capture. Android and the Quest are unchanged. In game mode:
+
+- **Floor:** `max(24, 3/4 × custom)`, at most custom: 45 at 60 fps. The `below_floor` escape
+  (capacity under the floor for 10 ticks) still applies.
+- **Present overload** counts only frames the soft renderer lost (`ui_lost`: fewer than
+  0.7 × the frames handed to the UI reached the screen), not frames present pacing skipped
+  for a newer one, which a bursty network causes. On the texture path `ui_lost` is always 0,
+  so there only `busy` or a growing queue cuts.
+- **Calm** no longer needs 90 % of the received frames shown, and allows a median queue of
+  2 (instead of 1).
+- **Increase:** 2 calm ticks and 2 s since the last change, then straight to
+  `min(custom, max(capacity / 1.2, current + 3))`.
+- **Entry:** on the first tick past start-up with the policy on, when the target is below
+  custom and the tick is not overloaded, the controller asks at once for `min(custom,
+  capacity / 1.2)` if that is above the target (`decision=game-entry`).
+
+Outside game mode every rule is as above. Overload cuts can still land between the floor and
+custom (45–55 at 60 fps), which judders on a 60 Hz panel; the decoder capacity of the Windows
+viewer measured so far (128–205 fps) keeps them rare.
+
 ```
-FPSCTL mode=gentle tick_ms=1000 direct=true custom=60 target=43 floor=24 cap=47.9 overload=1/2 calm=0/5 below_floor=0/10 present_low=0/10 since_change_ms=1000 decision=keep sent=- | d0 rx=43 dec=43 shown=41 … net+server=3.1/9.0;| d0 ready=1 busy=0.93 cap=47.9 queue_p50=0 grow=0 big_queue=0 overload=1 present_low=0;
-Set fps to 37 (field=auto gentle custom=60 target=43 floor=24 cap=46.0 overload=2/2 … decision=decrease sent=37 direct=true | d0 …;| d0 ready=1 …;)
+FPSCTL mode=gentle tick_ms=1000 direct=true custom=60 target=43 floor=24 game=0 cap=47.9 overload=1/2 calm=0/5 below_floor=0/10 present_low=0/10 since_change_ms=1000 decision=keep sent=- | d0 rx=43 dec=43 shown=41 … net+server=3.1/9.0;| d0 ready=1 busy=0.93 cap=47.9 queue_p50=0 grow=0 big_queue=0 overload=1 present_low=0;
+Set fps to 37 (field=auto gentle custom=60 target=43 floor=24 game=0 cap=46.0 overload=2/2 … decision=decrease sent=37 direct=true | d0 …;| d0 ready=1 …;)
 Refresh display 0 to reduce delay (gentle: queue_max above 30 for 3 ticks, queue_len=41 refresh_times=0)
 Refresh display 0 after queue overflow (refresh_times=1)
 ```
@@ -1554,14 +1840,15 @@ are not used); after the second `|` the gentle state per display:
 |---|---|
 | `custom` | the user's custom fps (30 when unset or outside 5..120) |
 | `target` | the fps the host is running at as far as this controller knows: the last request, or `custom` |
-| `floor` | `min(custom, 24)` |
+| `floor` | `min(custom, 24)`; in game mode `max(24, 3/4 × custom)`, at most custom |
+| `game` | 1 while the game policy applies this tick (pointer captured, or released less than 120 s ago, and `viewer-game-fps-policy` not `N`; Windows only) |
 | `cap` | the smallest capacity (fps) over ready displays, `-` while unknown |
 | `overload` | overloaded ticks in a row / needed for a decrease |
-| `calm` | calm ticks in a row / needed for an increase |
+| `calm` | calm ticks in a row / needed for an increase (5, or 2 with `game=1`) |
 | `below_floor` | ticks in a row with `cap` under `floor` / needed to go below it |
 | `present_low` | ticks in a row with a present overload / needed for a request |
 | `since_change_ms` | time since the last request (or custom change) |
-| `decision` | `warmup` (start-up, nothing sent), `keep`, `decrease`, `decrease-below-floor`, `at-floor` (overloaded, already at the lowest allowed), `present` (lasting present overload), `present-at-floor`, `increase` |
+| `decision` | `warmup` (start-up, nothing sent), `keep`, `decrease`, `decrease-below-floor`, `at-floor` (overloaded, already at the lowest allowed), `present` (lasting present overload), `present-at-floor`, `game-entry` (game policy turned on), `increase` |
 | `sent` | the fps sent this tick, `-` if none |
 | `d<N> ready` | 1 once the display has 3 ticks and 30 steady frames and decoded something in the last 15 ticks |
 | `busy` | decoder thread busy fraction of the tick |
@@ -1645,6 +1932,490 @@ lower-priority thread (`SwitchToThread` could, for a whole quantum). It still
 polls for up to 0.2 ms per wait; it does not wait on a GPU event. No option
 (C++ in hwcodec); it changes no output.
 
+### Viewer: smooth playout
+
+A playout (jitter) buffer on the Windows viewer (`src/client/playout.rs`): received frames are
+held before the decode and handed to the UI on an even cadence, trading a bounded delay for
+fewer stutters on a bursty link (a phone hotspot). Other platforms are unchanged.
+
+**Options** (local; the toolbar writes a per-peer value of the same name, which wins):
+
+| Option | Values | Default |
+|---|---|---|
+| `viewer-playout` | empty or `auto`, `smooth`, `low` | auto |
+| `viewer-playout-max-ms` | 0–250 (the most it may add) | 100; read when a display's video thread starts |
+
+Toolbar: Display → Playback → Auto / Smooth / Low latency (remote-control sessions on Windows).
+`low` is the existing path (present pacing). **Auto** is smooth only while both hold:
+
+- **game:** the host reports its pointer captured (`Misc.pointer_captured`), or released it less
+  than 120 s ago. Independent of `viewer-game-fps-policy`.
+- **internet:** the session is not direct (relay), or it reached a public address
+  (`udp_video_host`), or the smallest round trip the host measured (TestDelay) is at least 8 ms.
+
+io_loop decides at the first frame of each display, on every status tick and on each
+pointer-capture message; a toolbar change applies within a second.
+
+**Rules.** For each frame, `transit = arrival − pts` (arrival is io_loop's receive time); the
+floor `F` is the smallest transit over 10 s (1-s buckets), and the lateness `L = transit − F`.
+A frame is due at `arrival + max(0, D − L)`, i.e. at `pts + F + D` on the local clock, so frames
+that arrive within the depth `D` come out evenly spaced. That time goes through a due grid: one
+frame interval after the previous due time, pulled toward it by 1/16 of the difference a frame,
+which evens out the host's whole-millisecond `pts` (16, 17, 17 ms); the grid starts over at the
+frame's own time after a floor restart, a change of `D`, or a difference over half an interval
+(a frame the host did not send). It is taken for its decode at
+`due − dec_lead` (the longest of the last 64 decode times + 3 ms, 4–25 ms), and after the decode the
+thread waits (high-resolution timer) until `due` before the UI callback. When the next held
+frame is due too, the current one is decoded without output (drain to the newest). While smooth
+is on it replaces present pacing's decision.
+
+- **Depth `D`:** always whole frame intervals, at most the cap (a `D` at the cap may be
+  between two). The target is p95 of `L` over 10 s (2-ms bins); a target of 4 ms or less needs
+  no depth. Up at each 1-s slot end to the target, and at once by a single frame later than
+  `D` + ½ interval to that frame's own lateness (`d_up`; a lateness over the cap only lifts
+  `D` to the target). When `D` rises, the frames still held move later by the same amount
+  (`shifted`), so a burst plays out at the even cadence after one freeze instead of freezing
+  and then skipping to the newest frame. Down by one frame interval per second once the target
+  has been more than one interval below `D` for 3 s. A clean link (each of the last 5 s with
+  a p99 of `L` ≤ 4 ms and nothing over the cap) sets `D` = 0.
+- **Stalls:** samples over twice the cap are counted (`stall`) and kept out of the histogram.
+  When more than half the frames of a second are over the cap for 3 s, `F` is rebased to the
+  last second's minimum (`rebase`).
+- `F` and the histogram restart on a `pts` going backwards, a decoder reset, a codec change and
+  a smooth on/off change. A message other than a frame (reset, recording) first releases the
+  held frames at once, newest shown (`flush`).
+- The lateness statistics also run in low mode, so the log tells what smooth would hold.
+
+**Side effects, compensated:** the gentle fps controller's busy time leaves out the wait before
+the UI callback; the queue length it and the LATENCY line see is `video_queue` plus the held
+frames already overdue; the per-frame feedback (M23) gets decode and present times minus the
+hold, so the host does not read the hold as a slow viewer. On the LATENCY line `queue` leaves
+out the hold before the decode and `to_ui` the wait before the callback; `total_to_ui(est)`
+keeps both (it is the real delay). Audio is not delayed: it leads the picture by up to `D`.
+
+```
+LATENCY client playout display=0 state=on mode=auto:smooth reason=game+internet
+LATENCY client playout display=0 mode=auto:smooth reason=game+internet D=66.7 d_min=50.0 d_max=66.7 d_up=1 shifted=2 target=70.0 cap=100 F_age_s=3.0 hold=78/104 late_arr=21 play_skip=6 repeat=9 dec_lead=7.1 dec_late=2 release_err=0.08/0.31 depth_max=7 flush=0 rebase=0 stall=1 vsync=off
+```
+
+The first line on every decision change (always logged); the second every 5 s per display
+with `enable-latency-log`:
+
+| Field | Meaning |
+|---|---|
+| `mode` / `reason` | `low`/`smooth` (option, toolbar or local) or `auto:smooth`/`auto:low`; reason `option`, `game+internet`, `no-game`, `lan`, `unsupported` |
+| `D` / `target` / `cap` | current depth, p95 target, cap, ms |
+| `d_min` / `d_max` | lowest and highest `D` in the window, ms: a steady delay keeps them within two intervals |
+| `d_up` | times a single late frame raised `D` in the window |
+| `shifted` | held frames moved later when `D` rose |
+| `F_age_s` | age of the 1-s bucket that holds the floor |
+| `hold` | arrival → UI callback of the shown held frames, p50/p95 ms (what smooth adds on top of decode) |
+| `late_arr` | frames that arrived with `L > D`: shown late (in shadow too) |
+| `play_skip` | held frames decoded without output because the next one was due too; b24: also frames whose next held frame came due during their decode (checked again before the UI callback) |
+| `over_d_pct` | b24: `(late_arr + stall)` per frame with a pts in the window, percent: how much of the stream arrived past `D` |
+| `late_grid` | b24 `viewer-playout-late-grid` (on unless "N"): a late frame (`L ≥ D`, over 4 ms) is due at the next slot of the due grid at or after now instead of at once (late frames of one burst share the slot, the newest is shown); the grid restarts only for a frame more than half an interval early or a floor restart, and moves with `D`. A shown frame is never handed to the UI sooner than half an interval after the previous one |
+| `repeat` | released frames more than 1.5 intervals after the previous one (an on-screen repeat) |
+| `dec_lead` | current decode lead, ms |
+| `dec_late` | frames whose decode ended after their due time |
+| `release_err` | UI callback start − due time, p50/p95 ms |
+| `depth_max` | most frames held at once |
+| `flush` / `rebase` / `stall` | as above, counts in the window |
+| `vsync` | `off`: release is not aligned to the panel's vblank (not implemented) |
+
+Known limits: with a 60 fps stream on a 60 Hz panel a release near a vblank can still double or
+drop a frame (`close8`, PresentMon); one decision per session (all displays); `D` of 70–100 ms
+on a hotspot whose p95 lateness is above 100 ms leaves the rest late (`late_arr`). The
+release-to-Flutter-frame merges of the low path are what the release gate (next section)
+addresses; smooth playout bypasses the gate in phase 1.
+
+### Viewer: release gate (Flutter tick grid)
+
+Windows x64 viewer, GPU-texture path only, **off by default** (`src/client/release_gate.rs`,
+`src/platform/windows_dwm_timing.rs`). Design and live plan:
+`harness/tierr/presentmon/RELEASE-GATE-DESIGN.md`.
+
+**Model.** Flutter's Windows embedder (3.24.5, engine a18df97) does not follow the panel's
+vblank. On every `OnVsync` it re-reads DWM's `rateRefresh` (`DwmGetCompositionTimingInfo`),
+computes `I = trunc(den·1e9/num)` ns (16.6 ms if that fails or gives 0) and targets the next tick
+of the synthetic grid `T = ceil(now/I)·I` on its steady clock (`floor(qpc·1e9/f)`, i.e. `qpc·100`
+at 10 MHz). Because the grid starts at clock zero, one unit of `den` (100 ns of `I`) moves it
+by `n·100 ns mod I` with `n ≈ now/I` (millions at days of uptime), an essentially random
+re-phase (`rephase_step_ns`); PresentMon showed den changing between OnVsyncs (14 values in
+one run) and present intervals forming an `I/5` comb. A GPU-texture release (`video_callback`
+→ `SetTexture`) copies into the **one** shared texture and marks a frame; a second release
+before the first one's Flutter frame has latched overwrites it, and the first frame never
+reaches the screen (a merge). Per release the gate predicts the tick Flutter will pick,
+`T_pend = snap(mark + h, I_read)` (`mark` = right after the callback, `h` an upper bound of the
+hop to OnVsync, `I_read` from a DWM read right after the callback), and holds the next release
+by `need = T_pend + d − cb_start_next` when that is positive (`d`: tick → latch). The rule needs
+no stable grid: it is recomputed per release.
+
+**Option** `viewer-release-gate`, `k=v;...` (lists inside a value use `/`, because `,` and `;`
+separate entries). The per-peer value (`[options]` of the peer's toml) wins over the local
+one; read when a display's video thread starts. Per-peer options are reloaded at every
+connection, so edit the peer file **while no session to that peer is open** and reconnect; a
+local edit needs a viewer restart (LocalConfig is cached). Not a deployment key, no UI. Empty or
+`mode=off`: off, identical to a build without the gate (no QPC or DWM calls, the LATENCY client
+line byte-identical). Unknown keys and bad values are ignored and logged once.
+
+| key | default | range | meaning |
+|---|---|---|---|
+| `mode` | off | off / observe / on | observe: predict and log, never hold. `on` is downgraded to observe on a non-x86_64 build |
+| `d_us` | 2000 | 0–8000 | tick → latch offset (UI slop + DrawLastLayerTrees + raster + GPU sample); provisional, fitted live |
+| `h_us` | 500 | 0–3000 | upper bound of PostMessage → platform → UI → OnVsync hop (the prediction is the latest possible tick) |
+| `cap_us` | 6000 | 0–8000 | a larger need is a burst: released at once (`over`) |
+| `vb_guard_us` | 300 | 0–2000 | margin around a DWM vblank for the rate-race rule |
+| `unc` | 1 | 0/1 | 1: frames whose pending prediction is uncertain (U) are not held. 0: they are treated like the rest. On the Dell (2026-12-14) U predictions were as tight as the others |
+| `streak_guard_us` | 1000 | 0–4000 | a need above `h + d +` this, sustained, is a standing hold |
+| `streak_n` | 8 | 1–120 | consecutive such frames before the gate suspends |
+| `min_ratio` | 0.9 | 0.5–1.0 | content whose pts step EWMA is below `min_ratio·I` (90/120 fps) is not held |
+| `ab_s` | 0 | 0, 5–600 | block length of in-session A/B arms, s; 0 = no arms |
+| `arms` | `off/<d_us>` | 1–6 of `off`, `sham`, or a d token `<d>[u][c<cap_us>]` (d 0–8000, cap 0–8000), joined by `/` | `off` = predict and log only; `sham` = control arm; in a d token, `u` turns the uncertain bypass off for that arm and `c<cap>` replaces `cap_us` (only while `ab_s` > 0), e.g. `1000u`, `1000c8000`, `1000uc8000` |
+| `seed` | 1 | u64 | arm order and sham RNG |
+| `sham_p` | 0.15 | 0–1 | sham hold probability (≈ the expected held share `(h+d)/I`) |
+| `frames` | 1 if observe or `ab_s > 0`, else 0 | bool | per-frame records line |
+| `force_sink` | 0 | bool | tests and agent only: skip the GPU-output registration check |
+
+Arms: `block = floor(steady_ns / ab_s)`, `cycle = floor(block / len(arms))`; the cycle's order is
+a Fisher-Yates shuffle of `arms` (for `i` from `len−1` down to 1, swap `i` with `j = x mod (i+1)`)
+with `x` from xorshift64 (`<<13, >>7, <<17`) seeded by `splitmix64(seed XOR cycle)`; the block's
+arm is `order[block mod len]`. It depends only on the absolute QPC, so all displays agree and an
+offline join can recompute it; the `arm` line logs it anyway.
+
+**Decision order** (first match wins; `need` is computed whenever a pending tick exists, so
+observe and the off arm log it):
+
+1. not presented (pacer or smooth rejected it) → nothing;
+2. smooth playout released it (`held`) → bypass `smooth` (phase 1 never stacks on `wait_release`);
+   then the DComp video overlay shows it (arming, on or leaving; see "Viewer: DComp video
+   overlay") → bypass `overlay` (counted as `ov`, record flag `V`, no need in the record);
+3. RGBA/soft path (`pixelbuffer`) or no GPU output registered in the process → bypass `path`
+   (`GPU_OUTPUT_REGISTERED` in flutter.rs is set only by `register_gpu_output`, never cleared;
+   the Tier R agent and the lane sims never set it, so the gate is inert there);
+4. key frame → bypass `key`;
+5. a newer frame or key frame waiting → bypass `backlog`;
+6. fast content (pts step EWMA, steps 1–100 ms, α = 1/8) → bypass `fast`;
+7. no pending tick; pending older than 2·I (`stale`); pending flagged uncertain (`unc`, only
+   while the uncertain bypass is active: tune `unc=1` and, with arms (`ab_s` > 0), an arm token
+   without `u`; `off` and `sham` keep the global `unc`); 10
+   DWM failures in a row (latched: stops holding for the rest of the thread even if DWM
+   recovers, keeps logging; a good read only resets the run of consecutive failures);
+8. `need = T_pend + d − start` (the arm's d with arms) — the frame is **eligible**;
+9. observe → log only; arm `off` → log only; arm `sham` → hold `U(0, min(h+d, cap)]` with
+   probability `sham_p`, independent of need (capped like the d arms' holds);
+10. streak guard: `need > h + d + streak_guard` for `streak_n` frames in a row suspends the gate
+    until the first frame with `need ≤ 0` (content faster than the ticks: one merge per
+    crossing instead of a standing hold);
+11. `need ≤ 0` → release; `need > cap` → `over`, released; else hold until `start + need`.
+
+Holds use the high-resolution Waiter (150 us spin tail); a wait under 300 us is skipped and
+the actual wait is what counts. After every real hold `PresentPacer::after_hold` applies the
+stale-frame rule once more (also when its own re-check flag is not set): a frame that a newer
+one made stale is skipped (`skip`, and `recheck_rej` on the LATENCY client line). Rate race:
+when den changed within the last 64 releases and a DWM vblank (assumed rate-update point) lies in
+`[mark − vb_guard, mark + h + vb_guard]` (or the read had no vblank), Flutter may have read
+another rate: the prediction is flagged uncertain and, while the uncertain bypass is active
+(step 7), the next frame is not held for it (with `unc=0` or in a `u` arm it is treated like
+the rest). A stable-rate system never pays this. DWM failure: the engine fallback 16.6 ms, counted.
+`reset()` (no pending, no streak) at a playout on/off change, a decoder start and a format
+change.
+
+**Honesty.** The hold is part of `release_us` (the wait before the UI callback), so `to_ui`
+leaves it out and `total_to_ui(est)` keeps it, like smooth playout's wait; `present_us`, the
+per-frame host feedback (M23), the gentle fps controller's busy time and the fps calculation
+leave it out through the same `release_wait` subtraction. A skipped frame goes to
+`on_frame_skipped` as any pacing skip.
+
+**Lines** (`LATENCY client gate ...`): printed whenever mode ≠ off, with or without
+`enable-latency-log` (observe and A/B are explicit measurements). With mode = off only the start
+line, and only with `enable-latency-log=Y` or a non-empty option text.
+
+```
+LATENCY client gate start display=0 mode=observe tune=mode=observe;d_us=2000;h_us=500;cap_us=6000;vb_guard_us=300;unc=1;streak_guard_us=1000;streak_n=8;min_ratio=0.9;ab_s=0;arms=off/2000;seed=1;sham_p=0.15;frames=1;force_sink=0 arch=x86_64 qpc_f=10000000 sink=1 rate=10000000/166635 I_ns=16663500 engine=3.24.5/a18df97
+LATENCY client gate arm display=0 block=69830 arm=2500 qpc=6983000000000
+LATENCY client gate display=0 mode=on arm=2500 block=69830 rel=598 elig=531 need_pos=84 held=79 hold_us=1210/2650/2990 over=1 skip=0 unc=12 backlog=40 key=0 path=0 fast=0 smooth=0 streak_brk=0 sham=0 rate=10000000/166604 rate_chg=210 dwm_fail=0 dwm_us=21/48/130 cb_us=180/260 win_ms=10000
+LATENCY client gate frames display=0 q0=6983001234567 f=10000000 num=10000000 recs=0:182:0:-1250:166635:5120:11543:-;166702:190:1420:1420:166602:880:15786:HC;...
+```
+
+- **start**, once per display thread: `mode` (after the arm64 downgrade), `tune` (canonical,
+  every key; a downgraded `on` gets observe's defaults, e.g. `frames=1` unless set), `arch`, `qpc_f` (QPC frequency), `sink` (GPU output registered at thread start),
+  `rate`/`I_ns` (DWM read at start; `-` for mode off), `engine` (the Flutter engine the model
+  was read from).
+- **arm**, at each block change (only with `ab_s > 0`): `block`, `arm` (the arm token: `off`,
+  `sham`, or `<d>[u][c<cap>]`, d and cap in us), `qpc` = raw QPC of the block's start.
+- **summary**, every 5 s and at each block change (so every line belongs to one arm; `ov=` after
+  `smooth=` counts overlay bypasses, 0 without the overlay): `arm`
+  (the arm token: `off`, `sham`, or `<d>[u][c<cap>]`; the d without arms), `block` (`-` without
+  arms), `rel` releases, `elig` eligible frames (step 8), `need_pos` eligible frames with
+  need > 0 (in observe and the off arm **the model's predicted merge count**, the main check
+  against PresentMon), `held` frames that actually waited, `hold_us` p50/p95/max of their
+  waits, `over`, `skip` (stale after a hold), `unc` (actual uncertain bypasses only: 0 with
+  `unc=0` and in `u` arms, not the count of `U` records),
+  `backlog`, `key`, `path`, `fast`, `smooth` (bypass counts), `streak_brk` (suspensions), `sham`
+  (sham holds), `rate` (last DWM num/den), `rate_chg` (releases whose den differed from the
+  previous release), `dwm_fail`, `dwm_us` p50/p95/max of the DWM call, `cb_us` p50/p95 of the
+  callback (`cb_start` → mark), `win_ms`.
+- **frames**, every 1 s and at block changes when `frames=1`: `q0` raw QPC base (the first
+  record's mark), `f` QPC frequency, `num` the rate numerator when constant over the line (else
+  `-`), `recs` = `dm:cb:w:n:den:v0:v1:fl` joined by `;` — `dm` mark − q0 in raw QPC ticks (join
+  with PresentMon `TimeInQPC`/`CPUStartQPC`), `cb` callback us, `w` waited us, `n` need us
+  (signed, `-` without a pending tick), `den` after the callback, `v0`/`v1` us since the last /
+  until the next DWM vblank, `fl` flags in this order: `H` held, `S` skipped after hold (its
+  `dm` is the skip time; no rate fields), `O` over, `U` uncertain, `K` key, `B` backlog, `P`
+  smooth, `X` path/sink, `R` fast content, `T` streak-suspended, `M` sham hold, `C` den changed,
+  `L` stale pending, `D` DWM dead, `V` shown by the video overlay; `-` for none. A `V` record
+  has `n` = `-` and a ninth field `pq` = raw QPC right before the overlay's `Present` − q0
+  (readers that take eight fields ignore it). `H` marks a hold verdict: one under the
+  Waiter's 300 us minimum is not waited (`w` = 0) and is not in `held`/`hold_us`. Not eligible
+  (step 8 not reached): `K B P X R L D`, no pending (`n` = `-`), and the release after a `U`
+  record while the uncertain bypass was active for that release (step 7; with `unc=0` or in a
+  `u` arm it is eligible); `T` frames are eligible. About 1.3 KB/s per display.
+- **LATENCY client line**: ` gate=<p50/p95 ms> gate_held=<percent>` before the b30 profile
+  fields, over shown frames the gate was eligible for, only when the window had any (with the
+  gate off the line is byte-identical).
+
+**Setting it between sessions** (the Dell, harness runs): close every session to the host, edit
+`[options] viewer-release-gate = "mode=observe"` (or `mode=on;ab_s=10;arms=off/1500/2500/sham;seed=7`)
+in `%APPDATA%\RustDesk\config\peers\<host id>.toml` (user profile, no admin), reconnect. Rollback:
+`mode=off` or delete the entry; the DLL is safe to leave in place.
+
+**Known limits.** DWM-level collisions (about 0.7 % of presents never displayed) are out of
+scope. Flutter's ticks beat against the panel's vblank, so a frame shown on its own tick can
+still be displayed for one or two vblanks. The gate's `d` sits between the request edge (the
+present request, which PresentMon sees as presents/s) and the content edge (the GPU sampling the
+shared texture, no keyed mutex): PresentMon sees only request-level merges, the content edge is
+inferred from its GPU columns. The cost of not merging is that the held frame appears at its own
+tick, about one tick later than in the merge case (≈ held share × (I/2 + h + d) over displayed
+frames). arm64 (Flutter 3.44+ embedder) is not validated: `on` runs as observe there. Smooth
+playout is bypassed in phase 1.
+
+### Viewer: DComp video overlay
+
+Windows x64 Flutter viewer with the GPU-texture path (`vram` + `flutter` builds), **off by
+default** (`src/client/video_overlay.rs` pure part, `src/platform/windows_video_overlay.rs`
+FFI shell). Plan: `harness/tierr/presentmon/VIDEO-OVERLAY-PLAN.md`; this is milestone M1, a
+controlled measurement, not a feature for normal use.
+
+**Why.** Flutter/ANGLE presents the whole viewer window through a legacy BLT swapchain
+(PresentMon "Composed: Copy with GPU GDI", present → display p50 about 18 ms) and superseded
+presents are dropped. The overlay copies each decoded texture (`CopyResource` on the decoder's
+device and immediate context) into its own flip-model composition swapchain shown by a topmost
+DirectComposition visual on the viewer's top-level window, so the frame skips Flutter's tick,
+raster hop and BLT, and may get independent flip or an MPO plane.
+
+**Option** `viewer-video-overlay`, `k=v;...` (lists inside a value use `/`). The per-peer value
+wins over the local one; read when a display's video thread starts (edit the peer file while no
+session to that peer is open, as for the gate). Empty: no overlay object at all (the video
+thread pays one `Option` branch per frame, nothing is logged, no thread, no dcomp.dll load).
+`mode=off`: only the start line. Unknown keys and bad values are ignored and logged once.
+
+| key | default | range | meaning |
+|---|---|---|---|
+| `mode` | off | off / on | |
+| `ab_s` | 0 | 0, 5–600 | block length of in-session A/B arms, s; 0 = the first arm always |
+| `arms` | `ov` | 1–6 of `flutter`, `ov`, `ovfeed`, joined by `/` | `ovhold`, `s1`, `tear` are M2 and rejected |
+| `seed` | 1 | u64 | arm order |
+| `geo` | src | src | buffers at source size; DComp clip -> pos visual (offset) -> content visual (scale); `fs` is M2 |
+| `lat` | 0 | 0, 1–3 | `SetMaximumFrameLatency`; 0 = the arm's default (1) |
+| `buf` | 0 | 0, 2–4 | swapchain `BufferCount`; 0 = the arm's default (2) |
+| `hwnd` | fg | fg | foreground-window discovery; `dart` is M3 |
+| `probe` | 0 | bool | 4 px magenta frame on the Flutter view's edges, above the video (origin check) |
+| `log` | 0 | bool | the 5 s summary line (also on with `enable-latency-log=Y`) |
+| `idle_ms` | 300 | 100–5000 | an attached visual whose display has had no present this long leaves (re-feed, then detach) |
+| `top_px` | 72 | 0–1000 | toolbar band in **logical** px, scaled by the window's DPI (`GetDpiForWindow`/96: 72 → 72/90/108 physical px at 100/125/150 %); the overlay is off while the OS cursor is in the band and 500 ms after; 0 = no band (a dialog then ends after its 10 s) |
+| `band` | top | top / all | where the band lies: the client area's top edge (the toolbar docked at the top, its default), or all four edges (a toolbar docked left, right or bottom) |
+
+Arms:
+- `flutter`: today's path; the release gate runs as configured.
+- `ov`: overlay, `Present(0,0)`, Flutter is **not** fed (`TEXTURE_FEED` off: the plugin's
+  `SetTexture` is skipped, so Flutter schedules no frame for video; the first-image event and
+  `frame_count` are unchanged).
+- `ovfeed`: like `ov` but Flutter is still fed underneath (does Flutter's BLT present below the
+  visual block promotion?).
+
+The schedule is the release gate's (`release_gate::block_perm`/`arm_index_at`: the same block
+numbering on the steady QPC clock and the same Fisher-Yates/xorshift64 permutation over the arm
+list). With the same `ab_s`, `seed` and arm count the gate's and the overlay's arms move in
+lockstep: give them different seeds when both run arms.
+
+**Runtime, per display video thread.**
+1. Start: the option is read next to the gate's; with `mode=on` the display registers with the
+   compositor thread `ov-comp` (one per process, started by the first overlay).
+2. Every 50 ms the compositor looks for the window (`hwnd=fg`): exactly one visible top-level
+   `RustdeskMultiWindow` of this process; it is the foreground window; not minimized; exactly
+   one `FLUTTERVIEW` child; its client rect equals its monitor's rect (fullscreen) and the view
+   covers it; the client size has been stable for 250 ms; no other visible top-level window of
+   this process is owned by it or above it in z-order on its monitor (native dialogs, file
+   pickers: separate HWNDs); the OS cursor is not in the toolbar band (`top_px` logical px,
+   DPI-scaled, from the client top, or from every edge with `band=all`) and has been out of it
+   for 500 ms; no dialog of the session may be up (below). In the same poll it runs each display's UI check
+   (on the compositor thread, so a display whose video thread went quiet is judged too): the
+   session's view style is `adaptive` (`lc.view_style`, what Flutter's `sessionGetViewStyle`
+   reads; the overlay's geometry is the adaptive aspect fit), texture rendering on, exactly one
+   UI session in the whole process (`sessions::ui_session_count`), showing only this display.
+   **Dialogs** (`off=dialog`): every dialog-type event Rust raises for the session counts:
+   each `msgbox` (connection errors, passwords, elevation and UAC prompts, privacy-mode results,
+   relay hints, info), file transfer confirms and job errors, printer requests, screenshots,
+   voice-call waiting/incoming. `update_privacy_mode` is not one: it comes on every connect
+   and Flutter only refreshes state (privacy-mode results are msgboxes). From such an event
+   the overlay is off (left within one 50 ms poll) until the cursor *enters* the toolbar band
+   after it (moved in from outside: the user is at the controls), or, when nothing Rust raised
+   is still open, 10 s after the last event; with `top_px=0` (no band) the 10 s alone. Open
+   means not yet seen closed. A msgbox is open until a `cancel_msgbox` of its own tag
+   (`type-title-text-link`, as Flutter tags it: cancels of other tags, e.g. the
+   `on-uac`/`wait-uac`/`elevation-error` cancels, close nothing) or the next msgbox (Flutter's
+   `msgBox` closes all others; that one is then the open one). Voice-call started/closed
+   closes the voice prompts; most dialogs are closed inside Flutter, which Rust does not see,
+   so they need the band. The msgboxes Flutter closes by itself (connecting, waiting for
+   image, restarting) only start the 10 s.
+   The first failing rule is the `off=` reason: `no_dcomp`, `dialog`, `view_style`, `no_texture_render`,
+   `no_view`/`multi_view`, `multi_display`, `multi_session`, `no_window`, `multi_window`,
+   `not_fg`, `iconic`, `empty`, `not_fullscreen`, `view_not_client`, `resize`, `other_window`,
+   `cursor_band`, `session_closed`.
+3. Per frame to be shown (after the pacer), before the release gate: the block's arm and the
+   state machine `off → arming → on → leaving → off` (plus `failed`):
+   - **arming** (an overlay arm, a GPU texture, the window eligible, 250 ms after the last
+     return to Flutter): the frame is copied into the swapchain (made now, on the decoder's
+     device; the DXGI factory comes from the texture's device) and presented, then the
+     compositor attaches it: `CreateTargetForHwnd(top, TRUE)`, a root visual, a clip visual
+     (rectangle clip = the view rect) holding a pos visual (offset = the picture's top-left)
+     holding the content visual (swapchain, scale transform only, NEAREST at 1:1 else LINEAR),
+     `Commit`. DComp applies a visual's transform after its offset, so offset and scale never
+     share a visual (`video_overlay::layout`, unit-tested). The probe edges are pos + content
+     pairs added on top of the root's children (above the video). Flutter is still fed. Not
+     attached within 500 ms: back to off, on the next frame or, without frames, at the video
+     thread's next timed wake (with the leave, so a late attach is taken down).
+   - **on**: `ov` stops feeding Flutter two frames after the attach; `ovfeed` keeps feeding.
+   - **leaving** (arm changed to `flutter`, the window or the UI check went ineligible, an RGBA
+     frame, or a leave the compositor started): Flutter is fed again from this frame on and the
+     overlay keeps getting frames for the leave delay (two DWM refresh periods, at least
+     50 ms), then the visual goes; the release gate is reset at the return.
+   Arming, on and leaving frames bypass the release gate (`Bypass::Overlay`).
+4. **A visual never goes before Flutter has the current picture, and never outlives its
+   frames.** Every way down first re-feeds Flutter the last presented texture (Flutter's copy
+   can be an arm block old in `ov`), then detaches after the leave delay:
+   - the compositor leaves when the window goes ineligible (any rule above, incl. dialogs,
+     the cursor band and other windows), when the window changes, on its own failure, and
+     when the display has had no present for `idle_ms` (the video thread went quiet: display
+     switch, stalled stream; on a static remote screen the overlay therefore leaves after
+     `idle_ms` and re-arms 250 ms into the next motion). The compositor never touches the
+     decoder's device: it marks the slot leaving and asks the display's video thread, which
+     re-feeds and answers (`Msg::Leave`) at its next receive. While a visual is up (arming,
+     at most 500 ms, then off; attached; or a leave asked) every blocking wait of the video
+     thread for the channel waits in 50 ms steps and serves the request between them, so it
+     answers without frames too: the plain receive and smooth playout's (`Playout::next` with
+     an empty FIFO, `playout::recv_ticked`); a wait for a held playout frame is at most 4 ms
+     anyway. Otherwise (no overlay, option empty) the receive blocks as before. No answer
+     within 500 ms: the visual goes without a re-feed (`reason=no_answer`). A frame presented
+     while leaving is fed to Flutter too;
+   - the video thread leaves on a decoder reset, format, size or device change and on a
+     presenter failure: it re-feeds on its own thread (before the current frame, which goes to
+     Flutter) and asks for the delayed detach; the release gate is reset before the next
+     frame's decision. A compositor failure is answered the same way, with the snapshot
+     re-fed before the presenter is dropped.
+   The re-feed is the overlay's own snapshot: every presented frame is also copied, after its
+   `Present` (`CopyResource`, decoder device, video thread), into an overlay-owned texture of the same
+   size and format, re-made with the swapchain and dropped on a decoder reset or a
+   size/format/device change. Never a decoder output slot (later decodes overwrite those,
+   GDR-hidden ones included); frames that are not presented are never copied. After a
+   size/format/device change or a presenter failure the current frame itself goes to Flutter
+   (no snapshot re-feed). The re-feed goes through `on_texture` only while the view shows exactly this display
+   (`video_overlay_shows`); when it cannot (a display switch, the session closed: `session_close`
+   reports after removing the session) the visual goes at once. The end of the video thread
+   detaches at once. With no visual left the target is released too, so the `flutter` arm runs
+   without any DComp tree on the window.
+5. The copy + `Present` runs on the video thread before the UI callback, outside the Flutter
+   renderer's lock; `Present` time above 1 ms joins `release_wait` (left out of decode time like
+   the gate's hold).
+
+**Fallbacks** (each logged once as `LATENCY client overlay fallback display= reason=`, then the
+Flutter path until the next decoder reset): `no_dcomp` / `dcomp_device:<hr>` (dcomp.dll or its
+entry point missing), `target:<hr>` (`CreateTargetForHwnd`, e.g.
+`DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED` or a cross-thread refusal), `visual`/`set_root`/
+`attach`/`commit`/`place:<hr>` (DComp calls), `get_device`/`adapter`/`factory2`/`swapchain`/
+`swapchain2`/`max_latency`/`context`/`buffer:<hr>` (swapchain creation), `present:<hr>`,
+`format:<n>` (not BGRA8/RGBA8), `texture_layout`, `null_texture`, `device_changed_twice` (one
+rebuild on a new device, then off). A size change only returns to Flutter and re-arms with a new
+swapchain. The RGBA path is never overlaid.
+
+**Lines** (`LATENCY client overlay ...`; with mode = on, whatever `enable-latency-log` says):
+
+```
+LATENCY client overlay start display=0 mode=on tune=mode=on;ab_s=10;arms=flutter/ov/ovfeed;seed=1;geo=src;lat=0;buf=0;hwnd=fg;probe=0;log=1;idle_ms=300;top_px=72;band=top qpc_f=10000000 dcomp=1
+LATENCY client overlay compositor start
+LATENCY client overlay window top=0x1a0b2c view=0x2b0c3d candidates=1 fg=1 iconic=0 views=1 client=0,0,1920x1080 monitor=0,0,1920x1080 view_rect=0,0,1920x1080 nc=0,0 others=0 other=-
+LATENCY client overlay arm display=0 block=69830 arm=ov qpc=6983000000000
+LATENCY client overlay swapchain display=0 sc=0x1d2e3f40 size=1920x1080 fmt=87 buf=2 lat=1 probe=0
+LATENCY client overlay caps display=0 output=\\.\DISPLAY1 mpo=1 bgra=0x3 nv12=0x3
+LATENCY client overlay attach display=0 hwnd=0x1a0b2c view=0,0,1920x1080 nc=0,0 src=1920x1080 dst=0,0,1920x1080 scale=1.0000/1.0000 filter=nearest probe=0
+LATENCY client overlay display=0 block=69830 arm=ov state=on sc=0x1d2e3f40 hwnd=0x1a0b2c cmode=OVERLAY apd=0 pres=598 disc=3 busy=0 fed=2 frames=598 wait_us=0/0 disp_us=9800/15400 caps=mpo:1,bgra:0x3,nv12:0x3 off=- win_ms=10000
+LATENCY client overlay leave display=0 reason=cursor_band asked=1
+```
+
+- **start**, once per display thread: `mode`, `tune` (canonical), `qpc_f`, `dcomp` (dcomp.dll
+  and `DCompositionCreateDevice2` found).
+- **window**, from the compositor whenever what it finds changes (and the size is settled):
+  `top`/`view` HWNDs, `candidates`, `fg`, `iconic`, `views`, `client` and `monitor` (screen),
+  `view_rect` (the view in the top-level window's client coordinates, `MapWindowPoints`), `nc`
+  (client origin − window origin), `others` (other windows of this process owned by it or above
+  it) and the first of them as `hwnd:class`.
+- **leave**, per compositor-started leave: `reason` (an `off=` reason, `hwnd`, `idle`, `fail`,
+  `session_closed`), `asked=1` (the video thread re-feeds and answers); and
+  `reason=no_answer refeed=0 detach=now` when it did not answer within 500 ms.
+- **arm**, at each block change (only with `ab_s > 0`): `block`, `arm`, `qpc` = raw QPC of the
+  block's start.
+- **swapchain**, per swapchain made: `sc` (the `IDXGISwapChain1` pointer = PresentMon's
+  `SwapChainAddress`), size, DXGI format number, `buf`, `lat`.
+- **caps**, once per video thread: the output showing the window on the decoder's adapter,
+  `IDXGIOutput2::SupportsOverlays` (`mpo`), `IDXGIOutput3::CheckOverlaySupport` flags for BGRA8
+  and NV12 (`0x1` DIRECT, `0x2` SCALING). `output=-`: the window's monitor is not on the decoder's
+  adapter (hybrid GPU; composed for sure).
+- **attach**, per attach: the geometry actually set (`dst`, `scale`, `filter`), `probe` = number
+  of probe visuals.
+- **summary**, every 5 s with `log=1` (or the latency log) and always at each block change:
+  `state` (off/arming/on/leaving/failed), `sc`, `hwnd`, `cmode` = `GetFrameStatisticsMedia`
+  CompositionMode of the latest present (`COMPOSED`, `OVERLAY`, `NONE`, `FAILURE`; `err:<hr>`,
+  e.g. `0x887a000b` FRAME_STATISTICS_DISJOINT; `na` without `IDXGISwapChainMedia`; `-` without a
+  swapchain), `apd` ApprovedPresentDuration, `pres` presents, `disc` presents that got no
+  refresh of their own (estimate from `GetFrameStatistics`: Δ PresentCount − Δ
+  PresentRefreshCount; PresentMon's Dropped is the reference), `busy` presents that found the
+  frame-latency waitable unsignalled (the queue full; M1 arms never wait on it), `fed` overlay
+  frames Flutter got too, `frames` frames to be shown, `wait_us` p50/p90 of the `Present` time
+  above 1 ms, `disp_us` p50/p90 present → display (`SyncQPCTime` of the displayed present − the
+  QPC before its `Present`), both without the first 100 ms of a block, `caps` as above, `off`
+  why the overlay is not on (`-` while arming/on/leaving; `arm` in a `flutter` block,
+  `pixelbuffer`, `rearm` debounce, `failed:<reason>`, or the window rule above), `win_ms`.
+- Gate records of overlay frames (with the gate on, e.g. `mode=observe`) carry `V` and the
+  present QPC (`pq`), so release → present → display joins with PresentMon `--qpc_time`. The
+  gate summary's `rel` and `cb_us` include overlay frames (`ov=` counts them). `gate_join.py`
+  leaves `V` records out of the Flutter-present join (assignment, merges, tightness, comb,
+  `d_req`, hop, per-arm Flutter stats; in `ovfeed` Flutter presents them too, but the gate did
+  not decide them) and reports them per overlay arm (from the overlay's arm lines): frames,
+  frames with `pq`, mark → overlay present p50/p95.
+
+**M1 setup** (the Dell): one session, fullscreen, toolbar hidden ("Hide Toolbar"), adaptive
+view (required: `off=view_style` otherwise), local cursor; peer option
+`viewer-video-overlay = "mode=on;ab_s=10;arms=flutter/ov/ovfeed;log=1;idle_ms=300;top_px=72;band=top"`
+(optionally `viewer-release-gate = "mode=observe;seed=2"` for per-frame records). PresentMon: the
+present mode on the new `SwapChainAddress` (Composed: Flip vs Hardware Composed: Independent Flip
+/ Independent Flip), `MsBetweenPresentAndDisplay` and Dropped per arm block. Rollback: `mode=off`
+or delete the entry.
+
+**Known limits (M1).** Airspace: while the overlay is on it covers everything Flutter draws over
+the picture. M1 has no Dart signal, so the Rust side leaves conservatively: dialogs Rust
+raises (above), the cursor in the toolbar band, and any separate window of this process over
+or owned by the viewer (native dialogs, file pickers). The band covers a top-docked toolbar
+(about 44 logical px expanded plus its 20 px collapse handle: 72 logical by default); a
+toolbar docked elsewhere needs `band=all`. Not detected, and covered while the overlay is on:
+what Flutter opens on its own inside the view (`OverlayEntry`, `MenuAnchor`): the toolbar's
+menus once open and moved away from the band, chat, toasts, the Flutter-drawn cursor, and a
+Flutter-side dialog that no Rust event preceded. Escape: move the cursor into the band, or
+Alt+Tab (not foreground: off). M3 adds the Dart flag.
+Clicks, keys and the wheel go to the window underneath (DComp visuals are not hit-tested).
+Geometry follows Flutter's adaptive style (aspect fit, centred); custom scale, scroll mode, the
+all-displays view and several windows are M3/M4. The DComp coordinate origin is assumed to be the
+top-level window's client origin; `probe=1` checks it ([A4]). HDR desktops are unverified.
+
 ### Viewer: priority boost
 
 Local option `enable-viewer-priority-boost` (Windows only, on by default, `N` turns
@@ -1705,7 +2476,7 @@ LATENCY client audio level=38.0/61.2/95.4 trim=0 trimmed=0ms underrun=1 frames=2
 | `frames` | audio frames in the window |
 | `target` | the adaptive playback buffer target at the end of the window, ms; `legacy` when `audio-target-ms` selects the old rule (then `late95` and `boost` are absent) |
 | `late95` | p95 of the arrival lateness over the last 20 s, ms (upper edge of a 10 ms bin): how much later than its schedule an audio packet arrived. The schedule is the earliest arrival seen plus the audio received since, re-based every second by the slot's smallest lateness (clock drift) and restarted after a 1 s pause in the audio. |
-| `boost` | what output underruns during a network stall added to the target, ms (+20 per underrun, −10 per 15 s without one) |
+| `boost` | what output underruns during a network stall added to the target, ms (+20 per underrun up to 120, −10 per 3 s without one) |
 
 The audio line exists only on Windows/macOS/Android (not the Linux PulseAudio path), and
 only while any video stream of the viewer process is measured; with several sessions the

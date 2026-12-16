@@ -16,7 +16,9 @@ instead of a key frame (`enable-nvenc-rfi`, see "RFI (M22)"). Since M24 the same
 over the internet when the session is on a direct path (TCP punch, direct IP, KCP): its own UDP
 socket on each end, public ports learned from the rendezvous server and exchanged over the
 session stream, a punch from both ends, WAN datagram sizes and no DSCP (`enable-udp-video-wan`,
-see "Internet lane (M24)"). Off by default on the host.
+see "Internet lane (M24)"). The same internet lane also runs on a relay session through a
+router port forward on the host's side (`udp-video-port`, `udp-video-public-host`, see
+"Forwarded lane"). Off by default on the host.
 Roadmap: `PLAN-full.hu.md` M19 (shadow test), M20 (live on the LAN), M21 (FEC), M22 (RFI), M23
 (feedback), M24 (internet).
 
@@ -152,6 +154,16 @@ Overhead per video datagram: 48 B. Budgets are whole UDP payloads:
   `frame_timeout` (50 ms by default; live 80 ms, shadow 500 ms). A fragment more than
   `max_ahead` (64) frames ahead declares the
   backlog lost at once. Consecutive losses merge into one `Lost{from, to}` event.
+- b24, live lanes with `udp-video-stall-tolerant` (viewer, on unless "N"): the head frame is lost
+  on its timer only when a datagram arrived after its newest shard (the host moved on: a real
+  hole). While the lane is silent since then (a cellular stall: b23 hotspot runs had up to
+  315 ms ACK round trips, and the delayed datagrams all arrived) it waits until `STALL_CAP`
+  (400 ms, the longest rate deadline; the watchdog is 1 s). The `overtaken` rule is unchanged.
+  `next_deadline()` returns the same instant `release()` acts on. A frame whose first fragment
+  followed a receive gap over 20 ms (and over the host's send spacing to the frame before), or
+  that assembled in under 2 ms from 4 or more datagrams, gives no delivery rate or peak sample
+  (it was read out of a stalled socket queue). The viewer's live line adds `stall_wait=` (frames
+  delivered after the old deadline) and `stall_wait_max_ms=`.
 - After a loss, complete frames are dropped (`frames_gated`) until a `KEY` or
   `RECOVERY_POINT` frame, so the decoder never gets a frame whose reference is missing. The
   `Lost` event is the caller's cue to request a keyframe.
@@ -405,6 +417,22 @@ queue times, the bitrate the bytes sent over the last second. Every datagram is 
 and sent under the sender lock, so PONGs keep the seq order. The connected live socket gets a
 qWAVE AudioVideo flow (DSCP 40, WMM video) unless `enable-lan-qos` is `N`: the lane is LAN only.
 
+**WAN pacing (b23).** On an internet or forwarded live lane with `udp-video-pace-wan` on (the
+default; "N" restores the rule above and its burst) the rate follows the stream:
+`max(frame / 60 ms, clamp(frame / (0.75 x interval), 1.5 x ref, kmax x ref))`, kmax
+`udp-video-pace-kmax` (2.5), and ref the larger of the encoder's configured bitrate times
+(1 + FEC) and the bytes queued to the lane over the last second (parity included, measured by
+queue time so a backlogged pacer does not measure itself). b24: the viewer's peak per-frame
+delivery rate (`VideoFeedback.deliv_peak_kbps`) is no longer part of ref, only logged as
+`deliv_peak=`: after a stall it measured how fast the viewer read a queued burst out of its socket
+(100-240 Mbps), and with the 1.5 x floor ref fed on its own pacing (b23: pace_ref 97 Mbps for a
+6.6 Mbps stream). The connection clears the peak when a lane stops. The
+60 ms floor always wins: at ref 6.6 Mbps a 16.5 KB P-frame goes at 10.6 Mbps, a 120 KB IDR at
+16.5 Mbps (58 ms), a 215 KB IDR at 28.7 Mbps (60 ms). The burst is 4 datagrams when
+`udp-video-burst` is empty. The viewer gives a P-frame of 16+ fragments on such a lane a key
+frame's deadline (at least 160 ms, more at the delivery rate) instead of 80 ms. The `UDPVIDEO
+host` line adds `pace_kbps=avg/max pace_ref= spread_ms= burst= pace_wait_ms=`.
+
 ### QoS signal
 
 `video_qos` adapts from TestDelay, which shares the TCP stream with the video; with the video
@@ -415,18 +443,42 @@ window) since the last sample + 150 ms if the viewer lost frames since. QoS keep
 thresholds (150 ms, confirmation by consecutive samples). `LATENCY server ... qos_sig=udp`
 shows when this is in use.
 
+b23: the round trip runs from the frame's first datagram (a ring of header `send_us` to the
+time that datagram left), so the pacer's wait before it is not read as queue. Each ACK's excess
+also goes to the connection's fast ABR through a lock-free cell (`LaneSignal`), written after the
+lane lock is released; the estimator takes it as a queue term while it is under 300 ms old
+(`q_rtt=` in `LATENCY fast`). While that estimator sets the bitrate (live and eligible) the
+sample above leaves out the ACK excess and the 150 ms loss penalty: the estimator has both.
+
 ### Falling back to TCP
 
 The host ends a live lane when: the viewer is silent on UDP for `timeout_ms` (pings every
 200 ms and ACKs every 50 ms keep it heard, also on a static screen), 5 datagram sends fail in a
-row, sustained loss (above), or the viewer asks (`KindRequestStop`). It then:
+row, sustained loss (above), or the viewer asks (`KindRequestStop`).
+
+b24 (the b23 rule, 4 key frame requests in 5 s, ended every lane on a phone hotspot although
+datagram loss was about 0.02 %): sustained loss is one of
+- `idr_budget`: more than 6 real key frames in 10 s: key frame repairs, tail losses, and RFI
+  requests the capture loop could not invalidate (`rfi::report`). A repeated request for the loss
+  already being repaired (same display and `lost_from`) asks the capture loop again but is not
+  counted (`retry_dup`); successful invalidations never count (`rfi_ok`);
+- `loss_pct`: datagram loss over 5 % across 10 s of the viewer's feedback (200 datagrams at least);
+- `unrepaired`: the viewer still reports the same first lost frame 2 s after its first request;
+- `frame_loss`: the per-frame feedback's rule (`video-feedback-qos`), unchanged.
+
+The stop line reads `reason=<silence|idr_budget|loss_pct|unrepaired|frame_loss> idr_10s= loss_pct=
+retries=`, and the `UDPVIDEO host` summary adds `idr_real= rfi_ok= retry_dup=`. The viewer
+repeats a key frame request after `clamp(2 x ping rtt p95 + 100 ms, 250, 600)` ms (400 ms before
+the first estimate) instead of every 250 ms. It then:
 
 1. puts the STOP marker `UdpVideoControl{KindStop, in_band, last_frames}` in the tap: written to
    TCP right before the next video item, which goes to TCP again; `last_frames` has the id of
    the last frame given to UDP per display;
 2. asks every display that had UDP frames for a key frame (this also brings the next video item
    and with it the marker soon on a static screen);
-3. offers a new lane after 30 s and after 120 s, then stays on TCP for the session.
+3. offers a new lane after 30 s and after 120 s (internet and forwarded lanes: 10, 30, 120 s);
+   b24: then every 120 s for the rest of the session, and a lane that ran 60 s before it stopped
+   starts the schedule over.
 
 The viewer asks for the stop when a display stays broken 1 s after a loss, frames wait 1 s for
 ACTIVE or for the SwitchDisplay of their epoch, frames arrive for 1 s but only of an ended
@@ -710,7 +762,12 @@ nv-codec-headers n12.1.14.0, which declares `nvEncInvalidateRefFrames` and
   `SUPPORT_INTRA_REFRESH`, `SINGLE_SLICE_INTRA_REFRESH` and `SUPPORT_MULTIPLE_REF_FRAMES` of
   both codecs, and offers forced IDRs and `encode_last` (the single input buffer, zero output
   delay, still holds the last image). HEVC with the RFI cap also gets `maxNumRefFramesInDPB=5`
-  and `numRefL0=1` (when multiple references are supported at all).
+  and `numRefL0=1` (when multiple references are supported at all). b24: the DPB is the
+  references HEVC level 5.1 allows for the picture size, MaxDpbSize minus the current picture
+  (15 at 1080p, 11 at 1440p, 7 up to 6.7 MP, else 5), with level 5.1 set when it is above 6; an
+  open that fails retries with 8, then 5. 16 references would need a 17-picture DPB, above
+  every level's limit, and FFmpeg's HEVC parser refuses such an SPS. The ring keeps 32 frames;
+  the open logs `rfi=on dpb=<n> requested=<n> level=<n> size=<w>x<h>`.
 - `inputTimeStamp` is a per-encoder frame counter, so a frame is named unambiguously; a ring of
   the last 16 frames since the last IDR maps the capture pts to it.
 - `nv_invalidate_refs(pts)`: invalidates every frame from the oldest one encoded with that pts
@@ -738,6 +795,24 @@ before (FFmpeg nvenc, or the NV driver without RFI); hardware encoding is not di
 next encoder start. Not applied on the NV path: `nvenc-vbv-frames` and static refine (FFmpeg
 only); the M13 forced key frame and its kept-image path work (`request_keyframe` and
 `encode_last` are now supported by this driver when `nv_set_rfi` was on).
+
+**b23 changes.** `enable-nvenc-rfi` is on by default ("N" turns it off), and HEVC on NVIDIA
+opens as the NV driver with `nv_set_rfi(true)` from the start (no lane needed; not when the
+encoder is scaled for the stream size, not after the driver failed in this process), so the
+`nv_rfi` restart no longer happens when a lane comes. The NV driver now has a VBV:
+`nv_set_open_rc(vbv_bits, ldkfs, multipass)` before the open and `nv_set_rate(kbps, fps, vbv)`
+for every later bitrate or frame rate change, with `vbv_bits = kbps x 1000 x frames / fps` (at
+least one frame, `scrap::codec::nv_vbv_bits`) in `rcParams.vbvBufferSize` and
+`vbvInitialDelay`. `frames` is `nvenc-vbv-frames`, or 2 while an internet viewer is connected
+and the option is empty; `lowDelayKeyFrameScale=1` only at one frame (NVENC applies it only to a
+one-frame VBV); `nvenc-multipass` (`quarter`, `full`) sets `multiPass`. Static refine runs on the
+NV driver too when `nvenc-vbv-frames` > 0 on the LAN. The driver logs `nv open: kbs= fps=
+vbvBufferSize= vbvInitialDelay= vbv_kb= multiPass= mp= lowDelayKeyFrameScale= enableEncodeAsync=`
+after `CreateEncoder` (the values `GetInitializeParams` returns: what was asked for, 0 meaning
+the driver's default), and the caps line has `subframe=` (`SUPPORT_SUBFRAME_READBACK`). A
+`wan-encoder-profile` change (an internet viewer joining or leaving) reconfigures the NV driver's
+frame rate and VBV instead of restarting it; the FFmpeg path still restarts. The encoder is
+shared: a LAN co-viewer of an internet session gets the same VBV-limited stream.
 
 ### Flow
 
@@ -793,10 +868,9 @@ frame repairs it.
 
 ### Left out of M22
 
-- **Gradual intra refresh** (`enableIntraRefresh`, `forceIntraRefreshWithFrameCnt`): never as
-  loss recovery (the frames after a loss reference the lost one until the wave completes, which
-  breaks the no-broken-reference rule) and never for `RefreshVideo` (roadmap); only the caps are
-  logged.
+- **Gradual intra refresh** (`enableIntraRefresh`, `forceIntraRefreshWithFrameCnt`): not in
+  M22; b23 adds it behind `enable-nvenc-gdr` (see "GDR" below), with the broken frames decoded
+  hidden, never shown.
 - **RFI for H.264** (see above) and for AMF/QSV (no SDK path in hwcodec).
 - **Tail-loss repairs by RFI**: the host's own tail loss check still asks for a key frame; such
   a loss is one small frame on a static screen.
@@ -807,6 +881,84 @@ frame repairs it.
   and no static refine.
 - **Hardware validation**: Iris Xe and the RTX viewer decoding a stream with skipped
   invalidated frames, recovery time and spike size against IDR (the roadmap gate).
+
+## GDR: intra-refresh waves instead of key frames (b23)
+
+Host option `enable-nvenc-gdr` (default `N`), with `enable-nvenc-rfi` on and hwcodec's NV SDK
+driver encoding HEVC on a GPU with `NV_ENC_CAPS_SUPPORT_INTRA_REFRESH`.
+
+### Encoder (hwcodec `cpp/nv/nv_encode.cpp`)
+
+- `setup_ir()` next to `setup_rfi`: `enableIntraRefresh=1`, a period of 2^21 frames (no
+  background wave in practice), `intraRefreshCnt = nvenc-gdr-frames` (default 8, 5..60; 12-16 on a
+  starved link; at least the RFI DPB of 5, so the clean frame no longer lists a lost frame as a
+  reference), `singleSliceIntraRefresh` from the cap, `outputRecoveryPointSEI=1`, infinite IDR
+  period. Logged as `gdr: on frames= ss_ir= spspps=`. If `CreateEncoder` refuses it, the encoder
+  opens without it (`gdr: open with intra refresh failed`), keeping RFI.
+- `nv_request_intra_refresh(enc, n)`: the next submit sets `forceIntraRefreshWithFrameCnt`, with
+  `NV_ENC_PIC_FLAG_OUTPUT_SPSPPS` only with `nvenc-gdr-spspps=Y`. The wave's first frame is marked
+  1 and the frame `n` later (everything refreshed) 2, read with `nv_last_gdr` after the encode
+  (not through the callback's key value, so key 0/1/2 keep their meaning for every caller and a
+  recovery point can also start a wave). RustDesk puts the mark in `EncodedVideoFrame.gdr` (fork
+  tag 1001); `key` stays false, so stock viewers decode a plain P frame.
+- An RFI inside a wave restarts it (new start, new clean frame) [I]; a reconfigure (bitrate, fps,
+  VBV) during a wave restarts it once per wave [I] (more often and bitrate changes every 100 ms
+  would never let it end). An IDR ends it.
+
+### Host
+
+- **Triggers**, only for a viewer whose `UdpVideoFeedback` says `gdr_ok` (field 6) on a lane
+  with RFI: RFI too late (`Rfi::TooLate`, every lane merged into the request has `gdr_ok`), and a
+  lane key request that RFI cannot serve (`Repair::Wave`, capture loop option `lane_wave`).
+  Logged `GDR host display= gdr_start reason=rfi_late|lane_key`.
+- **Stay IDR**: the primary viewer rule's lag key (a lagging connection drops the wave's frames),
+  TCP overflow repair (`refresh_video`), new subscribers, encoder restarts, fresh decoders.
+- **Budget**: 4 waves in 5 s per capture loop escalate to a key frame (`gdr_budget`); the lane's
+  `KF_MAX` rule (4 requests in 5 s) still ends a lane under sustained loss.
+- **Per-lane routing** (`gdr::LaneWaves` in the lane's `RfiTap`): a lane whose viewer asked waits;
+  the next frame marked 1 goes out with `FLAG_GDR_START` (0x08) on that lane only and ends its RFI
+  wait; the next frame marked 2 gets `FLAG_GDR_CLEAN` (0x10). A wave someone else asked for, or one
+  that started before this viewer asked, is never flagged for it. A key frame ends the wait; an
+  unsent flagged frame puts the wait back (an unsent start asks again with `gdr_ok`). A frame that
+  is both a wave start and a recovery point for the lane's pending loss (an invalidation restarts
+  a running wave) goes out as `FLAG_RECOVERY_POINT`: it can be shown at once.
+- **Capability**: `Features.gdr` (fork tag 1003) = the wave length, 0 when off. A viewer sets
+  `gdr_ok` only for a host that advertised it.
+
+### Viewer (`src/client/gdr.rs`, Windows only; the Quest never sets `gdr_ok`)
+
+- Entry points: the reassembler gate (`fragment.rs`, `FLAG_GDR_START` like a key or recovery
+  point), the lane's display gate (`viewer.rs`), and the TCP queue's discard-until-key freeze
+  (`io_loop.rs`: a frame marked 1 clears the discard flag before it is queued, so the playout FIFO
+  never treats it as discardable). Each entry logs `GDR viewer display= gdr_start entry=`.
+- Hidden from the entry until a frame marked 2 or a key frame (`gdr_clean fix_ms=` /
+  `gdr_key fix_ms=`): the decode thread decodes with `want_output=false` and does not present,
+  so the last good picture stays. A new wave start while hidden restarts the timeout.
+- A decode error while hidden neither calls `refresh_video` nor counts towards the decoder's
+  fail counter: the first asks for one new wave over the lane (`gdr_restart`; the display is
+  broken again from its next frame), the next for a key frame. On TCP the first asks for a key
+  frame. HEVC "could not find ref with POC" (`ERR_HEVC_POC`) is tolerated without counting: the
+  wave's first frames still list the lost frames among their references (RFI keeps a DPB of 5,
+  hence `nvenc-gdr-frames` >= 5, so the clean frame lists none). A lane entry needs a running
+  decode thread; a fresh decoder is never entered at a wave.
+- A lost wave frame is a loss like any other: the request says `gdr_ok`, so the host restarts the
+  wave.
+- No clean frame within N x 34 ms + 150 ms (RTT allowance) + 100 ms: `gdr_timeout->idr`, a key
+  frame through `refresh_video`.
+
+### Gates before `enable-nvenc-gdr` defaults to Y
+
+1. `caps hevc: ... ir=1` and `gdr: on` logged on the 5060 Ti.
+2. Loss injection: the picture matches after the clean frame; per-strip PSNR for the soft band
+   under a tight VBV.
+3. Dell D3D11VA survives a hidden wave with no `refresh_video` and no fail count.
+4. Quest and a stock viewer decode through a wave someone else asked for, with no format change
+   and no stall.
+
+### Left out
+
+Starting a fresh decoder on a wave, waves on the Quest, a background periodic wave, deferring a
+reconfigure until a wave ends.
 
 ## Internet lane (M24)
 
@@ -843,7 +995,9 @@ lane, unchanged) and all of these hold:
 
 The viewer takes an internet offer only with `enable-udp-video-wan` not `N`, on a round whose
 session is direct, encrypted, not WebRTC, with a known host address off the LAN
-(`check_wan_offer`: the offer's `max_datagram` at most the WAN budget of that family).
+(`check_wan_offer`: the offer's `max_datagram` at most the WAN budget of that family). The host
+address is the IP connected to, or for a `{domain}:{port}` connect the name's one address (a name
+with several addresses, or a lookup through a SOCKS proxy, leaves it unknown).
 
 ### Handshake
 
@@ -904,9 +1058,10 @@ offered, which works only behind a port-preserving NAT.
 - A stock or older fork viewer never advertises v6: it never gets an internet offer, and the
   host's LAN behaviour toward it is unchanged. A stock host ignores the version.
 - A fork viewer on a LAN session advertises v5 (the host address is on the LAN) and gets the
-  LAN lane as before; on a relay or WebRTC session it advertises v5 too (the address is cleared
-  at the start of every connect and set only by a direct win), and the host's transport gate
-  would refuse anyway.
+  LAN lane as before; on a relay or WebRTC session it advertises v7 since the forwarded lane
+  (the address is cleared at the start of every connect and set only by a direct win), and the
+  M24 transport gate refuses there; only a forwarded offer, which names the host's address, can
+  be taken (see "Forwarded lane").
 - `KindCandidate` is sent only after a `wan` offer, which only a v6-aware host makes.
 - Other platforms compile the code; only Windows hosts offer, and only Windows and Android viewers advertise
   (`client::VIEWER_LATENCY_DEFAULTS`; the Android viewer asks for the same socket buffer sizes).
@@ -934,3 +1089,102 @@ offered, which works only behind a port-preserving NAT.
 - **Measurements:** the roadmap gate (phone hotspot and another network: lane loss, jitter and
   longest gap per 10 s; no multi-frame stall at 1-3% loss) needs two networks; the window lines
   give the numbers (docs/LATENCY-METRICS.md, "UDP video lane over the internet (M24)").
+
+## Forwarded lane
+
+The internet lane of M24 without the punch: the host's router forwards one fixed UDP port to the
+host PC, the host names its public address in the offer, and the viewer sends first. It works
+where M24 cannot: on a relay session (the session itself stays as it is: connect by ID, relayed
+through hbbr, encrypted and checked against the host's key) and with the viewer behind a carrier
+NAT that maps per destination (a phone hotspot).
+
+### When
+
+The host offers a forwarded lane where the LAN gate refuses, before the M24 gate, when all hold:
+
+- host options `udp-video-port` (1024..=65535, not one of RustDesk's own ports; 21120 is the
+  recommended one) and `udp-video-public-host` (a DNS name or IPv4
+  address that resolves to the router's public IPv4 address), `enable-udp-video-wan=Y`, and
+  `enable-udp-video` = `live` or `shadow`;
+- the viewer advertised lane **v7**: a fork viewer with `enable-udp-video-wan` not `N`, no SOCKS
+  proxy or WebSocket, whose session host address is not on the LAN (unknown on relay counts);
+- the session is encrypted and runs on relay or a direct path, never WebRTC
+  (`host::fwd_gate`; `Gate.relay` comes from `TransportInfo`);
+- no SOCKS proxy or WebSocket on the host (the lane's UDP would bypass it).
+
+With `udp-video-port` empty nothing changes: the M24 gate runs as before, with the same log line.
+With it set but another rule failing, the M24 gate still runs and the `not offered` line names
+both reasons. A v6 viewer never gets a forwarded offer (it would ignore `ip`).
+
+### Handshake
+
+1. **Host:** binds `0.0.0.0:<udp-video-port>` (a port held by another connection's lane, or one
+   in a Windows excluded port range, gives `not offered`, and the offer is made again after 10 s,
+   30 s and 120 s, as after an internet handshake failure: a viewer that reconnects gets the lane
+   once the old connection's lane has ended; one forwarded lane at a time). The receive thread resolves `udp-video-public-host` (IPv4, bounded
+   at 1 s like the rendezvous lookup, `net::resolve_v4`), checks it is a public unicast address
+   (`net::wan_ip`), and sends the offer: `wan=true`, `ip` = that address, `port` = the fixed
+   port, `max_datagram` 1024. No NAT query. A name that does not resolve sends no offer; the
+   next `check` ends the lane with the reason, retried like an internet handshake failure.
+2. **Viewer:** `check_wan_offer` takes the offer's `ip` instead of the session's host address
+   (which a relay session does not have); it must pass `net::wan_ip`. The viewer binds the IPv4
+   wildcard, connects to the offered address and sends HELLO every 20 ms for up to 3 s. It skips
+   the NAT query (empty server) but still reports its local port as `KindCandidate`; the host
+   ignores the candidate on a forwarded lane and never punches.
+3. **Host:** before the first HELLO the source address filter is off (on relay the session peer
+   is the viewer's address as hbbs saw it over TCP, and a carrier NAT may map the UDP flow to
+   another public address): every datagram must
+   open with the lane keys (Poly1305 under the per-lane secret sent over the encrypted session).
+   The first authenticated HELLO fixes the viewer's address: the host `connect()`s to that
+   source, as on the LAN, and answers HELLO_ACK there. READY, video, ACKs and fallback as on an
+   internet lane.
+
+NAT keepalive: the viewer's ACKs (50 ms, live) and PINGs (200 ms) keep its carrier NAT mapping;
+the host's 500 ms keepalive PING covers a static screen. A carrier that rebinds the mapping in
+mid-session sends from a new port that the connected socket drops: the lane times out and the
+video goes back to TCP, retried after 10 s, 30 s and 120 s with a fresh secret and lane id.
+
+### Router and host setup
+
+- Port: **21120**. `host::fwd_port` refuses RustDesk's own ports 21114–21119
+  (`RENDEZVOUS_PORT` − 2 ..= + 3: API, NAT test, rendezvous, relay, direct access and the
+  WebSockets, and 21119 = `RENDEZVOUS_PORT` + 3, the LAN discovery broadcast port of
+  `src/lan.rs`, which the host already holds, so the lane cannot bind it) and the host's
+  `direct-access-port`. The refusal is the forwarded lane's reason on the `not offered` line:
+  `udp-video-port 21119 is RustDesk's own port (LAN discovery, relay WebSocket); use 21120`.
+- Router: one forward, **UDP** `<port>` external to the host PC's LAN address, same port inside
+  (`udp-video-port` is both the bound and the offered port). Give the host a DHCP reservation.
+  No TCP port is needed for the lane; do not forward 21118/TCP for it.
+- Host (installed build, as administrator): `rustdesk --option enable-udp-video live`,
+  `--option enable-udp-video-wan Y`, `--option udp-video-port <port>`,
+  `--option udp-video-public-host <name or IPv4>`.
+- Firewall: the installer's program rules (`src/platform/windows.rs`, `netsh advfirewall
+  firewall add rule ... dir=in action=allow program="<exe>"`, no protocol or port filter) already
+  let inbound UDP to the installed exe on any port in; a portable exe or a third-party firewall
+  needs its own rule.
+- A viewer on the host's own LAN that reaches the host over relay needs hairpin NAT on the router
+  to reach the public address; without it the handshake times out and the video stays on TCP.
+
+### Security
+
+- The UDP socket is open only while a lane is offered or active (from the offer to the lane's
+  end), at one fixed port. Every datagram is authenticated (XSalsa20-Poly1305 with a fresh
+  per-lane secret and lane id, sent only over the encrypted session stream) before it is parsed
+  further; anything else counts as `refused`. The replay window covers duplicates.
+- What remains: flood cost on that port while it is open, and an on-path attacker who copies the
+  viewer's first HELLO and sends it from another source before the original arrives: the host
+  then connects to the attacker's address, the real viewer gets no HELLO_ACK, and the lane falls
+  back to TCP. The attacker learns nothing (the video stays sealed) and cannot inject frames.
+- The viewer sends to an address the host chose. The host is already authenticated by the
+  session, the address must be a public unicast one (`wan_ip`), and the HELLOs stop after 3 s.
+- Not forwarding 21118/TCP keeps the host's login code off the internet; the session stays on
+  the relay, whose path is encrypted and checked against the host's key.
+
+### Left out
+
+- IPv6 forwarded lanes (the host binds the IPv4 wildcard; a port forward is an IPv4 NAT rule).
+- More than one forwarded lane per host at a time (a second viewer stays on TCP).
+- A forwarded lane on KCP over IPv6 or WebRTC sessions (`fwd_gate` refuses).
+- Measurement gate: CS2 on the phone hotspot, Smooth and Low latency, with and without the lane
+  (`gap50`, `shown_gap` p95, `close8`, `total_to_ui`; docs/LATENCY-METRICS.md, "Forwarded UDP
+  video lane").

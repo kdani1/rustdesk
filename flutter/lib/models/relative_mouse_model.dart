@@ -9,9 +9,11 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/utils/relative_mouse_accumulator.dart';
 import 'package:get/get.dart';
+import 'package:window_manager/window_manager.dart';
 
 import '../common.dart';
 import '../consts.dart';
+import 'auto_game_mouse.dart';
 import 'platform_model.dart';
 import 'state_model.dart';
 
@@ -165,37 +167,170 @@ class RelativeMouseModel {
     bind.sessionSetRawRelativeMouse(sessionId: sessionId, enable: false);
   }
 
-  // Automatic game mode (Windows viewer): relative mode follows the peer's pointer capture.
-  // _autoEntered: the current relative mode was started by it, so a release ends it.
-  // _autoPending: a capture arrived before the window could take it; retried on hover.
+  // Automatic game mode (Windows viewer): relative mode follows the peer's pointer capture
+  // (rules in auto_game_mouse.dart).
+  // _hostCaptured, _autoOn: the peer's last Misc.pointer_captured and the option at that time.
+  // _autoEntered: the current relative mode was started by it, or enabled by hand while
+  //   captured, so a release ends it.
+  // _autoSuppressed: the user left relative mode by hand while captured; no re-entry until a
+  //   click.
+  // _autoRetryTimer: a capture this window could not take yet, retried every 250 ms for at
+  //   most 10 s; then a click, hover or window focus retries.
+  // _releaseDebounce: a release ends relative mode only once it has held for 300 ms, so a game
+  //   that drops and retakes the pointer keeps the mouse.
+  bool _hostCaptured = false;
+  bool _autoOn = false;
   bool _autoEntered = false;
-  bool _autoPending = false;
+  bool _autoSuppressed = false;
+  Timer? _autoRetryTimer;
+  int _autoRetryTicks = 0;
+  Timer? _releaseDebounce;
+  static const Duration _autoRetryEvery = Duration(milliseconds: 250);
+  static const int _autoRetryMaxTicks = 40; // 10 s
+  static const Duration _releaseDebounceTime = Duration(milliseconds: 300);
+
+  /// Whether this session is the one in front in its window: the selected tab, no blocking
+  /// dialog (set by the remote page). Every remote window is one process, so the native start
+  /// check cannot tell this session's window from another RustDesk window.
+  bool Function() isActiveSession = () => true;
+
+  bool get _windowActive => isActiveSession() && stateGlobal.isFocused.value;
+
+  // [pointerHere]: the trigger is a pointer event on this window's image (hover, drag, click).
+  // Windows sends those only to the window under the cursor, and the native start also needs
+  // the cursor over the foreground window, so both together mean this window is in front even
+  // when stateGlobal.isFocused missed the focus event (no focus query in a remote window).
+  AutoMouseAction _autoDecision(
+          {bool releaseSettled = false, bool pointerHere = false}) =>
+      autoDecision(
+        hostCaptured: _hostCaptured,
+        autoOn: _autoOn,
+        enabled: enabled.value,
+        autoEntered: _autoEntered,
+        suppressed: _autoSuppressed,
+        windowActive: pointerHere ? isActiveSession() : _windowActive,
+        releaseSettled: releaseSettled,
+      );
 
   void onHostPointerCaptured(bool captured, bool autoOn) {
-    _autoPending = false;
+    _hostCaptured = captured;
+    _autoOn = autoOn;
     if (captured) {
-      if (!autoOn || enabled.value) return;
-      // Only the session under the pointer in the focused window takes the mouse; a
-      // background tab or another window waits for a hover over its own image.
-      if (!stateGlobal.isFocused.value || !getPointerInsideImage()) {
-        _autoPending = true;
-        return;
-      }
-      _autoEntered = setRelativeMouseMode(true, auto: true);
-    } else if (_autoEntered) {
+      _cancelReleaseDebounce();
+      _tryAutoEnter('capture');
+      return;
+    }
+    _stopAutoRetry();
+    if (_autoDecision() == AutoMouseAction.scheduleExit) {
+      _cancelReleaseDebounce();
+      _releaseDebounce = Timer(_releaseDebounceTime, _onReleaseSettled);
+    } else if (_autoEntered && !enabled.value) {
       _autoEntered = false;
-      if (enabled.value) {
-        setRelativeMouseMode(false);
-      } else {
-        _enableRequestId++; // drop a Flutter-path entry that is still completing
-      }
+      _enableRequestId++; // drop a Flutter-path entry that is still completing
     }
   }
 
-  void retryAutoEnter() {
-    if (!_autoPending || enabled.value || !stateGlobal.isFocused.value) return;
-    _autoPending = false;
-    _autoEntered = setRelativeMouseMode(true, auto: true);
+  void _onReleaseSettled() {
+    _releaseDebounce = null;
+    if (_autoDecision(releaseSettled: true) != AutoMouseAction.exit) return;
+    _autoEntered = false;
+    setRelativeMouseMode(false, auto: true);
+  }
+
+  void _tryAutoEnter(String why) {
+    final pointerHere = why == 'hover' || why == 'move' || why == 'click';
+    switch (_autoDecision(pointerHere: pointerHere)) {
+      case AutoMouseAction.enter:
+        if (setRelativeMouseMode(true, auto: true)) {
+          _autoEntered = true;
+          _stopAutoRetry();
+        } else {
+          _startAutoRetry();
+        }
+        break;
+      case AutoMouseAction.wait:
+        _startAutoRetry();
+        break;
+      default:
+        _stopAutoRetry();
+    }
+    if (why != 'hover' && why != 'move') {
+      debugPrint('[RelMouse] auto ($why): enabled=${enabled.value}, '
+          'retrying=${_autoRetryTimer != null}');
+    }
+  }
+
+  /// A hover, a move with a button held, or window focus: a capture still waiting for this
+  /// window is retried.
+  void retryAutoEnter([String why = 'hover']) {
+    if (!_hostCaptured || !_autoOn || enabled.value || _autoSuppressed) return;
+    _tryAutoEnter(why);
+  }
+
+  /// A click on the image ends a manual exit's suppression.
+  void rearmOnClick() {
+    // A click activates the window it lands on: later capture edges and the retry timer may
+    // trust the flag even when the focus event was missed.
+    if (isWindows && !stateGlobal.isFocused.value) {
+      stateGlobal.isFocused.value = true;
+    }
+    _autoSuppressed = false;
+    retryAutoEnter('click');
+  }
+
+  /// Connection error, restart or reconnect: the peer's capture is unknown until it sends one.
+  void resetAuto() {
+    _hostCaptured = false;
+    _autoSuppressed = false;
+    _autoEntered = false;
+    _stopAutoRetry();
+    _cancelReleaseDebounce();
+  }
+
+  void _startAutoRetry() {
+    if (_autoRetryTimer != null) return;
+    _autoRetryTicks = 0;
+    _autoRetryTimer = Timer.periodic(_autoRetryEvery, (_) {
+      if (++_autoRetryTicks > _autoRetryMaxTicks) {
+        _stopAutoRetry();
+        return;
+      }
+      // Decide on the refreshed flag, not on the one this tick started with.
+      refreshWindowFocus().then((_) {
+        if (_autoRetryTimer != null && !_disposed) _tryAutoEnter('timer');
+      });
+    });
+  }
+
+  void _stopAutoRetry() {
+    _autoRetryTimer?.cancel();
+    _autoRetryTimer = null;
+  }
+
+  void _cancelReleaseDebounce() {
+    _releaseDebounce?.cancel();
+    _releaseDebounce = null;
+  }
+
+  static bool _windowFocusQueryMissing = false;
+
+  /// Sets stateGlobal.isFocused from the window itself (Windows). onWindowFocus/onWindowBlur
+  /// do not fire for a window that was already in front when its listener was added, so the
+  /// flag can be false for the window the user is in.
+  /// Only where window_manager is registered: rustdesk_desktop_multi_window does not register
+  /// it in sub-windows (every remote window), so there the flag comes from focus events and
+  /// clicks, and pointer events stand in for it (see [_autoDecision]).
+  Future<void> refreshWindowFocus() async {
+    if (!isWindows || kWindowId != null || _windowFocusQueryMissing) return;
+    try {
+      final focused = await windowManager.isFocused();
+      if (stateGlobal.isFocused.value != focused) {
+        stateGlobal.isFocused.value = focused;
+      }
+    } catch (e) {
+      _windowFocusQueryMissing = true;
+      debugPrint('[RelMouse] isFocused failed: $e');
+    }
   }
 
   // Pointer lock center in LOCAL widget coordinates (for delta calculation)
@@ -450,10 +585,7 @@ class RelativeMouseModel {
       }
 
       if (isDesktop && _imageWidgetSize == null) {
-        if (auto) {
-          _autoPending = true;
-          return false;
-        }
+        if (auto) return false; // the caller retries
         // Desktop only: Ensure image widget size is available for proper center calculation.
         showToast(translate('rel-mouse-not-ready-tip'));
         return false;
@@ -467,8 +599,13 @@ class RelativeMouseModel {
     }
 
     if (value) {
-      // A manual enable is never owned by automatic game mode.
-      if (!auto) _autoEntered = false;
+      // A manual enable while the peer holds the pointer is adopted by automatic game mode,
+      // so the release frees the mouse; any other manual enable is the user's.
+      if (!auto) {
+        _autoEntered = autoAdoptsManualEnable(
+            hostCaptured: _hostCaptured, autoOn: _autoOn);
+        _autoSuppressed = false;
+      }
       try {
         if (isDesktop) {
           final requestId = ++_enableRequestId;
@@ -491,10 +628,13 @@ class RelativeMouseModel {
             // Windows: raw-input deltas from Rust; the cursor is confined there.
             _completeEnableRelativeMouseMode(
                 showTip: !auto || stateGlobal.fullscreen.isTrue);
-          } else if (auto && (rawStart == 0 || rawStart == -2)) {
-            // Not in front yet, or another session holds raw input: retried on the next
-            // hover over the remote image instead of falling back to the Flutter path.
-            _autoPending = true;
+          } else if (auto &&
+              (rawStart == 0 ||
+                  rawStart == -2 ||
+                  !stateGlobal.isFocused.value)) {
+            // Not in front yet, or another session holds raw input: the caller retries
+            // instead of falling back to the Flutter path. That path has no foreground check,
+            // so an entry from a pointer event alone (isFocused unknown) needs raw input.
             return false;
           } else {
             // Windows/Linux: Use Flutter-based cursor recenter approach
@@ -525,10 +665,20 @@ class RelativeMouseModel {
         return false;
       }
     } else {
-      // Any exit, manual or automatic, ends the automatic entry: the next one comes with the
-      // next capture edge from the peer.
-      _autoPending = false;
+      // Any exit ends the automatic entry. A manual one while the peer holds the pointer
+      // also keeps auto mode from taking it back until the next click.
+      // A manual exit comes from this window (shortcut key, toolbar), so it is in front even
+      // if stateGlobal.isFocused missed the focus event; a tab switch away is not active.
+      if (!auto &&
+          autoSuppressesAfterManualExit(
+              hostCaptured: _hostCaptured,
+              autoOn: _autoOn,
+              windowActive: isActiveSession())) {
+        _autoSuppressed = true;
+      }
       _autoEntered = false;
+      _stopAutoRetry();
+      _cancelReleaseDebounce();
       // Best-effort marker for Rust rdev grab loop (ESC behavior).
       // Bypass keyboardPerm check to ensure Rust state is always synced,
       // even if permission was revoked while relative mode was active.
@@ -1095,7 +1245,9 @@ class RelativeMouseModel {
     _pointerRegionTopLeftGlobal = null;
     _lastPointerLocalPos = null;
     _skipNextMouseMove = false;
-    setPointerInsideImage(false);
+    // Windows: the pointer stays where it is when relative mode ends, and the flag is only
+    // updated by enter/leave events while relative mode is on.
+    if (!isWindows) setPointerInsideImage(false);
     _cursorClipApplied = false;
     _exitShortcutKeyDown = false;
   }
@@ -1137,6 +1289,8 @@ class RelativeMouseModel {
     if (_disposed) return;
     _disposed = true;
 
+    _stopAutoRetry();
+    _cancelReleaseDebounce();
     _performCleanupCore();
     _imageWidgetSize = null;
     _lastToggle = null;

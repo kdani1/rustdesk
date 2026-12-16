@@ -540,6 +540,10 @@ pub fn check_update_as_root() -> ResultType<bool> {
         log::info!("[root-update] Auto update is disabled, skipping.");
         return Ok(false);
     }
+    if !crate::common::OFFICIAL_UPDATE_CHECK {
+        log::info!("[root-update] Official update check is disabled in this fork build.");
+        return Ok(false);
+    }
     if crate::is_custom_client() {
         log::info!("[root-update] Custom client detected, skipping stock update.");
         return Ok(false);

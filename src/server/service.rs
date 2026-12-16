@@ -188,6 +188,16 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         self.0.read().unwrap().has_subscribes()
     }
 
+    /// The connection ids subscribed to this service, new subscribers included.
+    pub fn subscriber_ids(&self) -> Vec<i32> {
+        let lock = self.0.read().unwrap();
+        lock.subscribes
+            .keys()
+            .chain(lock.new_subscribes.keys())
+            .copied()
+            .collect()
+    }
+
     pub fn snapshot<F>(&self, callback: F) -> ResultType<()>
     where
         F: FnMut(ServiceSwap<T>) -> ResultType<()>,

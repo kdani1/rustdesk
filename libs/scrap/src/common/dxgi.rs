@@ -74,6 +74,13 @@ impl TraitCapturer for Capturer {
     fn set_output_texture(&mut self, texture: bool) {
         self.inner.set_output_texture(texture);
     }
+
+    fn reduplicate(&mut self) -> io::Result<((i32, i32), usize, usize)> {
+        let (origin, width, height) = self.inner.reduplicate()?;
+        self.width = width;
+        self.height = height;
+        Ok((origin, width, height))
+    }
 }
 
 pub struct PixelBuffer<'a> {

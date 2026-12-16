@@ -368,6 +368,14 @@ impl TerminalUserToken {
 pub struct Connection {
     inner: ConnInner,
     display_idx: usize,
+    /// b25: this connection already moved to the headless virtual display that stands in for a
+    /// display without a DXGI image (once per plug-in: the viewer may switch back).
+    #[cfg(windows)]
+    headless_switched: bool,
+    /// b25: where our virtual display is in the last display list this viewer was sent (login
+    /// or a later PeerInfo).
+    #[cfg(windows)]
+    viewer_vd_idx: Option<usize>,
     // Whole, or split into a reader here and a writer task (enable-split-session-io).
     stream: crate::session_io::SessionIo,
     server: super::ServerPtrWeak,
@@ -497,6 +505,9 @@ pub struct Connection {
     udp_retry_at: Option<Instant>,
     udp_retries: usize,
     udp_backoff: &'static [Duration],
+    // b27: the stream's kbps while the fast ABR drove it when the last internet live lane
+    // stopped; the next live lane starts there.
+    udp_restart_kbps: Option<(u32, u32)>,
     // M22: held while this connection's lane takes recovery points, so HEVC on NVIDIA is
     // encoded by the NV SDK driver (reference frame invalidation).
     #[cfg(all(windows, feature = "vram"))]
@@ -505,6 +516,27 @@ pub struct Connection {
     // frame (also written by the split writer) and the estimator, once advertised.
     video_feedback_log: Arc<crate::video_feedback::host::SendLog>,
     video_feedback: Option<crate::video_feedback::host::ConnFeedback>,
+    // b23: shared by this connection's live UDP lanes and its fast ABR estimator.
+    lane_signal: Arc<crate::udp_video::host::LaneSignal>,
+    // Harness: the live lane's log window count when the `VFB host` line was last taken (the
+    // line follows the lane's 5 s clock while one is active), and TestDelay replies since then.
+    vfb_lane_tick: Option<u64>,
+    /// b30 `h`: the lane was held or in its resume grace on the last feedback second, and its
+    /// resume count then (`video_feedback_second` skips the frame-loss verdict).
+    vfb_hold_quiet: (bool, u64),
+    vfb_tdelay_n: u32,
+    // When the feedback window last rolled over (printed or not), so `tdelay_n` counts the replies
+    // of the printed window only.
+    vfb_win_at: std::time::Instant,
+    // b30 `i` and `u` (B30-SPEC 1.3): lane input put in order with the TCP input; the receivers
+    // of this connection's `LiveHooksB30` (registered with its first lane that offers caps); the
+    // pairing of lane and TCP repair requests; the caps the current lane offered; the viewer's
+    // last `gdr_ok` (a lane repair does not carry it).
+    lane_input: super::lane_input::LaneInputState,
+    lane_rx: Option<LaneRx>,
+    lane_repairs: super::lane_input::LaneRepairDedupe,
+    udp_offered_caps: u32,
+    udp_gdr_ok: bool,
 }
 
 /// The connection's part of a split session's video writes, run by the writer task.
@@ -560,6 +592,25 @@ impl crate::session_io::WriterHooks for SplitHooks {
         route
     }
 
+    fn pace_ref_kbps(&self) -> u32 {
+        super::video_qos::stream_kbps()
+    }
+
+    // b23, paced write: the estimator does not read the expected pacing time as a stall or a
+    // queue, and the frame's send time is its last chunk's.
+    fn video_pace(&mut self, expected: Duration) {
+        if let Some(f) = self.fast_abr.as_ref() {
+            f.on_pace(expected);
+        }
+    }
+
+    fn video_paced(&mut self, msg: &Message, waited: Duration, last: std::time::Instant) {
+        self.video_feedback_log.restamp(msg, last);
+        if let Some(f) = self.fast_abr.as_ref() {
+            f.on_paced(waited);
+        }
+    }
+
     fn video_sent(&mut self, msg: &Message, send: Duration) {
         on_video_written(self.video_gate.as_ref(), msg);
         if let Some(f) = self.fast_abr.as_ref() {
@@ -581,6 +632,44 @@ async fn recv_video(
 ) -> Option<crate::session_io::VideoItem> {
     match rx {
         Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// b30: the receiving ends of a connection's `LiveHooksB30` (lane input and lane repairs, sent
+/// by its lanes' receive threads).
+struct LaneRx {
+    input: mpsc::UnboundedReceiver<crate::udp_video::host::LaneInputBatch>,
+    repair: mpsc::UnboundedReceiver<crate::udp_video::host::LaneRepair>,
+}
+
+enum LaneEvent {
+    Input(crate::udp_video::host::LaneInputBatch),
+    Repair(crate::udp_video::host::LaneRepair),
+}
+
+impl LaneRx {
+    /// Drops what is queued (the lane stopped: the viewer replays unacked input on TCP, and a
+    /// repair of the old lane's frames must not reach the next lane).
+    fn drain(&mut self) -> (usize, usize) {
+        let (mut inputs, mut repairs) = (0, 0);
+        while self.input.try_recv().is_ok() {
+            inputs += 1;
+        }
+        while self.repair.try_recv().is_ok() {
+            repairs += 1;
+        }
+        (inputs, repairs)
+    }
+}
+
+async fn recv_lane(rx: &mut Option<LaneRx>) -> LaneEvent {
+    match rx {
+        Some(rx) => tokio::select! {
+            Some(b) = rx.input.recv() => LaneEvent::Input(b),
+            Some(r) = rx.repair.recv() => LaneEvent::Repair(r),
+            else => std::future::pending().await,
+        },
         None => std::future::pending().await,
     }
 }
@@ -661,6 +750,33 @@ fn request_lane_key(
             s.set_video_service_opt(
                 Some((source, display)),
                 video_service::OPTION_LANE_KEY,
+                super::service::SERVICE_OPTION_VALUE_TRUE,
+            );
+        }
+    }
+}
+
+/// b23 GDR: as `request_lane_key`, with `wave` the capture loop gets `OPTION_LANE_WAVE` (an
+/// intra-refresh wave, or a key frame where it cannot). The primary viewer rule's lag key stays
+/// a key frame: a lagging connection drops the wave's frames.
+fn request_lane_key_or_wave(
+    server: &super::ServerPtrWeak,
+    source: VideoSource,
+    gate: Option<&Arc<super::video_qos::primary::VideoGate>>,
+    display: usize,
+    wave: bool,
+) {
+    if !wave {
+        return request_lane_key(server, source, gate, display);
+    }
+    if gate.is_some_and(|g| g.drop_to_key(display)) {
+        return;
+    }
+    if let Some(s) = server.upgrade() {
+        if let Ok(s) = s.read() {
+            s.set_video_service_opt(
+                Some((source, display)),
+                video_service::OPTION_LANE_WAVE,
                 super::service::SERVICE_OPTION_VALUE_TRUE,
             );
         }
@@ -807,6 +923,10 @@ impl Connection {
             // Defer display enumeration until login succeeds. Monitor login replaces this
             // with the primary index returned with the refreshed display snapshot.
             display_idx: 0,
+            #[cfg(windows)]
+            headless_switched: false,
+            #[cfg(windows)]
+            viewer_vd_idx: None,
             stream: crate::session_io::SessionIo::new(stream),
             server,
             hash,
@@ -906,10 +1026,21 @@ impl Connection {
             udp_retry_at: None,
             udp_retries: 0,
             udp_backoff: &crate::udp_video::host::RETRY_BACKOFF,
+            udp_restart_kbps: None,
             #[cfg(all(windows, feature = "vram"))]
             udp_rfi_encoder: None,
             video_feedback_log: Default::default(),
             video_feedback: None,
+            lane_signal: Default::default(),
+            vfb_lane_tick: None,
+            vfb_hold_quiet: (false, 0),
+            vfb_tdelay_n: 0,
+            vfb_win_at: std::time::Instant::now(),
+            lane_input: super::lane_input::LaneInputState::new(),
+            lane_rx: None,
+            lane_repairs: Default::default(),
+            udp_offered_caps: 0,
+            udp_gdr_ok: false,
         };
         // Game mode: check for the virtual pad driver now, so Features.gamepad is known by the
         // time the PeerInfo is built (see gamepad.rs).
@@ -1038,6 +1169,7 @@ impl Connection {
                     Self::apply_video_sndbuf(id, host_socket.as_ref());
                     if super::video_qos::fast::enabled() {
                         let f = super::video_qos::fast::ConnFastAbr::new(id, conn.video_ack_required);
+                        f.set_lane_signal(conn.lane_signal.clone());
                         #[cfg(windows)]
                         if let Some(s) = host_socket.as_ref().filter(|s| s.is_metered()) {
                             f.set_tcp(s.clone());
@@ -1066,6 +1198,18 @@ impl Connection {
                                 Ok(handle) => {
                                     writer = Some(handle);
                                     writer_shared = conn.stream.shared();
+                                    // b23 (`tcp-video-pace`): an internet viewer over TCP (KCP
+                                    // has its own send window).
+                                    let kcp = matches!(
+                                        transport,
+                                        super::TransportKind::KcpUdp
+                                            | super::TransportKind::KcpIpv6
+                                    );
+                                    if !kcp
+                                        && conn.authed_conn_id.as_ref().is_some_and(|a| a.is_wan())
+                                    {
+                                        conn.stream.allow_video_pace(id);
+                                    }
                                     if let Some(shared) = writer_shared.clone() {
                                         conn_stats.set_split(sends, shared);
                                     }
@@ -1418,8 +1562,14 @@ impl Connection {
                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
                                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                                     conn_stats.on_message(&msg_in);
+                                    // b25: the TestDelay echo the delay indicator shows.
+                                    let td_echo = conn.last_test_delay.is_some()
+                                        && matches!(&msg_in.union, Some(message::Union::TestDelay(t)) if !t.from_client);
                                     if !conn.on_message(msg_in).await {
                                         break;
+                                    }
+                                    if td_echo && conn.last_test_delay.is_none() {
+                                        conn_stats.on_test_delay(conn.network_delay);
                                     }
                                     if conn.port_forward_socket.is_some() && conn.authorized {
                                         log::info!("Port forward, last_test_delay is none: {}", conn.last_test_delay.is_none());
@@ -1537,6 +1687,10 @@ impl Connection {
                             }
                         }
                         Some(message::Union::PeerInfo(_pi)) => {
+                            #[cfg(windows)]
+                            {
+                                conn.viewer_vd_idx = display_service::virtual_display_idx(&_pi.displays);
+                            }
                             conn.refresh_video_display(None);
                             #[cfg(target_os = "macos")]
                             conn.retina.set_displays(&_pi.displays);
@@ -1548,8 +1702,14 @@ impl Connection {
                                     conn.handle_cursor_switch_display(pos.clone()).await;
                                 }
                             }
+                            // Host stream resolution: real -> reported, after the display
+                            // switch above (it needs real coordinates).
+                            let stream_msg = super::stream_size::on_cursor_pos(pos);
                             #[cfg(target_os = "macos")]
                             if let Some(new_msg) = conn.retina.on_cursor_pos(&pos, conn.display_idx) {
+                                msg = Arc::new(new_msg);
+                            }
+                            if let Some(new_msg) = stream_msg {
                                 msg = Arc::new(new_msg);
                             }
                         }
@@ -1572,6 +1732,18 @@ impl Connection {
                         break;
                     }
                 },
+                // b30: lane input and lane repair requests from the lane's receive thread.
+                ev = recv_lane(&mut conn.lane_rx) => {
+                    conn_stats.begin("lane");
+                    match ev {
+                        LaneEvent::Input(b) => {
+                            if !conn.on_lane_input(b).await {
+                                break;
+                            }
+                        }
+                        LaneEvent::Repair(r) => conn.on_lane_repair(r).await,
+                    }
+                }
                 Some(data) = rx_from_authed.recv() => {
                     conn_stats.begin("authed");
                     match data {
@@ -1596,6 +1768,7 @@ impl Connection {
                     }
                     conn_stats.tick(conn.authorized);
                     if let Some(f) = fast_abr.as_ref() {
+                        f.set_auto_gate(conn.fast_auto_gate());
                         f.on_second();
                     }
                     // Primary viewer rule: control is keyboard permission on a remote-control
@@ -1614,6 +1787,8 @@ impl Connection {
                     }
                     #[cfg(windows)]
                     conn.portable_check();
+                    #[cfg(windows)]
+                    conn.headless_switch_check().await;
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
                         if instant.elapsed().as_secs() > minute * 60 {
@@ -1699,6 +1874,9 @@ impl Connection {
             }
         }
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
+        // b30: the lane registry's caps and hooks of this connection.
+        crate::udp_video::host::forget_conn(id);
+        conn.lane_rx = None;
         if let Err(err) = conn.try_port_forward_loop(&mut rx_from_cm).await {
             conn.on_close(&err.to_string(), false).await;
             raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
@@ -2469,6 +2647,11 @@ impl Connection {
             platform_additions.insert("display_row_layout".into(), json!(true));
             // ... and values with bit 30 set place each display (same function).
             platform_additions.insert("display_xy_layout".into(), json!(true));
+            // b32: Resolution.refresh_hz / auto_match are handled here (auto_match changes only
+            // RustDesk IDD displays, never a physical one), and the custom_fps of a viewer with
+            // LoginRequest.vdisplay_follow is taken as its user's setting. Viewers send those,
+            // and keep their fps controllers off custom_fps, only to a host that says this.
+            platform_additions.insert("vdisplay_follow".into(), json!(1));
             if crate::platform::is_installed() {
                 platform_additions.extend(virtual_display_manager::get_platform_additions());
             }
@@ -2615,6 +2798,12 @@ impl Connection {
             terminal,
             video_feedback,
             gamepad,
+            // b23 GDR: remote control only, enable-nvenc-gdr=Y.
+            gdr: if self.file_transfer.is_none() && !self.terminal && !self.view_camera {
+                crate::udp_video::gdr::advertised_frames()
+            } else {
+                0
+            },
             ..Default::default()
         })
         .into();
@@ -2675,7 +2864,18 @@ impl Connection {
                     }
                     // A separate primary lookup here could race with display hot-plug.
                     self.display_idx = primary_display_idx;
+                    // Host stream resolution: the viewer's screen first, then the displays at
+                    // the size they will be streamed at.
+                    if let Some(o) = self.options_in_login.as_ref() {
+                        super::stream_size::on_viewer_options(self.inner.id(), o);
+                    }
+                    let mut displays = displays;
+                    super::stream_size::report_displays(&mut displays);
                     pi.displays = displays;
+                    #[cfg(windows)]
+                    {
+                        self.viewer_vd_idx = display_service::virtual_display_idx(&pi.displays);
+                    }
                     pi.current_display = self.display_idx as _;
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     {
@@ -3380,6 +3580,284 @@ impl Connection {
         }
     }
 
+    /// b30: every input message (`udp_video::input::is_lane_input`: mouse, key, pointer device,
+    /// gamepad), from TCP (`on_message`, after its session-scope check) and from the lane
+    /// (`on_lane_input`, after the same check): permission, primary-viewer and auto-disconnect
+    /// rules in one place.
+    async fn on_input_message(&mut self, msg: Message) {
+        if !self.authorized || self.port_forward_socket.is_some() {
+            return;
+        }
+        // Drives this host's input (mouse, keys, touch, pad): the same rule on every route.
+        #[allow(unused_variables)]
+        let permitted = Self::input_permitted(
+            &msg,
+            self.is_authed_remote_conn(),
+            self.is_authed_view_camera_conn(),
+            self.peer_keyboard_enabled(),
+        );
+        // Primary viewer rule: input from a viewer with control marks it primary.
+        if matches!(
+            msg.union,
+            Some(message::Union::MouseEvent(_))
+                | Some(message::Union::PointerDeviceEvent(_))
+                | Some(message::Union::KeyEvent(_))
+        ) && self.peer_keyboard_enabled()
+        {
+            self.inner.on_input();
+        }
+        match msg.union {
+            #[allow(unused_mut)]
+            Some(message::Union::MouseEvent(mut me)) => {
+                if self.is_authed_view_camera_conn() {
+                    return;
+                }
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if let Err(e) = call_main_service_pointer_input("mouse", me.mask, me.x, me.y) {
+                    log::debug!("call_main_service_pointer_input fail:{}", e);
+                }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if permitted {
+                    // A touch viewer asks what its click put the keyboard focus on
+                    // (see text_focus.rs). The first mouse event announces that this
+                    // host answers, so the viewer waits for it from its first click on.
+                    #[cfg(windows)]
+                    if self.lr.my_platform == hbb_common::whoami::Platform::Android.to_string() {
+                        // Its own pointer shows where the mouse is: keep the cursor out
+                        // of the picture of a virtual display (see cursor_hider.rs).
+                        super::cursor_hider::hold(self.inner.id());
+                        if let Some(tx) = self.inner.tx.as_ref() {
+                            if !self.text_focus_announced {
+                                self.text_focus_announced = true;
+                                tx.send((
+                                    Instant::now(),
+                                    Arc::new(super::text_focus::message(
+                                        super::text_focus::UNKNOWN,
+                                    )),
+                                ))
+                                .ok();
+                            }
+                            if is_left_up(&me) {
+                                super::text_focus::on_left_up(tx.clone());
+                            }
+                        }
+                    }
+                    if is_left_up(&me) {
+                        CLICK_TIME.store(get_time(), Ordering::SeqCst);
+                    } else {
+                        MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
+                    }
+                    #[cfg(target_os = "macos")]
+                    self.retina.on_mouse_event(&mut me, self.display_idx);
+                    super::stream_size::on_mouse_event(&mut me);
+                    self.input_mouse(
+                        me,
+                        self.inner.id(),
+                        self.lr.my_name.clone(),
+                        self.peer_argb,
+                        true,
+                        self.show_my_cursor,
+                    );
+                } else if self.show_my_cursor {
+                    #[cfg(target_os = "macos")]
+                    self.retina.on_mouse_event(&mut me, self.display_idx);
+                    super::stream_size::on_mouse_event(&mut me);
+                    self.input_mouse(
+                        me,
+                        self.inner.id(),
+                        self.lr.my_name.clone(),
+                        self.peer_argb,
+                        false,
+                        true,
+                    );
+                }
+                self.update_auto_disconnect_timer();
+            }
+            Some(message::Union::PointerDeviceEvent(pde)) => {
+                if self.is_authed_view_camera_conn() {
+                    return;
+                }
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if let Err(e) = match pde.union {
+                    Some(pointer_device_event::Union::TouchEvent(touch)) => match touch.union {
+                        Some(touch_event::Union::PanStart(pan_start)) => {
+                            call_main_service_pointer_input("touch", 4, pan_start.x, pan_start.y)
+                        }
+                        Some(touch_event::Union::PanUpdate(pan_update)) => {
+                            call_main_service_pointer_input("touch", 5, pan_update.x, pan_update.y)
+                        }
+                        Some(touch_event::Union::PanEnd(pan_end)) => {
+                            call_main_service_pointer_input("touch", 6, pan_end.x, pan_end.y)
+                        }
+                        _ => Ok(()),
+                    },
+                    _ => Ok(()),
+                } {
+                    log::debug!("call_main_service_pointer_input fail:{}", e);
+                }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if permitted {
+                    MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
+                    self.input_pointer(pde, self.inner.id());
+                }
+                self.update_auto_disconnect_timer();
+            }
+            #[cfg(any(target_os = "ios"))]
+            Some(message::Union::KeyEvent(..)) => {}
+            #[cfg(any(target_os = "android"))]
+            Some(message::Union::KeyEvent(mut me)) => {
+                if self.is_authed_view_camera_conn() {
+                    return;
+                }
+                let key = match me.mode.enum_value() {
+                    Ok(KeyboardMode::Map) => Some(crate::keyboard::keycode_to_rdev_key(me.chr())),
+                    Ok(KeyboardMode::Translate) => {
+                        if let Some(key_event::Union::Chr(code)) = me.union {
+                            Some(crate::keyboard::keycode_to_rdev_key(code & 0x0000FFFF))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+                .filter(crate::keyboard::is_modifier);
+
+                let is_press = (me.press || me.down) && !(crate::is_modifier(&me) || key.is_some());
+
+                if let Some(key) = key {
+                    if is_press {
+                        self.pressed_modifiers.insert(key);
+                    } else {
+                        self.pressed_modifiers.remove(&key);
+                    }
+                }
+
+                let mut modifiers = vec![];
+
+                for key in self.pressed_modifiers.iter() {
+                    if let Some(control_key) = map_key_to_control_key(key) {
+                        modifiers.push(EnumOrUnknown::new(control_key));
+                    }
+                }
+
+                me.modifiers = modifiers;
+
+                let encode_result = me.write_to_bytes();
+
+                match encode_result {
+                    Ok(data) => {
+                        let result = call_main_service_key_event(&data);
+                        if let Err(e) = result {
+                            log::debug!("call_main_service_key_event fail: {}", e);
+                        }
+                    }
+                    Err(e) => {
+                        log::debug!("encode key event fail: {}", e);
+                    }
+                }
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Some(message::Union::KeyEvent(me)) => {
+                if self.is_authed_view_camera_conn() {
+                    return;
+                }
+                if permitted {
+                    if is_enter(&me) {
+                        CLICK_TIME.store(get_time(), Ordering::SeqCst);
+                    }
+                    // https://github.com/rustdesk/rustdesk/issues/8633
+                    MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
+
+                    let key = match me.mode.enum_value() {
+                        Ok(KeyboardMode::Map) => {
+                            Some(crate::keyboard::keycode_to_rdev_key(me.chr()))
+                        }
+                        Ok(KeyboardMode::Translate) => {
+                            if let Some(key_event::Union::Chr(code)) = me.union {
+                                Some(crate::keyboard::keycode_to_rdev_key(code & 0x0000FFFF))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                    .filter(crate::keyboard::is_modifier);
+
+                    // handle all down as press
+                    // fix unexpected repeating key on remote linux, seems also fix abnormal alt/shift, which
+                    // make sure all key are released
+                    // https://github.com/rustdesk/rustdesk/issues/6793
+                    let is_press = if cfg!(target_os = "linux") {
+                        (me.press || me.down) && !(crate::is_modifier(&me) || key.is_some())
+                    } else {
+                        me.press
+                    };
+
+                    if let Some(key) = key {
+                        if is_press {
+                            self.pressed_modifiers.insert(key);
+                        } else {
+                            self.pressed_modifiers.remove(&key);
+                        }
+                    }
+
+                    if is_press {
+                        match me.union {
+                            Some(key_event::Union::Unicode(_)) | Some(key_event::Union::Seq(_)) => {
+                                self.input_key(me, false);
+                            }
+                            _ => {
+                                self.input_key(me, true);
+                            }
+                        }
+                    } else {
+                        self.input_key(me, false);
+                    }
+                }
+                self.update_auto_disconnect_timer();
+            }
+            Some(message::Union::Misc(misc)) => match misc.union {
+                // Game mode: the viewer's virtual Xbox 360 pad (gamepad.rs). Input like the
+                // keyboard and mouse: remote control with the keyboard permission only.
+                #[allow(unused_variables)]
+                Some(misc::Union::GamepadState(g)) => {
+                    if permitted {
+                        self.inner.on_input();
+                        self.update_auto_disconnect_timer();
+                        #[cfg(windows)]
+                        super::gamepad::apply(self.inner.id(), g);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// b30 `h`: the frame-loss verdict waits (its window starts again) while the lane is held
+    /// or in its resume grace (`now.0`), on the second after that, and when a hold ended since
+    /// the last second (`now.1`, the lane's resume count). `prev` keeps the last second's state.
+    fn verdict_hold_quiet(prev: &mut (bool, u64), now: (bool, u64)) -> bool {
+        let was = std::mem::replace(prev, now);
+        now.0 || was.0 || was.1 != now.1
+    }
+
+    /// b30: whether an input message may drive this host's input, on every route: mouse, key
+    /// and pointer device events with the keyboard permission outside a camera session, the
+    /// gamepad on remote control with the keyboard permission (a mouse event without it may
+    /// still move the viewer's cursor picture, which is no input). Anything else is no input.
+    fn input_permitted(msg: &Message, remote: bool, camera: bool, keyboard: bool) -> bool {
+        match &msg.union {
+            Some(message::Union::MouseEvent(_))
+            | Some(message::Union::PointerDeviceEvent(_))
+            | Some(message::Union::KeyEvent(_)) => keyboard && !camera,
+            Some(message::Union::Misc(m)) => {
+                matches!(m.union, Some(misc::Union::GamepadState(_))) && remote && keyboard
+            }
+            _ => false,
+        }
+    }
+
     async fn on_message(&mut self, msg: Message) -> bool {
         if let Some(message::Union::Misc(misc)) = &msg.union {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
@@ -3631,6 +4109,7 @@ impl Connection {
             } else {
                 if let Some(tm) = self.last_test_delay {
                     self.last_test_delay = None;
+                    self.vfb_tdelay_n = self.vfb_tdelay_n.saturating_add(1);
                     let new_delay = tm.elapsed().as_millis() as u32;
                     // A live UDP lane carries the video: TestDelay on the near-idle TCP stream
                     // no longer sees the video queue, so QoS gets the lane's signal instead.
@@ -3698,236 +4177,15 @@ impl Connection {
             if self.port_forward_socket.is_some() {
                 return true;
             }
-            // Primary viewer rule: input from a viewer with control marks it primary.
-            if matches!(
-                msg.union,
-                Some(message::Union::MouseEvent(_))
-                    | Some(message::Union::PointerDeviceEvent(_))
-                    | Some(message::Union::KeyEvent(_))
-            ) && self.peer_keyboard_enabled()
-            {
-                self.inner.on_input();
+            // b30 `i`: input goes through `on_input_message`, as lane input does; after a
+            // KindInputTcp the TCP copies of input the lane already delivered are skipped.
+            if crate::udp_video::input::is_lane_input(&msg) {
+                if !self.lane_input.skip_tcp() {
+                    self.on_input_message(msg).await;
+                }
+                return true;
             }
             match msg.union {
-                #[allow(unused_mut)]
-                Some(message::Union::MouseEvent(mut me)) => {
-                    if self.is_authed_view_camera_conn() {
-                        return true;
-                    }
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    if let Err(e) = call_main_service_pointer_input("mouse", me.mask, me.x, me.y) {
-                        log::debug!("call_main_service_pointer_input fail:{}", e);
-                    }
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    if self.peer_keyboard_enabled() {
-                        // A touch viewer asks what its click put the keyboard focus on
-                        // (see text_focus.rs). The first mouse event announces that this
-                        // host answers, so the viewer waits for it from its first click on.
-                        #[cfg(windows)]
-                        if self.lr.my_platform == hbb_common::whoami::Platform::Android.to_string() {
-                            // Its own pointer shows where the mouse is: keep the cursor out
-                            // of the picture of a virtual display (see cursor_hider.rs).
-                            super::cursor_hider::hold(self.inner.id());
-                            if let Some(tx) = self.inner.tx.as_ref() {
-                                if !self.text_focus_announced {
-                                    self.text_focus_announced = true;
-                                    tx.send((
-                                        Instant::now(),
-                                        Arc::new(super::text_focus::message(super::text_focus::UNKNOWN)),
-                                    ))
-                                    .ok();
-                                }
-                                if is_left_up(&me) {
-                                    super::text_focus::on_left_up(tx.clone());
-                                }
-                            }
-                        }
-                        if is_left_up(&me) {
-                            CLICK_TIME.store(get_time(), Ordering::SeqCst);
-                        } else {
-                            MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
-                        }
-                        #[cfg(target_os = "macos")]
-                        self.retina.on_mouse_event(&mut me, self.display_idx);
-                        self.input_mouse(
-                            me,
-                            self.inner.id(),
-                            self.lr.my_name.clone(),
-                            self.peer_argb,
-                            true,
-                            self.show_my_cursor,
-                        );
-                    } else if self.show_my_cursor {
-                        #[cfg(target_os = "macos")]
-                        self.retina.on_mouse_event(&mut me, self.display_idx);
-                        self.input_mouse(
-                            me,
-                            self.inner.id(),
-                            self.lr.my_name.clone(),
-                            self.peer_argb,
-                            false,
-                            true,
-                        );
-                    }
-                    self.update_auto_disconnect_timer();
-                }
-                Some(message::Union::PointerDeviceEvent(pde)) => {
-                    if self.is_authed_view_camera_conn() {
-                        return true;
-                    }
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    if let Err(e) = match pde.union {
-                        Some(pointer_device_event::Union::TouchEvent(touch)) => match touch.union {
-                            Some(touch_event::Union::PanStart(pan_start)) => {
-                                call_main_service_pointer_input(
-                                    "touch",
-                                    4,
-                                    pan_start.x,
-                                    pan_start.y,
-                                )
-                            }
-                            Some(touch_event::Union::PanUpdate(pan_update)) => {
-                                call_main_service_pointer_input(
-                                    "touch",
-                                    5,
-                                    pan_update.x,
-                                    pan_update.y,
-                                )
-                            }
-                            Some(touch_event::Union::PanEnd(pan_end)) => {
-                                call_main_service_pointer_input("touch", 6, pan_end.x, pan_end.y)
-                            }
-                            _ => Ok(()),
-                        },
-                        _ => Ok(()),
-                    } {
-                        log::debug!("call_main_service_pointer_input fail:{}", e);
-                    }
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    if self.peer_keyboard_enabled() {
-                        MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
-                        self.input_pointer(pde, self.inner.id());
-                    }
-                    self.update_auto_disconnect_timer();
-                }
-                #[cfg(any(target_os = "ios"))]
-                Some(message::Union::KeyEvent(..)) => {}
-                #[cfg(any(target_os = "android"))]
-                Some(message::Union::KeyEvent(mut me)) => {
-                    if self.is_authed_view_camera_conn() {
-                        return true;
-                    }
-                    let key = match me.mode.enum_value() {
-                        Ok(KeyboardMode::Map) => {
-                            Some(crate::keyboard::keycode_to_rdev_key(me.chr()))
-                        }
-                        Ok(KeyboardMode::Translate) => {
-                            if let Some(key_event::Union::Chr(code)) = me.union {
-                                Some(crate::keyboard::keycode_to_rdev_key(code & 0x0000FFFF))
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
-                    .filter(crate::keyboard::is_modifier);
-
-                    let is_press =
-                        (me.press || me.down) && !(crate::is_modifier(&me) || key.is_some());
-
-                    if let Some(key) = key {
-                        if is_press {
-                            self.pressed_modifiers.insert(key);
-                        } else {
-                            self.pressed_modifiers.remove(&key);
-                        }
-                    }
-
-                    let mut modifiers = vec![];
-
-                    for key in self.pressed_modifiers.iter() {
-                        if let Some(control_key) = map_key_to_control_key(key) {
-                            modifiers.push(EnumOrUnknown::new(control_key));
-                        }
-                    }
-
-                    me.modifiers = modifiers;
-
-                    let encode_result = me.write_to_bytes();
-
-                    match encode_result {
-                        Ok(data) => {
-                            let result = call_main_service_key_event(&data);
-                            if let Err(e) = result {
-                                log::debug!("call_main_service_key_event fail: {}", e);
-                            }
-                        }
-                        Err(e) => {
-                            log::debug!("encode key event fail: {}", e);
-                        }
-                    }
-                }
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                Some(message::Union::KeyEvent(me)) => {
-                    if self.is_authed_view_camera_conn() {
-                        return true;
-                    }
-                    if self.peer_keyboard_enabled() {
-                        if is_enter(&me) {
-                            CLICK_TIME.store(get_time(), Ordering::SeqCst);
-                        }
-                        // https://github.com/rustdesk/rustdesk/issues/8633
-                        MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
-
-                        let key = match me.mode.enum_value() {
-                            Ok(KeyboardMode::Map) => {
-                                Some(crate::keyboard::keycode_to_rdev_key(me.chr()))
-                            }
-                            Ok(KeyboardMode::Translate) => {
-                                if let Some(key_event::Union::Chr(code)) = me.union {
-                                    Some(crate::keyboard::keycode_to_rdev_key(code & 0x0000FFFF))
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        }
-                        .filter(crate::keyboard::is_modifier);
-
-                        // handle all down as press
-                        // fix unexpected repeating key on remote linux, seems also fix abnormal alt/shift, which
-                        // make sure all key are released
-                        // https://github.com/rustdesk/rustdesk/issues/6793
-                        let is_press = if cfg!(target_os = "linux") {
-                            (me.press || me.down) && !(crate::is_modifier(&me) || key.is_some())
-                        } else {
-                            me.press
-                        };
-
-                        if let Some(key) = key {
-                            if is_press {
-                                self.pressed_modifiers.insert(key);
-                            } else {
-                                self.pressed_modifiers.remove(&key);
-                            }
-                        }
-
-                        if is_press {
-                            match me.union {
-                                Some(key_event::Union::Unicode(_))
-                                | Some(key_event::Union::Seq(_)) => {
-                                    self.input_key(me, false);
-                                }
-                                _ => {
-                                    self.input_key(me, true);
-                                }
-                            }
-                        } else {
-                            self.input_key(me, false);
-                        }
-                    }
-                    self.update_auto_disconnect_timer();
-                }
                 Some(message::Union::Clipboard(cb)) => {
                     if self.should_handle_text_clipboard_message() && self.clipboard_enabled() {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -4442,6 +4700,11 @@ impl Connection {
                     Some(misc::Union::Option(o)) => {
                         if self.authed_conn_type() == Some(AuthConnType::Remote) {
                             self.update_options(&o).await;
+                            // b32: a custom_fps after login; the virtual display rate may follow.
+                            #[cfg(windows)]
+                            if o.custom_fps > 0 {
+                                self.vdisplay_follow_fps(o.custom_fps);
+                            }
                         } else if let Some(option) = self.scoped_update_option_message(&o) {
                             self.update_options(&option).await;
                         }
@@ -4470,17 +4733,6 @@ impl Connection {
                     }
                     Some(misc::Union::VideoFeedback(f)) => {
                         self.on_video_feedback(&f);
-                    }
-                    // Game mode: the viewer's virtual Xbox 360 pad (gamepad.rs). Input like the
-                    // keyboard and mouse: remote control with the keyboard permission only.
-                    #[allow(unused_variables)]
-                    Some(misc::Union::GamepadState(g)) => {
-                        if self.is_authed_remote_conn() && self.peer_keyboard_enabled() {
-                            self.inner.on_input();
-                            self.update_auto_disconnect_timer();
-                            #[cfg(windows)]
-                            super::gamepad::apply(self.inner.id(), g);
-                        }
                     }
                     Some(misc::Union::VideoReceived(_)) => {
                         video_service::notify_video_frame_fetched_by_conn_id(
@@ -5193,6 +5445,59 @@ impl Connection {
         }
     }
 
+    /// b25: the headless virtual display was plugged in for a display without a DXGI image (a
+    /// sleeping monitor Windows still lists): a remote-control connection capturing another
+    /// display moves to it once, like a viewer's own SwitchDisplay, and stops capturing the old
+    /// one (the viewer may switch back by hand).
+    #[cfg(windows)]
+    async fn headless_switch_check(&mut self) {
+        if self.view_camera || !self.is_authed_remote_conn() {
+            return;
+        }
+        if !display_service::headless_switch_pending() {
+            self.headless_switched = false;
+            return;
+        }
+        if self.headless_switched {
+            return;
+        }
+        let Some(idx) = display_service::headless_display_idx() else {
+            // Not in the synced list yet.
+            return;
+        };
+        if self.viewer_vd_idx != Some(idx) || self.stream.rx_in_bulk() > 0 {
+            // The viewer has not been sent the list with it yet (or it may still be queued
+            // behind bulk, which this control message would overtake): next tick.
+            return;
+        }
+        self.headless_switched = true;
+        if idx == self.display_idx {
+            return;
+        }
+        log::info!(
+            "LATENCY vdisplay headless: conn={} capture moves from display {} to the virtual display {}",
+            self.inner.id(),
+            self.display_idx,
+            idx
+        );
+        if crate::common::is_support_multi_ui_session(&self.lr.version) {
+            // Such a viewer does not take its current display from a host SwitchDisplay: ask it
+            // to follow, so it switches and sends its own CaptureDisplays (as for the cursor).
+            let mut misc = Misc::new();
+            misc.set_follow_current_display(idx as i32);
+            let mut msg_out = Message::new();
+            msg_out.set_misc(misc);
+            self.send(msg_out).await;
+        } else {
+            // Old viewers take it from SwitchDisplay; switch_display_to unsubscribes the old one.
+            self.handle_switch_display(SwitchDisplay {
+                display: idx as _,
+                ..Default::default()
+            })
+            .await;
+        }
+    }
+
     fn video_source_count(video_source: VideoSource) -> usize {
         match video_source {
             VideoSource::Monitor => display_service::get_sync_displays().len(),
@@ -5524,6 +5829,11 @@ impl Connection {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn change_resolution(&mut self, d: Option<usize>, r: &Resolution) {
         if self.keyboard {
+            #[cfg(windows)]
+            if !self.vdisplay_follow_resolution(d.unwrap_or(self.display_idx), r) {
+                return;
+            }
+            super::stream_size::on_resolution_request(d.unwrap_or(self.display_idx));
             if let Ok(displays) = display_service::try_get_displays() {
                 let display_idx = d.unwrap_or(self.display_idx);
                 if let Some(display) = displays.get(display_idx) {
@@ -5571,6 +5881,176 @@ impl Connection {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// b32 (H2, H3): a resolution request with Resolution.refresh_hz or auto_match (only a fork
+    /// viewer sends them, to a "vdisplay_follow" host) goes to the virtual display follow:
+    /// auto_match changes our RustDesk IDD displays only (nothing at all elsewhere, not even the
+    /// size). A plain size request (the toolbar, any viewer) for one of our RustDesk IDD displays
+    /// goes there too while the follow is on, with the rate kept: it is then applied in order
+    /// with the follow changes and the latest request wins. True when today's path below still
+    /// handles it: a plain request elsewhere, or the size alone (a physical display, or the
+    /// follow option off).
+    #[cfg(windows)]
+    fn vdisplay_follow_resolution(&mut self, display_idx: usize, r: &Resolution) -> bool {
+        use crate::virtual_display_manager::follow::{self, Decision, Kind, Wanted};
+        if !r.auto_match && r.refresh_hz <= 0 {
+            if r.width <= 0
+                || r.height <= 0
+                || !virtual_display_manager::virtual_display_hz_follow()
+            {
+                return true;
+            }
+            let Some(name) = display_service::try_get_displays()
+                .ok()
+                .and_then(|displays| displays.get(display_idx).map(|d| d.name()))
+            else {
+                return true;
+            };
+            if !virtual_display_manager::rustdesk_idd::is_follow_display(&name) {
+                return true;
+            }
+            log::info!(
+                "LATENCY vdisplay follow request: conn {} display {} ({}) resolution {}x{}@keep (plain request)",
+                self.inner.id(),
+                display_idx,
+                name,
+                r.width,
+                r.height
+            );
+            super::stream_size::on_resolution_request(display_idx);
+            virtual_display_manager::rustdesk_idd::follow_request(
+                &name,
+                Wanted {
+                    conn_id: self.inner.id(),
+                    kind: Kind::Resolution,
+                    size: Some((r.width as u32, r.height as u32)),
+                    hz: None,
+                    fps: 0,
+                },
+            );
+            return false;
+        }
+        let kind = if r.auto_match {
+            Kind::Auto
+        } else {
+            Kind::Resolution
+        };
+        let size = (r.width > 0 && r.height > 0).then(|| (r.width as u32, r.height as u32));
+        let hz = virtual_display_manager::follow_hz_for_fps(r.refresh_hz);
+        let name = display_service::try_get_displays()
+            .ok()
+            .and_then(|displays| displays.get(display_idx).map(|d| d.name()));
+        let decision = match &name {
+            Some(name) => follow::decide(
+                kind,
+                true,
+                virtual_display_manager::rustdesk_idd::is_follow_display(name),
+                virtual_display_manager::virtual_display_hz_follow(),
+            ),
+            None => Decision::Ignore("no such display"),
+        };
+        log::info!(
+            "LATENCY vdisplay follow request: conn {} display {} ({}) {} {}@{} (hz {}) -> {:?}",
+            self.inner.id(),
+            display_idx,
+            name.as_deref().unwrap_or("-"),
+            kind.as_str(),
+            size.map_or("keep".to_owned(), |(w, h)| format!("{}x{}", w, h)),
+            r.refresh_hz,
+            hz.map_or("keep".to_owned(), |hz| hz.to_string()),
+            decision
+        );
+        match (decision, name) {
+            (Decision::Follow, Some(name)) => {
+                if size.is_some() {
+                    super::stream_size::on_resolution_request(display_idx);
+                }
+                virtual_display_manager::rustdesk_idd::follow_request(
+                    &name,
+                    Wanted {
+                        conn_id: self.inner.id(),
+                        kind,
+                        size,
+                        hz,
+                        fps: r.refresh_hz,
+                    },
+                );
+                false
+            }
+            // The size alone, as today (the display keeps its rate).
+            (Decision::Legacy, _) => size.is_some(),
+            _ => false,
+        }
+    }
+
+    /// b32 (H2): a custom_fps after login. From a viewer whose custom_fps are its user's settings
+    /// (LoginRequest.vdisplay_follow) the rate of the RustDesk IDD displays this connection
+    /// watches follows it, the latest setting of any viewer winning; another viewer's custom_fps
+    /// (maybe its adaptive fps control) never changes the rate.
+    #[cfg(windows)]
+    fn vdisplay_follow_fps(&mut self, fps: i32) {
+        use crate::virtual_display_manager::follow::{self, Decision, Kind, Wanted};
+        // The capability gate (`follow::decide`, unit tested), before any display lookup: an old
+        // viewer's adaptive custom_fps comes every few seconds and is dropped here, unlogged.
+        let capable = self.lr.vdisplay_follow != 0;
+        if let Decision::Ignore(_) = follow::decide(Kind::Fps, capable, true, true) {
+            return;
+        }
+        let hz = virtual_display_manager::follow_hz_for_fps(fps);
+        if !self.keyboard {
+            log::info!(
+                "LATENCY vdisplay follow request: conn {} fps {}: ignored, no keyboard permission",
+                self.inner.id(),
+                fps
+            );
+            return;
+        }
+        let mut indices = self
+            .server
+            .upgrade()
+            .map(|s| s.read().unwrap().subbed_monitor_displays(self.inner.id()))
+            .unwrap_or_default();
+        if indices.is_empty() {
+            indices.push(self.display_idx);
+        }
+        indices.sort_unstable();
+        let displays = match display_service::try_get_displays() {
+            Ok(displays) => displays,
+            Err(e) => {
+                log::warn!("LATENCY vdisplay follow request: no displays: {}", e);
+                return;
+            }
+        };
+        let follow_on = virtual_display_manager::virtual_display_hz_follow();
+        for idx in indices {
+            let Some(name) = displays.get(idx).map(|d| d.name()) else {
+                continue;
+            };
+            let is_idd = virtual_display_manager::rustdesk_idd::is_follow_display(&name);
+            let decision = follow::decide(Kind::Fps, capable, is_idd, follow_on);
+            log::info!(
+                "LATENCY vdisplay follow request: conn {} display {} ({}) fps {} (hz {}) -> {:?}",
+                self.inner.id(),
+                idx,
+                name,
+                fps,
+                hz.map_or("keep".to_owned(), |hz| hz.to_string()),
+                decision
+            );
+            if decision == Decision::Follow {
+                virtual_display_manager::rustdesk_idd::follow_request(
+                    &name,
+                    Wanted {
+                        conn_id: self.inner.id(),
+                        kind: Kind::Fps,
+                        size: None,
+                        hz,
+                        fps,
+                    },
+                );
             }
         }
     }
@@ -5750,6 +6230,7 @@ impl Connection {
                 .unwrap()
                 .user_custom_fps(self.inner.id(), o.custom_fps as _);
         }
+        super::stream_size::on_viewer_options(self.inner.id(), o);
         if let Some(q) = o.supported_decoding.clone().take() {
             scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Update(self.inner.id(), q));
         }
@@ -6457,14 +6938,20 @@ impl Connection {
     /// lane when the viewer advertised one and every gate passes; otherwise logs why not, once
     /// (docs/UDP-VIDEO.md).
     async fn udp_video_offer(&mut self) {
-        use crate::udp_video::host::{self as udp, Mode};
+        use crate::udp_video::{
+            host::{self as udp, Mode},
+            opt,
+        };
         let version = self.lr.udp_video_version;
         if version == 0 || self.udp_video.is_some() {
             // A stock viewer, or one with enable-udp-video=N: nothing to say.
             return;
         }
         let id = self.inner.id;
-        let option = Config::get_option(keys::OPTION_ENABLE_UDP_VIDEO);
+        let option = opt::get(keys::OPTION_ENABLE_UDP_VIDEO);
+        // Harness (Tier R): udp-video-sim-wan=Y skips the LAN lane, so a LAN viewer gets the
+        // forwarded or internet lane. Unset: as without it.
+        let sim_wan = opt::sim_wan();
         let gate = match udp::mode_from_option(&option) {
             _ if !cfg!(windows) => Err("host is not Windows".to_owned()),
             None => Err(format!(
@@ -6477,16 +6964,29 @@ impl Connection {
             _ if self.video_ack_required => {
                 Err("the viewer acknowledges frames (web client)".to_owned())
             }
-            // The LAN lane first, unchanged; an internet lane (M24) only where it refuses.
-            Some(mode) => match udp::offer_gate(&self.udp_gate) {
-                Ok((l, v)) => Ok((Some(l), v, mode)),
-                Err(lan) => self
-                    .udp_wan_gate(version)
-                    .map(|v| (None, v, mode))
-                    .map_err(|wan| format!("{lan}; internet lane: {wan}")),
+            // The LAN lane first, unchanged; where it refuses, a forwarded lane when the host
+            // options ask for one, else an internet lane (M24).
+            Some(mode) => match if sim_wan {
+                Err("host option udp-video-sim-wan is Y".to_owned())
+            } else {
+                udp::offer_gate(&self.udp_gate)
+            } {
+                Ok((l, v)) => Ok((Some(l), v, mode, None)),
+                Err(lan) => match self.udp_fwd_gate(version) {
+                    Ok(fwd) => Ok((None, self.udp_fwd_viewer(), mode, Some(fwd))),
+                    Err(fwd) => self
+                        .udp_wan_gate(version)
+                        .map(|v| (None, v, mode, None))
+                        .map_err(|wan| match fwd {
+                            Some(fwd) => {
+                                format!("{lan}; forwarded lane: {fwd}; internet lane: {wan}")
+                            }
+                            None => format!("{lan}; internet lane: {wan}"),
+                        }),
+                },
             },
         };
-        let (local, viewer, mode) = match gate {
+        let (local, viewer, mode, fwd) = match gate {
             Ok(v) => v,
             Err(why) => {
                 log::info!("UDPVIDEO host conn={id} not offered (viewer v{version}): {why}");
@@ -6495,11 +6995,19 @@ impl Connection {
         };
         let mut params = udp::Params::from_options(
             mode,
-            &Config::get_option(keys::OPTION_UDP_VIDEO_SHADOW_EVERY),
-            &Config::get_option(keys::OPTION_UDP_VIDEO_BURST),
-            &Config::get_option(keys::OPTION_UDP_VIDEO_TIMEOUT_MS),
-            &Config::get_option(keys::OPTION_UDP_VIDEO_FEC_PERCENT),
-        );
+            &opt::get(keys::OPTION_UDP_VIDEO_SHADOW_EVERY),
+            &opt::get(keys::OPTION_UDP_VIDEO_BURST),
+            &opt::get(keys::OPTION_UDP_VIDEO_TIMEOUT_MS),
+            &opt::get(keys::OPTION_UDP_VIDEO_FEC_PERCENT),
+        )
+        .with_wan_pacing(
+            &opt::get(keys::OPTION_UDP_VIDEO_PACE_WAN),
+            &opt::get(keys::OPTION_UDP_VIDEO_PACE_KMAX),
+        )
+        .with_tune(udp::LaneTune::from_option());
+        if params.tune != udp::LaneTune::default() {
+            log::info!("UDPVIDEO host conn={id} lane tune {:?}", params.tune);
+        }
         if version < udp::VIEWER_FEC_VERSION {
             // An M19/M20 viewer drops parity datagrams as an unknown type: send none.
             params.fec_percent = 0;
@@ -6509,6 +7017,17 @@ impl Connection {
         params.rfi = mode == Mode::Live
             && version >= udp::VIEWER_RFI_VERSION
             && scrap::codec::enable_nvenc_rfi();
+        // b30 (B30-SPEC 2.2): lane caps only for a viewer of lane v8 or later and a live
+        // internet or forwarded lane; a LAN lane's offer stays as it was.
+        params = lane_offer_params(params, version, local.is_some());
+        let offered_caps = if mode == Mode::Live {
+            params.offer_caps & crate::udp_video::caps::CAP_ALL
+        } else {
+            0
+        };
+        if offered_caps != 0 {
+            self.lane_hooks_b30();
+        }
         let hooks = (mode == Mode::Live).then(|| {
             // A tail loss key frame, as `lane_key_display`, from the lane's sender thread.
             let server = self.server.clone();
@@ -6527,8 +7046,13 @@ impl Connection {
                 keyframe: Box::new(move |display| {
                     request_lane_key(&server, source, key_gate.as_ref(), display)
                 }),
+                target_kbps: Box::new(super::video_qos::stream_kbps),
+                signal: self.lane_signal.clone(),
             })
         });
+        // A forwarded lane binds a fixed port: a bind failure (the port still held by an older
+        // connection's lane after a reconnect) is retried after the internet backoff.
+        let fwd_lane = fwd.is_some();
         let started = match local {
             Some(local) => {
                 udp::UdpVideoHost::start(id, self.udp_tap.clone(), local, viewer, params, hooks)
@@ -6547,15 +7071,27 @@ impl Connection {
                         let _ = tx.send((Instant::now(), Arc::new(msg)));
                     }
                 });
-                udp::UdpVideoHost::start_wan(
-                    id,
-                    self.udp_tap.clone(),
-                    viewer,
-                    params,
-                    hooks,
-                    Config::get_rendezvous_server(),
-                    deliver,
-                )
+                match fwd {
+                    Some((port, public)) => udp::UdpVideoHost::start_fwd(
+                        id,
+                        self.udp_tap.clone(),
+                        viewer,
+                        params,
+                        hooks,
+                        port,
+                        public,
+                        deliver,
+                    ),
+                    None => udp::UdpVideoHost::start_wan(
+                        id,
+                        self.udp_tap.clone(),
+                        viewer,
+                        params,
+                        hooks,
+                        Config::get_rendezvous_server(),
+                        deliver,
+                    ),
+                }
                 .map(|lane| (lane, None))
             }
         };
@@ -6585,6 +7121,8 @@ impl Connection {
                     self.udp_rfi_encoder
                         .get_or_insert_with(scrap::vram::RfiEncoderWanted::new);
                 }
+                self.udp_offered_caps = offered_caps;
+                self.lane_repairs.clear();
                 self.udp_video = Some(lane);
                 if let Some(offer) = offer {
                     let mut misc = Misc::new();
@@ -6594,7 +7132,23 @@ impl Connection {
                     self.send(msg).await;
                 }
             }
-            Err(why) => log::warn!("UDPVIDEO host conn={id} not offered: {why}"),
+            Err(why) => {
+                log::warn!("UDPVIDEO host conn={id} not offered: {why}");
+                if fwd_lane {
+                    self.udp_backoff = &udp::RETRY_BACKOFF_WAN;
+                    // b24: like a fallback, every last backoff value once the steps are used up
+                    // (the port may be held by another connection's lane for a while).
+                    if let Some(after) =
+                        udp::next_retry(self.udp_backoff, &mut self.udp_retries, false)
+                    {
+                        self.udp_retry_at = Some(Instant::now() + after);
+                        log::info!(
+                            "UDPVIDEO host conn={id} forwarded lane: next offer in {} s",
+                            after.as_secs()
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -6602,8 +7156,8 @@ impl Connection {
     /// enable-udp-video-wan=Y, a viewer of lane v6, no proxy, and `wan_gate` (a direct path,
     /// encrypted, the viewer off the LAN).
     fn udp_wan_gate(&self, version: u32) -> Result<IpAddr, String> {
-        use crate::udp_video::host as udp;
-        let option = Config::get_option(keys::OPTION_ENABLE_UDP_VIDEO_WAN);
+        use crate::udp_video::{host as udp, opt};
+        let option = opt::get(keys::OPTION_ENABLE_UDP_VIDEO_WAN);
         if option != "Y" {
             return Err(format!("host option enable-udp-video-wan is \"{option}\""));
         }
@@ -6617,10 +7171,69 @@ impl Connection {
         if Config::get_socks().is_some() || hbb_common::config::use_ws() {
             return Err("a proxy or WebSocket is set (no UDP to the rendezvous server)".to_owned());
         }
-        udp::wan_gate(&self.udp_gate)
+        udp::wan_gate_with(&self.udp_gate, opt::sim_wan())
+    }
+
+    /// The fixed port and public host of a forwarded lane, or why there is none: Err(None) when
+    /// udp-video-port is empty (not configured: the M24 gate's log line stays as it was).
+    /// Needs udp-video-public-host, enable-udp-video-wan=Y, a viewer of lane v7, no proxy, and
+    /// `fwd_gate` (relay or a direct path, encrypted).
+    fn udp_fwd_gate(&self, version: u32) -> Result<(u16, String), Option<String>> {
+        use crate::udp_video::{host as udp, opt};
+        let port = opt::get(keys::OPTION_UDP_VIDEO_PORT);
+        if port.is_empty() {
+            return Err(None);
+        }
+        let reserved = udp::reserved_ports(&Config::get_option(keys::OPTION_DIRECT_ACCESS_PORT));
+        let port = udp::fwd_port(&port, &reserved)?;
+        let public = opt::get(keys::OPTION_UDP_VIDEO_PUBLIC_HOST)
+            .trim()
+            .to_owned();
+        if public.is_empty() {
+            return Err(Some("host option udp-video-public-host is empty".to_owned()));
+        }
+        let option = opt::get(keys::OPTION_ENABLE_UDP_VIDEO_WAN);
+        if option != "Y" {
+            return Err(Some(format!(
+                "host option enable-udp-video-wan is \"{option}\""
+            )));
+        }
+        if version < udp::VIEWER_FWD_VERSION {
+            return Err(Some(format!(
+                "the viewer's lane v{version} has none (v{} needs a newer viewer with \
+                 enable-udp-video-wan not N)",
+                udp::VIEWER_FWD_VERSION
+            )));
+        }
+        if Config::get_socks().is_some() || hbb_common::config::use_ws() {
+            return Err(Some(
+                "a proxy or WebSocket is set (the lane's UDP would bypass it)".to_owned(),
+            ));
+        }
+        udp::fwd_gate(&self.udp_gate)?;
+        Ok((port, public))
+    }
+
+    /// The viewer's address for a forwarded lane's log lines: the connection's peer address (on
+    /// relay, the viewer's address as hbbs saw it), else the gate's copy of it.
+    fn udp_fwd_viewer(&self) -> IpAddr {
+        self.ip.parse().unwrap_or(self.udp_gate.peer.ip())
     }
 
     async fn on_udp_video_control(&mut self, c: &UdpVideoControl) {
+        // b30 `i`: the input route switches; they also come after the lane stopped (the
+        // viewer's fallback), so they are not tied to a lane.
+        match c.kind.enum_value() {
+            Ok(
+                kind @ (udp_video_control::Kind::KindInputTcp
+                | udp_video_control::Kind::KindInputUdp),
+            ) => {
+                self.on_input_switch(kind, c.input_seq).await;
+                return;
+            }
+            _ => {}
+        }
+        let offered_caps = self.udp_offered_caps;
         let Some(lane) = self.udp_video.as_mut() else {
             return;
         };
@@ -6629,8 +7242,15 @@ impl Connection {
         }
         match c.kind.enum_value() {
             Ok(udp_video_control::Kind::KindReady) => {
+                // b30 (B30-SPEC 2.2): the viewer's echo, within what this lane offered, is the
+                // negotiated set. A lane that offered none stays at none.
+                if offered_caps != 0 {
+                    lane.set_negotiated_caps(c.caps & offered_caps);
+                }
                 if let Err(why) = lane.on_ready(c.lane_id) {
                     self.udp_video_stop(&why, true).await;
+                } else if lane.is_live_active() {
+                    self.udp_restart_rate();
                 }
             }
             Ok(udp_video_control::Kind::KindRequestStop) => {
@@ -6646,11 +7266,156 @@ impl Connection {
         }
     }
 
+    /// b30: registers this connection's `LiveHooksB30` once (B30-SPEC 3): lane input and lane
+    /// repairs come back through `lane_rx`; `first_tx` restamps the per-frame send log.
+    fn lane_hooks_b30(&mut self) {
+        if self.lane_rx.is_some() {
+            return;
+        }
+        let (input, input_rx) = mpsc::unbounded_channel();
+        let (repair, repair_rx) = mpsc::unbounded_channel();
+        let send_log = self.video_feedback_log.clone();
+        crate::udp_video::host::set_live_hooks_b30(
+            self.inner.id,
+            crate::udp_video::host::LiveHooksB30 {
+                input,
+                repair: Box::new(move |r| {
+                    let _ = repair.send(r);
+                }),
+                first_tx: Box::new(move |display, pts, at| send_log.restamp_udp(display, pts, at)),
+            },
+        );
+        self.lane_rx = Some(LaneRx {
+            input: input_rx,
+            repair: repair_rx,
+        });
+    }
+
+    /// b30 `i`: one lane `Input` datagram. Its new events, in order, go through the session
+    /// scope check and `on_input_message` like TCP input; then the `InputAck`. False: the
+    /// connection ends (a scope violation with close).
+    async fn on_lane_input(&mut self, b: crate::udp_video::host::LaneInputBatch) -> bool {
+        let msgs = self.lane_input.on_batch(b);
+        if !self.apply_lane_input(msgs).await {
+            return false;
+        }
+        if let Some(ack) = self.lane_input.take_ack(std::time::Instant::now()) {
+            crate::udp_video::host::send_input_ack(self.inner.id, ack);
+        }
+        true
+    }
+
+    async fn apply_lane_input(&mut self, msgs: Vec<Message>) -> bool {
+        for msg in msgs {
+            if !self.authorized {
+                continue;
+            }
+            if let Some(message) = self.authorized_scope_violation(&msg) {
+                if !self.handle_authorized_scope_violation(message).await {
+                    return false;
+                }
+                continue;
+            }
+            self.on_input_message(msg).await;
+        }
+        true
+    }
+
+    /// b30 `i`: `KindInputTcp` / `KindInputUdp` (B30-SPEC 2.4).
+    async fn on_input_switch(&mut self, kind: udp_video_control::Kind, input_seq: u32) {
+        let next_seq = self.lane_input.next_seq();
+        let msgs = self.lane_input.on_control(kind, input_seq);
+        let s = self.lane_input.stats();
+        log::info!(
+            "UDPVIDEO host conn={} input to {} input_seq={} next_seq={}->{} released={} lane_applied={} dup={} dropped={} refused={} skipped_tcp={}",
+            self.inner.id,
+            if self.lane_input.on_lane() { "lane" } else { "tcp" },
+            input_seq,
+            next_seq,
+            self.lane_input.next_seq(),
+            msgs.len(),
+            s.applied,
+            s.dup,
+            s.dropped,
+            s.refused,
+            s.skipped_tcp
+        );
+        // Lanes exist on remote-control sessions only, where input is in scope; a violation
+        // closes the connection through the check itself (the loop sees it on its next pass).
+        let _ = self.apply_lane_input(msgs).await;
+        if let Some(ack) = self.lane_input.take_ack(std::time::Instant::now()) {
+            crate::udp_video::host::send_input_ack(self.inner.id, ack);
+        }
+    }
+
     /// Live: the viewer lost frames of a display. With RFI (M22) the display's capture loop
     /// invalidates the lost frames (or falls back to a key frame itself); otherwise a key frame
     /// through the refresh path (M13 forced key frame with enable-refresh-keyframe=Y, else a
     /// capture restart). Sustained loss falls back to TCP.
     async fn on_udp_video_feedback(&mut self, f: &UdpVideoFeedback) {
+        // b30 `u`: with lane repairs negotiated, the TCP copy of a request the lane already
+        // brought is dropped (and the other way round, `on_lane_repair`).
+        if f.request_keyframe {
+            self.udp_gdr_ok = f.gdr_ok;
+            if self.lane_repair_live(f.lane_id).is_some()
+                && !self.lane_repairs.admit(
+                    super::lane_input::RepairFrom::Tcp,
+                    f.display,
+                    f.lost_from,
+                    f.lost_to,
+                    f.req_id,
+                    std::time::Instant::now(),
+                )
+            {
+                return;
+            }
+        }
+        self.apply_udp_video_feedback(f).await;
+    }
+
+    /// b30 `u`: the live lane's id when it carries video and negotiated lane repairs (and is the
+    /// lane `lane_id` names, when given).
+    fn lane_repair_live(&self, lane_id: u64) -> Option<u64> {
+        self.udp_video
+            .as_ref()
+            .filter(|l| {
+                l.is_live_active()
+                    && l.negotiated_caps() & crate::udp_video::caps::CAP_REPAIR != 0
+                    && (lane_id == 0 || l.lane_id() == lane_id)
+            })
+            .map(|l| l.lane_id())
+    }
+
+    /// b30 `u`: a lane `Repair` (one per `req_id` on the lane; none in the resume grace), unless
+    /// its TCP copy came first: the same path as the TCP request.
+    async fn on_lane_repair(&mut self, r: crate::udp_video::host::LaneRepair) {
+        let Some(lane_id) = self.lane_repair_live(0) else {
+            return;
+        };
+        if !self.lane_repairs.admit(
+            super::lane_input::RepairFrom::Lane,
+            r.display as i32,
+            r.first_frame,
+            r.last_frame,
+            r.req_id,
+            std::time::Instant::now(),
+        ) {
+            return;
+        }
+        let f = UdpVideoFeedback {
+            lane_id,
+            display: r.display as i32,
+            request_keyframe: true,
+            lost_from: r.first_frame,
+            lost_to: r.last_frame,
+            gdr_ok: self.udp_gdr_ok,
+            req_id: r.req_id,
+            ..Default::default()
+        };
+        self.apply_udp_video_feedback(&f).await;
+    }
+
+    async fn apply_udp_video_feedback(&mut self, f: &UdpVideoFeedback) {
         use crate::udp_video::host::Repair;
         let Some(lane) = self.udp_video.as_mut() else {
             return;
@@ -6659,14 +7424,56 @@ impl Connection {
             Ok(Some(Repair::KeyFrame(display))) => self.lane_key_display(display),
             // The lane already asked the capture loop (`rfi::request`).
             Ok(Some(Repair::Rfi { .. })) => {}
+            Ok(Some(Repair::Wave(display))) => request_lane_key_or_wave(
+                &self.server,
+                self.video_source(),
+                self.inner.video_gate.as_ref(),
+                display,
+                true,
+            ),
             Ok(None) => {}
             Err(why) => self.udp_video_stop(&why, true).await,
+        }
+    }
+
+    /// b23, enable-fast-abr=auto: this viewer is on the internet, sends per-frame feedback, and
+    /// the host's pointer is captured by a game (or was released less than 120 s ago). b27: or
+    /// a live UDP lane carries the video.
+    fn fast_auto_gate(&self) -> bool {
+        super::video_qos::fast::auto_gate_lane(
+            self.authed_conn_id.as_ref().is_some_and(|a| a.is_wan()),
+            self.video_feedback.as_ref().is_some_and(|fb| fb.heard()),
+            super::video_qos::fast::pointer_game_active(),
+            self.udp_video.as_ref().is_some_and(|l| l.is_live_active()),
+        )
+    }
+
+    /// b27: a live lane after a TCP fallback starts at the fast ABR's rate of the last one.
+    fn udp_restart_rate(&mut self) {
+        let Some((kbps, epoch)) = self.udp_restart_kbps.take() else {
+            return;
+        };
+        if let Some((from, to)) = super::video_qos::fast::lane_restart(self.inner.id, kbps, epoch) {
+            log::info!(
+                "UDPVIDEO host conn={} restart rate kbps={} ratio={:.3}->{:.3}",
+                self.inner.id,
+                kbps,
+                from,
+                to
+            );
         }
     }
 
     /// A per-frame feedback batch of the viewer (M23): the estimate, and with
     /// udp-video-fec-adaptive=Y the FEC level of a live lane.
     fn on_video_feedback(&mut self, f: &VideoFeedback) {
+        if let (Some(lane), Some(u)) = (self.udp_video.as_mut(), f.udp.as_ref()) {
+            lane.on_udp_counts(
+                u.datagrams_expected,
+                u.datagrams_received,
+                std::time::Instant::now(),
+            );
+        }
         let Some(fb) = self.video_feedback.as_mut() else {
             return;
         };
@@ -6674,6 +7481,10 @@ impl Connection {
         let Some(input) = fb.on_batch(f, &self.video_feedback_log, now) else {
             return;
         };
+        // b23: the reference of the lane's WAN pacing.
+        if let Some(kbps) = input.deliv_peak_kbps {
+            self.lane_signal.set_deliv_peak(kbps, now);
+        }
         let Some(lane) = self.udp_video.as_ref().filter(|l| l.is_live_active()) else {
             return;
         };
@@ -6697,22 +7508,72 @@ impl Connection {
         };
         fb.refresh_options();
         let now = std::time::Instant::now();
-        if Config::get_option(keys::OPTION_ENABLE_LATENCY_LOG) == "Y" {
-            if let Some(line) = fb.take_window(now, Duration::from_secs(5)) {
-                log::info!("VFB host conn={} {}", self.inner.id, line);
-            }
-        }
-        let Some(qdrop) = self
+        // Harness: while a live lane runs, the window closes when the lane's `UDPVIDEO host`
+        // window did (its 5 s clock), not on a clock of its own that drifts against it.
+        let lane_tick = self
             .udp_video
             .as_ref()
             .filter(|l| l.is_live_active())
-            .map(|l| l.qdrop_total())
+            .map(|l| l.window_ticks());
+        let every = match lane_tick {
+            Some(t) if self.vfb_lane_tick.is_some_and(|last| last != t) => Duration::ZERO,
+            Some(_) if self.vfb_lane_tick.is_some() => Duration::MAX,
+            _ => Duration::from_secs(5),
+        };
+        if crate::udp_video::opt::get(keys::OPTION_ENABLE_LATENCY_LOG) != "Y" {
+            self.vfb_tdelay_n = 0;
+        } else {
+            // The window rolls over on the same rule as `take_window`, also when it prints no line
+            // (no batches): its TestDelay replies must not carry into the next window.
+            let rolled = every == Duration::ZERO
+                || (every != Duration::MAX && now.saturating_duration_since(self.vfb_win_at) >= every);
+            let tdelay_n = if rolled {
+                self.vfb_win_at = now;
+                std::mem::take(&mut self.vfb_tdelay_n)
+            } else {
+                self.vfb_tdelay_n
+            };
+            if let Some(line) = fb.take_window(now, every) {
+                // b27: the A/B profile in effect, last. Harness: TestDelay samples in the window,
+                // and the run tag.
+                log::info!(
+                    "VFB host conn={} {} prof={} tdelay_n={}{}",
+                    self.inner.id,
+                    line,
+                    crate::udp_video::host::wan_profile_label(),
+                    tdelay_n,
+                    crate::udp_video::opt::run_tag_field()
+                );
+            }
+        }
+        if every == Duration::ZERO || lane_tick.is_none() || self.vfb_lane_tick.is_none() {
+            self.vfb_lane_tick = lane_tick;
+        }
+        let Some((qdrop, quiet)) = self
+            .udp_video
+            .as_ref()
+            .filter(|l| l.is_live_active())
+            .map(|l| {
+                (
+                    l.qdrop_total(),
+                    (l.held() || l.repair_suppressed(), l.resumes()),
+                )
+            })
         else {
             return;
         };
+        // b30 `h`: the frames an outage took while the lane held through it (and the tick
+        // after its resume grace, whose feedback may still report them) are not the lane's
+        // frame loss: the window starts again instead of stopping the lane.
+        if Self::verdict_hold_quiet(&mut self.vfb_hold_quiet, quiet) {
+            fb.lane_started();
+            return;
+        }
         if let Some(why) = fb.lane_verdict(now, qdrop) {
             fb.lane_started();
-            self.udp_video_stop(&why, true).await;
+            // b24: every stop line names its rule.
+            self.udp_video_stop(&format!("reason=frame_loss {why}"), true)
+                .await;
         }
     }
 
@@ -6725,11 +7586,13 @@ impl Connection {
         if self.udp_video.is_none() && self.udp_retry_at.map_or(false, |at| Instant::now() >= at)
         {
             self.udp_retry_at = None;
+            // b24: retries go on every last backoff value; the count is no longer bounded.
             log::info!(
-                "UDPVIDEO host conn={} retry {} of {}",
+                "UDPVIDEO host conn={} retry {} (backoff {} steps, then every {} s)",
                 self.inner.id,
                 self.udp_retries,
-                self.udp_backoff.len()
+                self.udp_backoff.len(),
+                self.udp_backoff.last().map_or(0, |d| d.as_secs())
             );
             self.udp_video_offer().await;
         }
@@ -6741,7 +7604,13 @@ impl Connection {
         };
         let lane_id = lane.lane_id();
         let backoff = lane.retry_backoff();
+        let ran_clean = lane.ran_clean();
         let info = lane.shutdown(why);
+        // b27: internet only; LAN lanes restart as before.
+        if info.was_live && self.authed_conn_id.as_ref().is_some_and(|a| a.is_wan()) {
+            self.udp_restart_kbps = super::video_qos::fast::lane_stop_kbps(self.inner.id);
+        }
+        self.lane_signal.clear_deliv_peak();
         // The encoder already opened keeps its driver; the next one is chosen without this lane.
         #[cfg(all(windows, feature = "vram"))]
         {
@@ -6757,6 +7626,20 @@ impl Connection {
             info.displays
         );
         drop(lane);
+        // b30: what the lane's receive thread queued goes with it (B30-SPEC 4.4); the viewer
+        // replays unacked input on TCP after its KindInputTcp.
+        self.udp_offered_caps = 0;
+        self.lane_repairs.clear();
+        self.lane_input.on_lane_stop();
+        if let Some((inputs, repairs)) = self.lane_rx.as_mut().map(|rx| rx.drain()) {
+            log::info!(
+                "UDPVIDEO host conn={} lane stop dropped input_batches={} repairs={} (repair copies paired so far {})",
+                self.inner.id,
+                inputs,
+                repairs,
+                self.lane_repairs.dups()
+            );
+        }
         // The STOP of a live lane that carried frames waits in the tap for the next video item
         // (it must come right before the first TCP frame); otherwise it goes now.
         if tell_viewer && !info.in_band {
@@ -6783,18 +7666,16 @@ impl Connection {
         // or NAT reply is often transient): the next offer comes after the backoff.
         if info.was_live || info.wan_handshake {
             self.udp_backoff = backoff;
-            if let Some(after) = backoff.get(self.udp_retries) {
-                self.udp_retries += 1;
-                self.udp_retry_at = Some(Instant::now() + *after);
+            if let Some(after) = crate::udp_video::host::next_retry(
+                backoff,
+                &mut self.udp_retries,
+                ran_clean,
+            ) {
+                self.udp_retry_at = Some(Instant::now() + after);
                 log::info!(
                     "UDPVIDEO host conn={} video back on TCP, next offer in {} s",
                     self.inner.id,
                     after.as_secs()
-                );
-            } else {
-                log::info!(
-                    "UDPVIDEO host conn={} video back on TCP for the rest of the session",
-                    self.inner.id
                 );
             }
         }
@@ -7243,6 +8124,8 @@ impl Connection {
 
     fn is_supported_decoding_only_option(option: &OptionMessage) -> bool {
         option.supported_decoding.is_some()
+            && option.viewer_max_resolution.is_none()
+            && Self::is_bool_option_not_set(option.native_stream)
             && option.image_quality.enum_value() == Ok(ImageQuality::NotSet)
             && option.custom_image_quality == 0
             && option.custom_fps == 0
@@ -7420,6 +8303,10 @@ impl Connection {
             || !Self::is_bool_option_not_set(option.follow_remote_window)
             || !Self::is_bool_option_not_set(option.disable_camera)
             || !Self::is_bool_option_not_set(option.show_my_cursor)
+            // Host stream resolution (remote control only; a camera is always streamed at its
+            // own size, so view-camera sessions drop them without a violation).
+            || option.viewer_max_resolution.is_some()
+            || !Self::is_bool_option_not_set(option.native_stream)
     }
 
     fn option_has_any_field(option: &OptionMessage) -> bool {
@@ -8165,6 +9052,11 @@ mod raii {
     pub struct AuthedConnID(i32, AuthConnType, bool);
 
     impl AuthedConnID {
+        /// b23: a video viewer on an internet address.
+        pub fn is_wan(&self) -> bool {
+            self.2
+        }
+
         pub(super) fn is_newer_session_remote(c: &AuthedConn, id: i32, key: &SessionKey) -> bool {
             c.conn_id > id && c.conn_type == AuthConnType::Remote && &c.session_key == key
         }
@@ -8346,6 +9238,7 @@ mod raii {
     impl Drop for AuthedConnID {
         fn drop(&mut self) {
             if self.1 == AuthConnType::Remote || self.1 == AuthConnType::ViewCamera {
+                crate::server::stream_size::remove_viewer(self.0);
                 scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Remove(self.0));
                 video_service::VIDEO_QOS
                     .lock()
@@ -8499,6 +9392,21 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 }
 
 /// The UDP video lane's offer gate for a session on `transport` (docs/UDP-VIDEO.md). KCP over
+/// b30 (B30-SPEC 2.2): the lane caps a viewer of lane `version` is offered: all the host
+/// supports from `caps::VIEWER_CAPS_VERSION` (8) on, none below it (a b27 viewer advertises 7)
+/// and none on a LAN lane (whose offer stays as it was; LAN lanes take no b30 feature).
+fn lane_offer_params(
+    params: crate::udp_video::host::Params,
+    version: u32,
+    lan: bool,
+) -> crate::udp_video::host::Params {
+    if lan {
+        params
+    } else {
+        params.with_offer_caps(version)
+    }
+}
+
 /// IPv6 gets no internet lane: `udp_nat_listen` keys that connection on the viewer's IPv4
 /// address as the rendezvous server saw it, not on the IPv6 peer the KCP stream runs on, so the
 /// host would punch an address the viewer's HELLOs never come from.
@@ -8512,6 +9420,7 @@ fn udp_video_gate(
     crate::udp_video::host::Gate {
         direct_tcp: matches!(transport, T::Intranet | T::TcpPunch | T::Direct),
         direct_any: matches!(transport, T::Intranet | T::TcpPunch | T::Direct | T::KcpUdp),
+        relay: matches!(transport, T::Relay),
         secured,
         local,
         peer,
@@ -8541,6 +9450,138 @@ mod test {
         ] {
             assert!(udp::wan_gate(&udp_video_gate(t, true, local, v4)).is_err());
         }
+    }
+
+    /// b30 `h` (review): the frame-loss verdict skips the seconds of a hold, its resume grace,
+    /// the second after, and a second in which a hold ended; it judges again after that. With
+    /// no hold (flags off) it never skips.
+    #[test]
+    fn b30_conn_verdict_skips_hold_and_resume() {
+        let mut prev = (false, 0);
+        // No hold ever: b27, every second judged.
+        for _ in 0..5 {
+            assert!(!Connection::verdict_hold_quiet(&mut prev, (false, 0)));
+        }
+        // Held 2 s, then resume grace 1 s, then the second after.
+        assert!(Connection::verdict_hold_quiet(&mut prev, (true, 0)));
+        assert!(Connection::verdict_hold_quiet(&mut prev, (true, 0)));
+        assert!(Connection::verdict_hold_quiet(&mut prev, (true, 1)));
+        assert!(Connection::verdict_hold_quiet(&mut prev, (false, 1)));
+        assert!(!Connection::verdict_hold_quiet(&mut prev, (false, 1)));
+        // A short hold that began and ended between two seconds still skips one.
+        assert!(Connection::verdict_hold_quiet(&mut prev, (false, 2)));
+        assert!(!Connection::verdict_hold_quiet(&mut prev, (false, 2)));
+    }
+
+    /// b30: lane caps go to a viewer of lane v8 or later only, on internet and forwarded lanes;
+    /// a b27 viewer (v7) and every LAN lane get the offer as before (no caps).
+    #[test]
+    fn b30_conn_old_viewer_gets_no_caps() {
+        use crate::udp_video::{caps::CAP_ALL, host as udp};
+        let p = udp::Params::from_options(udp::Mode::Live, "", "", "", "");
+        assert_eq!(p.offer_caps, 0);
+        for v in [0, 3, 6, 7] {
+            assert_eq!(lane_offer_params(p, v, false).offer_caps, 0, "v{v}");
+        }
+        assert_eq!(lane_offer_params(p, 8, false).offer_caps, CAP_ALL);
+        assert_eq!(lane_offer_params(p, 9, false).offer_caps, CAP_ALL);
+        assert_eq!(lane_offer_params(p, 8, true).offer_caps, 0, "LAN unchanged");
+        // The b27 gates still see a v8 viewer as at least v7.
+        for gate in [
+            udp::VIEWER_LIVE_VERSION,
+            udp::VIEWER_FEC_VERSION,
+            udp::VIEWER_RFI_VERSION,
+            udp::VIEWER_WAN_VERSION,
+            udp::VIEWER_FWD_VERSION,
+        ] {
+            assert!(!(crate::udp_video::caps::VIEWER_CAPS_VERSION < gate));
+        }
+    }
+
+    /// b30 `i`: lane input goes through the same gate as TCP input (`on_input_message` uses
+    /// `input_permitted` for both). A viewer without the keyboard permission moves nothing over
+    /// the lane either; a non-input message smuggled onto the lane never reaches it.
+    #[test]
+    fn b30_conn_lane_input_refused_without_keyboard_permission() {
+        use base::message_proto::{
+            Clipboard, GamepadState, KeyEvent, MouseEvent, PointerDeviceEvent,
+        };
+        use hbb_common::protobuf::Message as _;
+        let mut key = Message::new();
+        key.set_key_event(KeyEvent {
+            down: true,
+            press: true,
+            ..Default::default()
+        });
+        let mut mouse = Message::new();
+        mouse.set_mouse_event(MouseEvent {
+            x: 5,
+            ..Default::default()
+        });
+        let mut pointer = Message::new();
+        pointer.set_pointer_device_event(PointerDeviceEvent::default());
+        let mut pad = Message::new();
+        let mut misc = Misc::new();
+        misc.set_gamepad_state(GamepadState::default());
+        pad.set_misc(misc);
+        let mut clip = Message::new();
+        clip.set_clipboard(Clipboard::default());
+        let events = [&key, &mouse, &clip, &pointer, &pad];
+        let mut lane = super::super::lane_input::LaneInputState::new();
+        let now = std::time::Instant::now();
+        lane.on_control_at(udp_video_control::Kind::KindInputUdp, 0, now);
+        let msgs = lane.on_batch_at(
+            crate::udp_video::host::LaneInputBatch {
+                first_seq: 0,
+                send_us: 0,
+                recv_at: now,
+                events: events.iter().map(|m| m.write_to_bytes().unwrap()).collect(),
+            },
+            now,
+        );
+        assert_eq!(
+            msgs,
+            vec![key.clone(), mouse.clone(), pointer.clone(), pad.clone()]
+        );
+        assert_eq!(lane.stats().refused, 1);
+        assert_eq!(lane.next_seq(), 5);
+        for m in &msgs {
+            // No keyboard permission: refused, on the lane as on TCP.
+            assert!(!Connection::input_permitted(m, true, false, false), "{m:?}");
+            // Camera sessions take no input.
+            assert!(!Connection::input_permitted(m, false, true, true), "{m:?}");
+            // With it, on remote control: applied.
+            assert!(Connection::input_permitted(m, true, false, true), "{m:?}");
+        }
+        assert!(!Connection::input_permitted(&clip, true, false, true));
+        // Every lane message is in the set TCP routes through `on_input_message`.
+        assert!(msgs.iter().all(crate::udp_video::input::is_lane_input));
+    }
+
+    #[test]
+    fn latency_udp_gate_relay_gets_forwarded_lane_only() {
+        use crate::udp_video::host as udp;
+        let local: SocketAddr = "192.168.0.128:21118".parse().unwrap();
+        // On relay, `peer` is the viewer's address as hbbs saw it (a CGNAT address here).
+        let peer: SocketAddr = "100.64.12.34:40000".parse().unwrap();
+        let g = udp_video_gate(super::super::TransportKind::Relay, true, local, peer);
+        assert!(g.relay && !g.direct_any);
+        assert_eq!(udp::fwd_gate(&g), Ok(()));
+        assert!(udp::offer_gate(&g).is_err() && udp::wan_gate(&g).is_err());
+        assert!(udp::fwd_gate(&udp_video_gate(
+            super::super::TransportKind::Relay,
+            false,
+            local,
+            peer
+        ))
+        .is_err());
+        assert!(udp::fwd_gate(&udp_video_gate(
+            super::super::TransportKind::WebRtc,
+            true,
+            local,
+            peer
+        ))
+        .is_err());
     }
 
     // The registry is process-global and the harness runs tests in parallel threads, so every

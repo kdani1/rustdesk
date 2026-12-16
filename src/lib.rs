@@ -86,6 +86,9 @@ pub mod virtual_display_manager;
 mod kcp_stream;
 // UDP video lane (M19 first half): staged, not wired into sessions yet. docs/UDP-VIDEO.md
 mod udp_video;
+// Harness: the lane simulator binary (src/bin/lane-sim.rs) enters here; feature `lane-sim` only.
+#[cfg(feature = "lane-sim")]
+pub use udp_video::sim::run as lane_sim_main;
 // Per-frame video feedback viewer -> host and its host-side estimator (roadmap M23).
 // docs/UDP-VIDEO.md "Per-frame feedback (M23)"
 mod video_feedback;

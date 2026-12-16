@@ -114,6 +114,12 @@ pub struct HandlerState {
     /// once its channel exists; the handler reads it to answer prompts
     /// (continue insecure connection, confirm file overwrite).
     pub sender: RwLock<Option<Arc<RwLock<Option<hbb_common::tokio::sync::mpsc::UnboundedSender<Data>>>>>>,
+    /// Harness Tier R (`rustdesk-agent view`): the measuring tap; empty in MCP mode, where
+    /// every hook below is a no-op.
+    pub view: std::sync::OnceLock<Arc<crate::agent::view_metrics::Tap>>,
+    /// `rustdesk-agent view --input-probe`: the input-lag probe (reads the band of each shown
+    /// frame, the display rect and the keyboard permission); empty otherwise.
+    pub probe: std::sync::OnceLock<Arc<crate::agent::view_probe::Probe>>,
 }
 
 impl Default for HandlerState {
@@ -122,6 +128,8 @@ impl Default for HandlerState {
             m: Mutex::new(Shared::default()),
             cv: Condvar::new(),
             sender: RwLock::new(None),
+            view: std::sync::OnceLock::new(),
+            probe: std::sync::OnceLock::new(),
         }
     }
 }
@@ -319,7 +327,11 @@ impl InvokeUiSession for AgentHandler {
     fn set_cursor_data(&self, _cd: CursorData) {}
     fn set_cursor_id(&self, _id: String) {}
     fn set_cursor_position(&self, _cp: CursorPosition) {}
-    fn set_display(&self, _x: i32, _y: i32, _w: i32, _h: i32, _cursor_embedded: bool, _scale: f64) {}
+    fn set_display(&self, x: i32, y: i32, w: i32, h: i32, _cursor_embedded: bool, _scale: f64) {
+        if let Some(p) = self.state.probe.get() {
+            p.on_display(x, y, w, h);
+        }
+    }
     fn switch_display(&self, _display: &SwitchDisplay) {}
 
     fn set_peer_info(&self, _peer_info: &PeerInfo) {
@@ -340,7 +352,13 @@ impl InvokeUiSession for AgentHandler {
     }
 
     fn update_privacy_mode(&self) {}
-    fn set_permission(&self, _name: &str, _value: bool) {}
+    fn set_permission(&self, name: &str, value: bool) {
+        if name == "keyboard" {
+            if let Some(p) = self.state.probe.get() {
+                p.on_keyboard(value);
+            }
+        }
+    }
 
     fn close_success(&self) {
         // NOTE: despite the name, for a FILE_TRANSFER session the client core
@@ -350,8 +368,16 @@ impl InvokeUiSession for AgentHandler {
         // msgbox("error", ...).
     }
 
-    fn update_quality_status(&self, _qs: QualityStatus) {}
-    fn set_connection_type(&self, _is_secured: bool, _direct: bool, _stream_type: &str) {}
+    fn update_quality_status(&self, qs: QualityStatus) {
+        if let Some(t) = self.state.view.get() {
+            t.on_quality(&qs);
+        }
+    }
+    fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str) {
+        if let Some(t) = self.state.view.get() {
+            t.on_conn(is_secured, direct, stream_type);
+        }
+    }
     fn set_fingerprint(&self, _fingerprint: String) {}
 
     fn job_error(&self, id: i32, err: String, _file_num: i32) {
@@ -430,9 +456,20 @@ impl InvokeUiSession for AgentHandler {
     }
 
     fn adapt_size(&self) {}
-    fn on_rgba(&self, _display: usize, _rgba: &mut scrap::ImageRgb) {}
+    fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+        // The probe first: t_seen is taken at the entry of the UI callback.
+        if let Some(p) = self.state.probe.get() {
+            p.on_frame(display, rgba, std::time::Instant::now());
+        }
+        if let Some(t) = self.state.view.get() {
+            t.on_present(display);
+        }
+    }
 
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, _link: &str, _retry: bool) {
+        if let Some(t) = self.state.view.get() {
+            t.on_msgbox(msgtype, title, text);
+        }
         if msgtype.starts_with("insecure-connection") {
             // User policy: auto-accept the insecure (unverified key) prompt.
             self.send_data(Data::ContinueInsecureConnection);
@@ -484,7 +521,14 @@ impl InvokeUiSession for AgentHandler {
     fn next_rgba(&self, _display: usize) {}
 
     #[cfg(all(feature = "vram", feature = "flutter"))]
-    fn on_texture(&self, _display: usize, _texture: *mut c_void) {}
+    fn on_texture(&self, display: usize, _texture: *mut c_void) {
+        if let Some(p) = self.state.probe.get() {
+            p.on_texture();
+        }
+        if let Some(t) = self.state.view.get() {
+            t.on_present(display);
+        }
+    }
 
     fn set_multiple_windows_session(&self, _sessions: Vec<WindowsSession>) {}
     fn set_current_display(&self, _disp_idx: i32) {}

@@ -355,8 +355,20 @@ pub fn block_range(n: usize, blocks: usize, b: usize) -> Range<usize> {
 }
 
 /// Parity shards for a block of `data` shards.
+#[allow(dead_code)] // the default rule; `Protect` goes through `parity_for_min`
 pub fn parity_for(data: usize, percent: u32) -> usize {
-    let want = (data * percent as usize).div_ceil(100).max(MIN_PARITY);
+    parity_for_min(data, percent, MIN_PARITY)
+}
+
+/// b30 `e` with `n` active: frames of fewer than this many data fragments take
+/// [`MIN_PARITY_SMALL`] parity shards at least instead of [`MIN_PARITY`] (NACK repairs the
+/// rest).
+pub const SMALL_FRAME_SHARDS: usize = 4;
+pub const MIN_PARITY_SMALL: usize = 1;
+
+/// `parity_for` with `min_parity` in place of [`MIN_PARITY`].
+pub fn parity_for_min(data: usize, percent: u32, min_parity: usize) -> usize {
+    let want = (data * percent as usize).div_ceil(100).max(min_parity);
     want.min(MAX_SHARDS.saturating_sub(data))
 }
 
@@ -429,10 +441,31 @@ pub struct Protect<'a> {
     block: usize,
     parity: std::vec::IntoIter<Shard<'a>>,
     encode_time: Duration,
+    /// Parity shards per block at least ([`MIN_PARITY`]; b30: `new_small_min`).
+    min_parity: usize,
 }
 
 impl<'a> Protect<'a> {
-    pub fn new(mut parts: Vec<(VideoHeader, &'a [u8])>, percent: u32) -> Self {
+    pub fn new(parts: Vec<(VideoHeader, &'a [u8])>, percent: u32) -> Self {
+        Self::with_min_parity(parts, percent, MIN_PARITY)
+    }
+
+    /// b30 `e` with `n` active (`small_min`): a frame of fewer than [`SMALL_FRAME_SHARDS`] data
+    /// fragments takes [`MIN_PARITY_SMALL`] parity shards at least; otherwise exactly `new`.
+    pub fn new_small_min(parts: Vec<(VideoHeader, &'a [u8])>, percent: u32, small_min: bool) -> Self {
+        let min = if small_min && parts.len() < SMALL_FRAME_SHARDS {
+            MIN_PARITY_SMALL
+        } else {
+            MIN_PARITY
+        };
+        Self::with_min_parity(parts, percent, min)
+    }
+
+    fn with_min_parity(
+        mut parts: Vec<(VideoHeader, &'a [u8])>,
+        percent: u32,
+        min_parity: usize,
+    ) -> Self {
         let n = parts.len();
         let blocks = match plan_blocks(n, percent) {
             Some(b) if parts.first().map_or(false, |(h, _)| h.frame_len > 0) => b,
@@ -440,7 +473,7 @@ impl<'a> Protect<'a> {
         };
         for b in 0..blocks {
             let range = block_range(n, blocks, b);
-            let parity = parity_for(range.len(), percent) as u8;
+            let parity = parity_for_min(range.len(), percent, min_parity) as u8;
             for (h, _) in &mut parts[range] {
                 h.fec_block = block_byte(blocks, b);
                 h.fec_parity = parity;
@@ -454,12 +487,18 @@ impl<'a> Protect<'a> {
             block: 0,
             parity: Vec::new().into_iter(),
             encode_time: Duration::ZERO,
+            min_parity,
         }
     }
 
     /// Block count (0: no FEC).
     pub fn blocks(&self) -> usize {
         self.blocks
+    }
+
+    /// b30 `n`: the data fragments' headers as they go out (FEC fields set), in index order.
+    pub fn data_headers(&self) -> Vec<VideoHeader> {
+        self.parts.iter().map(|(h, _)| *h).collect()
     }
 
     /// Payload bytes of all shards, parity included, without encoding anything.
@@ -471,7 +510,8 @@ impl<'a> Protect<'a> {
                 let range = block_range(n, self.blocks, b);
                 // Only the frame's last fragment is short, so a block's first shard is its
                 // longest: the parity length.
-                parity_for(range.len(), self.percent) * self.parts[range.start].1.len()
+                parity_for_min(range.len(), self.percent, self.min_parity)
+                    * self.parts[range.start].1.len()
             })
             .sum();
         data + parity
@@ -489,7 +529,7 @@ impl<'a> Protect<'a> {
         let data: Vec<&[u8]> = self.parts[range.clone()].iter().map(|(_, p)| *p).collect();
         let shard_len = data.first().map_or(0, |d| d.len());
         let template = self.parts[range.start].0;
-        let parity = parity_for(data.len(), self.percent);
+        let parity = parity_for_min(data.len(), self.percent, self.min_parity);
         let shards: Vec<Shard<'a>> = encode(&data, shard_len, parity)
             .into_iter()
             .enumerate()
@@ -747,5 +787,53 @@ mod latency_tests {
         let (shards, blocks) = protect(parts, 0);
         assert_eq!((shards.len(), blocks), (n, 0));
         assert!(shards.iter().all(|s| !s.is_parity()));
+    }
+
+    /// b30 `e` with `n`: a frame of fewer than 4 data fragments takes 1 parity shard at least,
+    /// which still rebuilds one loss; larger frames and the flag off are exactly `new`.
+    #[test]
+    fn b30_host_fec_small_frame_min_parity() {
+        let meta = super::super::fragment::FrameMeta {
+            frame_id: 9,
+            ..Default::default()
+        };
+        let shards_of = |len: usize, small_min: bool| -> Vec<(VideoHeader, Vec<u8>, bool)> {
+            let frame: Vec<u8> = (0..len as u32).map(|i| (i * 13) as u8).collect();
+            let parts = super::super::fragment::fragment(&frame, meta, 1000).unwrap();
+            Protect::new_small_min(parts, 20, small_min)
+                .map(|s| match s {
+                    Shard::Data(h, p) => (h, p.to_vec(), false),
+                    Shard::Parity(h, p) => (h, p, true),
+                })
+                .collect()
+        };
+        assert_eq!(parity_for_min(3, 20, MIN_PARITY_SMALL), 1);
+        assert_eq!(parity_for_min(3, 20, MIN_PARITY), parity_for(3, 20));
+        for len in [500usize, 1800, 2999] {
+            let off = shards_of(len, false);
+            let on = shards_of(len, true);
+            let data = len.div_ceil(1000);
+            assert_eq!(off.iter().filter(|s| s.2).count(), MIN_PARITY, "{len}");
+            assert_eq!(on.iter().filter(|s| s.2).count(), 1, "{len}");
+            assert!(on.iter().all(|s| s.0.fec_parity == 1));
+            // Data shards identical but for the parity count in the header.
+            for (a, b) in off.iter().zip(&on).take(data) {
+                assert_eq!(a.1, b.1);
+                assert_eq!(VideoHeader { fec_parity: 0, ..a.0 }, VideoHeader { fec_parity: 0, ..b.0 });
+            }
+            // One lost data shard is rebuilt from the single parity shard.
+            let datas: Vec<&[u8]> = on.iter().filter(|s| !s.2).map(|s| s.1.as_slice()).collect();
+            let shard_len = datas[0].len();
+            let mut have: Vec<Option<Vec<u8>>> = datas.iter().map(|d| Some(d.to_vec())).collect();
+            have[0] = None;
+            let parity = [Some(on.iter().find(|s| s.2).unwrap().1.clone())];
+            assert_eq!(reconstruct(&mut have, &parity, shard_len), Ok(vec![0]), "{len}");
+            assert_eq!(have[0].as_deref().map(|d| &d[..datas[0].len()]), Some(datas[0]), "{len}");
+        }
+        // Four fragments or more: unchanged.
+        let off = shards_of(4000, false);
+        let on = shards_of(4000, true);
+        assert_eq!(off.len(), on.len());
+        assert!(off.iter().zip(&on).all(|(a, b)| a.0 == b.0 && a.1 == b.1));
     }
 }

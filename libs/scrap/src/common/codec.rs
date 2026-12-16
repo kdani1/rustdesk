@@ -133,6 +133,49 @@ pub trait EncoderApi {
     fn wants_rfi_encoder(&self) -> bool {
         false
     }
+
+    /// Host stream resolution: this encoder takes an input texture larger than its size and
+    /// scales it down (VRAM on hwcodec's FFmpeg or MFX driver). False for every other encoder.
+    fn scales_input_texture(&self) -> bool {
+        false
+    }
+
+    /// b23: this encoder takes its bitrate in kbps (`set_bitrate_kbps`) from the curve QoS
+    /// installed at open, not as a ratio of its own size (VRAM on hwcodec's NV SDK driver).
+    fn takes_kbps(&self) -> bool {
+        false
+    }
+
+    /// b23: sets the configured bitrate in kbps. None: not supported (`set_quality` instead).
+    fn set_bitrate_kbps(&mut self, _kbps: u32) -> Option<ResultType<()>> {
+        None
+    }
+
+    /// b23: an internet viewer joined or left (`wan-encoder-profile`): applies the profile's
+    /// frame rate and VBV by reconfiguring, without a restart. False: not possible here (the
+    /// caller restarts the encoder as before).
+    fn reconfigure_wan(&mut self) -> bool {
+        false
+    }
+
+    /// b23: time the hardware encoder took for the last frame, submit to bitstream lock (NV
+    /// SDK driver), microseconds; reading it clears it.
+    fn take_hw_encode_us(&mut self) -> Option<u32> {
+        None
+    }
+
+    /// b23: the average QP of the last encoded frame (NV SDK driver, FFmpeg nvenc), for the
+    /// resolution ladder. None where the encoder does not report it.
+    fn last_qp(&self) -> Option<u32> {
+        None
+    }
+
+    /// b23 GDR: an intra-refresh wave starts with the next encode (NV SDK driver opened with
+    /// `enable-nvenc-gdr=Y` on a GPU with HEVC intra refresh). False: not possible here, the
+    /// caller forces a key frame instead.
+    fn request_wave(&mut self) -> bool {
+        false
+    }
 }
 
 /// Result of `EncoderApi::invalidate_refs`.
@@ -1143,22 +1186,109 @@ pub fn nvenc_nominal_fps() -> u32 {
             .unwrap_or(0)
         {
             0 => 0,
-            v => v.clamp(10, 120),
+            v => v.clamp(10, 144),
         }
     }
     #[cfg(not(windows))]
     0
 }
 
-/// Host option `enable-nvenc-rfi` (Windows, roadmap M22): "Y" turns reference frame invalidation
-/// on for live UDP lanes (and the NV SDK driver for HEVC on NVIDIA while such a lane wants it).
+/// Host option `enable-nvenc-rfi` (Windows, roadmap M22): reference frame invalidation for live
+/// UDP lanes, and HEVC on NVIDIA opened as the NV SDK driver. On unless "N" (b23).
 pub fn enable_nvenc_rfi() -> bool {
     #[cfg(windows)]
     {
-        Config::get_option(base::config::keys::OPTION_ENABLE_NVENC_RFI) == "Y"
+        Config::get_option(base::config::keys::OPTION_ENABLE_NVENC_RFI) != "N"
     }
     #[cfg(not(windows))]
     false
+}
+
+/// b23: VBV size in frames of an NV SDK driver encoder opened now. With an internet viewer
+/// `nvenc-vbv-frames`, or 2 when it is empty or unparsable (the internet encoder profile does not
+/// turn it off here); otherwise as `nvenc_vbv_frames`. 0: the driver's default VBV.
+pub fn nv_vbv_frames() -> i32 {
+    #[cfg(windows)]
+    {
+        if wan_viewers() > 0 {
+            return Config::get_option(base::config::keys::OPTION_NVENC_VBV_FRAMES)
+                .trim()
+                .parse::<i32>()
+                .unwrap_or(2)
+                .clamp(0, 60);
+        }
+        nvenc_vbv_frames()
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// b23, host option `nvenc-multipass` of the NV SDK driver: "quarter" 1 (two-pass quarter
+/// resolution), "full" 2, anything else 0 (the preset's). Read when an encoder opens.
+pub fn nvenc_multipass() -> i32 {
+    #[cfg(windows)]
+    {
+        match Config::get_option(base::config::keys::OPTION_NVENC_MULTIPASS).trim() {
+            "quarter" => 1,
+            "full" => 2,
+            _ => 0,
+        }
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// b23, host option `nvenc-slices`: slices per picture of nvenc encoders, 1..=32, default 1.
+pub fn nvenc_slices() -> i32 {
+    #[cfg(windows)]
+    {
+        Config::get_option(base::config::keys::OPTION_NVENC_SLICES)
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(1)
+            .clamp(1, 32)
+    }
+    #[cfg(not(windows))]
+    1
+}
+
+/// b23 GDR, host option `enable-nvenc-gdr` (off unless "Y") with `enable-nvenc-rfi`: frames per
+/// intra-refresh wave (`nvenc-gdr-frames`, default 8, clamped to 5..=60:
+/// at least hwcodec's RFI DPB of 5, so the clean frame and those after it no longer list a lost
+/// frame in their reference set); 0 when off.
+pub fn nvenc_gdr_frames() -> i32 {
+    #[cfg(windows)]
+    {
+        use base::config::keys::{OPTION_ENABLE_NVENC_GDR, OPTION_NVENC_GDR_FRAMES};
+        if Config::get_option(OPTION_ENABLE_NVENC_GDR) != "Y" || !enable_nvenc_rfi() {
+            return 0;
+        }
+        Config::get_option(OPTION_NVENC_GDR_FRAMES)
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(8)
+            .clamp(5, 60)
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// b23 GDR, host option `nvenc-gdr-spspps`: SPS/PPS on a wave's first frame ("Y"; off by default).
+pub fn nvenc_gdr_spspps() -> bool {
+    #[cfg(windows)]
+    {
+        Config::get_option(base::config::keys::OPTION_NVENC_GDR_SPSPPS) == "Y"
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// b23: the NV SDK driver's VBV for `frames` frames at `kbps` and `fps`, in bits:
+/// kbps * 1000 * frames / fps, at least one frame. 0 when `kbps` is 0.
+pub fn nv_vbv_bits(kbps: u32, fps: u32, frames: i32) -> u32 {
+    let fps = if fps == 0 { 30 } else { fps } as u64;
+    let frames = frames.max(1) as u64;
+    (kbps as u64 * 1000 * frames / fps).min(u32::MAX as u64) as u32
 }
 
 pub const BR_BEST: f32 = 1.5;

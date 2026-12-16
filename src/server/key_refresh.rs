@@ -27,6 +27,75 @@ const KEPT_KEY_AFTER_MAX: Duration = Duration::from_millis(100);
 // A requested key frame that has not come out after this restarts capture and encoder.
 pub(super) const KEY_TIMEOUT: Duration = Duration::from_secs(1);
 
+// b30 `u`: a loss episode of a display ends after this long without a loss; only the first
+// repair of an episode skips the key frame spacings (500 ms on the lane, `MIN_KEY_INTERVAL`).
+pub const EPISODE_GAP: Duration = Duration::from_secs(2);
+// b30: the capture loop takes the first repair's skip of `MIN_KEY_INTERVAL` within this long of
+// the episode's start, or not at all.
+const EPISODE_SKIP_FRESH: Duration = Duration::from_millis(500);
+const EPISODE_DISPLAYS: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct Episode {
+    // The last loss noted, and when the current episode started.
+    last: Option<Instant>,
+    start: Option<Instant>,
+    // The first repair of the episode has not had its `MIN_KEY_INTERVAL` skip yet.
+    skip: bool,
+}
+
+lazy_static::lazy_static! {
+    static ref EPISODES: std::sync::Mutex<[Episode; EPISODE_DISPLAYS]> =
+        std::sync::Mutex::new([Episode::default(); EPISODE_DISPLAYS]);
+}
+
+/// b30 (B30-SPEC 1.3 `u`): display `display` lost frames at `now` and a repair is asked for.
+/// True when this loss starts a new episode (no loss of that display in the last
+/// `EPISODE_GAP`): only then may the repair skip the key frame spacings. Every call notes the
+/// loss, so a second loss inside the episode keeps the spacing. Displays beyond 16 never skip.
+/// Called by the lane host (`crate::server::video_qos::first_of_episode`).
+#[allow(dead_code)]
+pub fn first_of_episode(display: usize, now: Instant) -> bool {
+    let Ok(mut eps) = EPISODES.lock() else {
+        return false;
+    };
+    let Some(e) = eps.get_mut(display) else {
+        return false;
+    };
+    first_of_episode_in(e, now)
+}
+
+fn first_of_episode_in(e: &mut Episode, now: Instant) -> bool {
+    let new = e
+        .last
+        .map_or(true, |t| now.saturating_duration_since(t) > EPISODE_GAP);
+    e.last = Some(now);
+    if new {
+        e.start = Some(now);
+        e.skip = true;
+    }
+    new
+}
+
+/// b30: the capture loop of `display` takes the first repair's skip of `MIN_KEY_INTERVAL`
+/// (once per episode, within 500 ms of its start).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn take_episode_skip(display: usize, now: Instant) -> bool {
+    let Ok(mut eps) = EPISODES.lock() else {
+        return false;
+    };
+    eps.get_mut(display).is_some_and(take_skip_in(now))
+}
+
+fn take_skip_in(now: Instant) -> impl FnOnce(&mut Episode) -> bool {
+    move |e: &mut Episode| {
+        let fresh = e
+            .start
+            .is_some_and(|s| now.saturating_duration_since(s) <= EPISODE_SKIP_FRESH);
+        std::mem::take(&mut e.skip) && fresh
+    }
+}
+
 // Static refine: the screen has to stay unchanged this long after the frame worth refining.
 pub(super) const REFINE_AFTER: Duration = Duration::from_millis(150);
 pub(super) const REFINE_MAX: u32 = 3;
@@ -142,16 +211,24 @@ impl KeyRefresh {
     /// refresh it never escalates to a restart and is never counted toward escalation: lane
     /// repairs on a lossy link are routine (the lane's own `KF_MAX` ends a lane whose losses
     /// are sustained).
+    #[cfg_attr(not(test), allow(dead_code))] // b30: the capture loop calls `on_lane_key_first`
     pub(super) fn on_lane_key(&mut self, now: Instant) -> LaneKey {
+        self.on_lane_key_first(now, false)
+    }
+
+    /// b30: `on_lane_key`; `first`: the first repair of a loss episode (`take_episode_skip`),
+    /// which does not wait for `MIN_KEY_INTERVAL` after the last key frame.
+    pub(super) fn on_lane_key_first(&mut self, now: Instant, first: bool) -> LaneKey {
         if self.requested.is_some() || self.deferred {
             if self.lag_only {
                 self.lane = true;
             }
             return LaneKey::Merged;
         }
-        if self
-            .last_key
-            .is_some_and(|last| now.saturating_duration_since(last) < MIN_KEY_INTERVAL)
+        if !first
+            && self
+                .last_key
+                .is_some_and(|last| now.saturating_duration_since(last) < MIN_KEY_INTERVAL)
         {
             return LaneKey::Wait;
         }
@@ -389,6 +466,50 @@ mod tests {
         r.on_lag_requested(t);
         assert_eq!(r.on_lane_key(ms(t, 2)), LaneKey::Merged);
         assert_eq!(r.on_encoded(KEY, ms(t, 16), false), Ok(true));
+    }
+
+    #[test]
+    fn b30_repair_episode_first_only() {
+        let t = Instant::now();
+        let mut e = Episode::default();
+        assert!(first_of_episode_in(&mut e, t));
+        // A second loss inside the episode keeps the spacing, and so does one 1.9 s later
+        // (the episode runs from the last loss).
+        assert!(!first_of_episode_in(&mut e, ms(t, 100)));
+        assert!(!first_of_episode_in(&mut e, ms(t, 2_000)));
+        // 2 s without a loss end it.
+        assert!(first_of_episode_in(&mut e, ms(t, 4_100)));
+        // The capture loop's skip: once per episode, only while fresh.
+        assert!(take_skip_in(ms(t, 4_200))(&mut e));
+        assert!(!take_skip_in(ms(t, 4_210))(&mut e));
+        assert!(first_of_episode_in(&mut e, ms(t, 7_000)));
+        assert!(!take_skip_in(ms(t, 7_600))(&mut e));
+        // The shared table: three copies of one repair give one first; displays past 16 never.
+        let d = EPISODE_DISPLAYS - 1;
+        let t2 = t + Duration::from_secs(1000);
+        assert!(first_of_episode(d, t2));
+        assert!(!first_of_episode(d, ms(t2, 1)));
+        assert!(!first_of_episode(d, ms(t2, 5)));
+        assert!(take_episode_skip(d, ms(t2, 6)));
+        assert!(!take_episode_skip(d, ms(t2, 7)));
+        assert!(!first_of_episode(EPISODE_DISPLAYS, t2));
+        assert!(!take_episode_skip(EPISODE_DISPLAYS, t2));
+    }
+
+    #[test]
+    fn b30_repair_first_skips_min_key_interval_once() {
+        let t = Instant::now();
+        let mut r = KeyRefresh::default();
+        r.on_requested(t);
+        assert_eq!(r.on_encoded(KEY, ms(t, 16), false), Ok(true));
+        // Inside the minimum key interval: a later repair waits, the episode's first does not.
+        assert_eq!(r.on_lane_key(ms(t, 50)), LaneKey::Wait);
+        assert_eq!(r.on_lane_key_first(ms(t, 50), true), LaneKey::Request);
+        r.on_lane_requested(ms(t, 50));
+        // Requested: anything else merges, first or not.
+        assert_eq!(r.on_lane_key_first(ms(t, 55), true), LaneKey::Merged);
+        assert_eq!(r.on_encoded(KEY, ms(t, 70), false), Ok(true));
+        assert_eq!(r.on_lane_key_first(ms(t, 100), false), LaneKey::Wait);
     }
 
     const KEY: Encoded = Encoded {

@@ -32,6 +32,11 @@ pub const FLAG_KEY: u8 = 0x01;
 pub const FLAG_RECOVERY_POINT: u8 = 0x02;
 /// Shadow copy (M19): the same frame also went over TCP; measure, never decode.
 pub const FLAG_SHADOW: u8 = 0x04;
+/// b23 GDR: the first frame of an intra-refresh wave that covers this viewer's loss: an entry
+/// point for its running decoder, shown again from `FLAG_GDR_CLEAN` on.
+pub const FLAG_GDR_START: u8 = 0x08;
+/// b23 GDR: the clean frame of that wave (every area refreshed since `FLAG_GDR_START`).
+pub const FLAG_GDR_CLEAN: u8 = 0x10;
 
 /// Datagram size budgets. The numbers are whole UDP payloads, so the IP packet is the budget
 /// plus 8 (UDP) and 20 or 40 (IP) bytes.
@@ -86,6 +91,23 @@ pub enum PacketType {
     /// Viewer -> host, live mode (M20): how far a display's frames are settled, and the
     /// timing of its last complete frame.
     Ack = 7,
+    // b30 types (B30-SPEC 2.3). Each is sent only when its capability bit (`caps::CAP_*`) is in
+    // the READY echo; types 1-7 above are unchanged.
+    /// b30, viewer -> host (`CAP_NACK`): missing data fragments of one frame.
+    Nack = 8,
+    /// b30, viewer -> host (`CAP_INPUT`): input events (serialized protobuf `Message`s).
+    Input = 9,
+    /// b30, host -> viewer (`CAP_INPUT`): lane input applied up to a seq.
+    InputAck = 10,
+    /// b30, viewer -> host (`CAP_TIMING`): lane timing of one completed frame.
+    FrameTiming = 11,
+    /// b30, host -> viewer (`CAP_NACK`): a retransmitted data fragment, laid out as `Video`
+    /// (the original `VideoHeader` and payload) under a new seq.
+    VideoRetx = 12,
+    /// b30, viewer -> host (`CAP_REPAIR`): a key frame or RFI request on the lane.
+    Repair = 13,
+    /// b30, host -> viewer (any cap negotiated): the A/B profile and the active cap set.
+    Profile = 14,
 }
 
 impl PacketType {
@@ -98,6 +120,13 @@ impl PacketType {
             5 => Self::Ping,
             6 => Self::Pong,
             7 => Self::Ack,
+            8 => Self::Nack,
+            9 => Self::Input,
+            10 => Self::InputAck,
+            11 => Self::FrameTiming,
+            12 => Self::VideoRetx,
+            13 => Self::Repair,
+            14 => Self::Profile,
             _ => return None,
         })
     }
@@ -148,6 +177,256 @@ pub struct Ack {
 /// `Ack::hold_us` when no frame completed yet.
 pub const ACK_NO_FRAME: u32 = u32::MAX;
 
+/// A vector of at most `N` items stored inline: the subset of `arrayvec::ArrayVec` the lane
+/// uses (that crate is not a direct dependency). Reads go through `Deref<Target = [T]>`
+/// (`iter`, `len`, indexing); `push` and `collect` panic beyond `N`, as in arrayvec.
+#[derive(Clone, Copy)]
+pub struct ArrayVec<T: Copy + Default, const N: usize> {
+    len: usize,
+    items: [T; N],
+}
+
+impl<T: Copy + Default, const N: usize> ArrayVec<T, N> {
+    pub fn new() -> Self {
+        Self {
+            len: 0,
+            items: [T::default(); N],
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        N
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.len == N
+    }
+
+    /// Panics when full.
+    pub fn push(&mut self, item: T) {
+        if self.try_push(item).is_err() {
+            panic!("ArrayVec::push: capacity {N} exceeded");
+        }
+    }
+
+    /// Gives the item back when full.
+    pub fn try_push(&mut self, item: T) -> Result<(), T> {
+        if self.len == N {
+            return Err(item);
+        }
+        self.items[self.len] = item;
+        self.len += 1;
+        Ok(())
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(self.items[self.len])
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.items[..self.len]
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.items[..self.len]
+    }
+}
+
+impl<T: Copy + Default, const N: usize> Default for ArrayVec<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Copy + Default, const N: usize> std::ops::Deref for ArrayVec<T, N> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy + Default, const N: usize> std::ops::DerefMut for ArrayVec<T, N> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T: Copy + Default + PartialEq, const N: usize> PartialEq for ArrayVec<T, N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Copy + Default + Eq, const N: usize> Eq for ArrayVec<T, N> {}
+
+impl<T: Copy + Default + fmt::Debug, const N: usize> fmt::Debug for ArrayVec<T, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
+impl<T: Copy + Default, const N: usize> FromIterator<T> for ArrayVec<T, N> {
+    /// Panics when the iterator yields more than `N` items.
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut v = Self::new();
+        for item in iter {
+            v.push(item);
+        }
+        v
+    }
+}
+
+impl<'a, T: Copy + Default, const N: usize> IntoIterator for &'a ArrayVec<T, N> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<T: Copy + Default, const N: usize> TryFrom<&[T]> for ArrayVec<T, N> {
+    type Error = ();
+    fn try_from(s: &[T]) -> Result<Self, ()> {
+        if s.len() > N {
+            return Err(());
+        }
+        let mut v = Self::new();
+        v.items[..s.len()].copy_from_slice(s);
+        v.len = s.len();
+        Ok(v)
+    }
+}
+
+/// `Nack::ranges` holds at most this many ranges.
+pub const NACK_MAX_RANGES: usize = 8;
+
+/// b30 type 8, viewer -> host: the data fragments of one frame the viewer is missing.
+/// Wire: `display u8, frame_id u32, frag_count u16, n u8, n x (start u16, len u16)`.
+///
+/// Strict form (enforced by `decode_inner`): `frag_count` 0 asks for the whole frame and then
+/// carries no ranges; otherwise it is the frame's data fragment count (`VideoHeader::frag_count`)
+/// and there are 1 to 8 ranges, each of `len >= 1` inside `0..frag_count`.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Nack {
+    pub display: u8,
+    pub frame_id: u32,
+    /// 0: the whole frame (no ranges).
+    pub frag_count: u16,
+    /// `(start, len)` in data fragment indices.
+    pub ranges: ArrayVec<(u16, u16), NACK_MAX_RANGES>,
+}
+
+impl Nack {
+    /// The strict form described on the type.
+    pub fn is_valid(&self) -> bool {
+        if self.frag_count == 0 {
+            return self.ranges.is_empty();
+        }
+        !self.ranges.is_empty()
+            && self
+                .ranges
+                .iter()
+                .all(|&(start, len)| len > 0 && start as u32 + len as u32 <= self.frag_count as u32)
+    }
+}
+
+/// Inner bytes of an `Input` datagram before its events: type, first_seq, send_us, count.
+pub const INPUT_HEADER_LEN: usize = 10;
+/// Inner bytes each `Input` event adds besides its own bytes (the u16 length).
+pub const INPUT_EVENT_OVERHEAD: usize = 2;
+/// Events per `Input` datagram at most (`count` is a u8).
+pub const INPUT_MAX_EVENTS: usize = u8::MAX as usize;
+
+/// Inner length of an `Input` datagram carrying `events` (for sizing against
+/// `PathClass::max_datagram() - OUTER_LEN - TAG_LEN`).
+pub fn input_inner_len<E: AsRef<[u8]>>(events: &[E]) -> usize {
+    INPUT_HEADER_LEN
+        + events
+            .iter()
+            .map(|e| INPUT_EVENT_OVERHEAD + e.as_ref().len())
+            .sum::<usize>()
+}
+
+/// b30 type 10, host -> viewer: lane input applied up to (not including) `next_seq`.
+/// Wire: `next_seq u32, echo_us u32, hold_us u32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct InputAck {
+    pub next_seq: u32,
+    /// `send_us` of the `Input` datagram this answers.
+    pub echo_us: u32,
+    /// Host time between receiving that datagram and sending this ack.
+    pub hold_us: u32,
+}
+
+/// `FrameTiming::flags`: FEC rebuilt part of the frame.
+pub const TIMING_FEC_USED: u8 = 0x01;
+/// `FrameTiming::flags`: a retransmission (type 12) completed the frame.
+pub const TIMING_RETX_USED: u8 = 0x02;
+const TIMING_FLAGS_KNOWN: u8 = TIMING_FEC_USED | TIMING_RETX_USED;
+
+/// b30 type 11, viewer -> host: lane timing of one completed frame.
+/// Wire: `display u8, frame_id u32, send_us u32, first_rx_us u32, asm_us u32, rx_bytes u32,
+/// flags u8`. Unknown flag bits are refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct FrameTiming {
+    pub display: u8,
+    pub frame_id: u32,
+    /// The frame's `VideoHeader::send_us` (host clock).
+    pub send_us: u32,
+    /// Viewer lane clock (mod 2^32) when the first fragment arrived.
+    pub first_rx_us: u32,
+    /// First fragment to assembled, microseconds.
+    pub asm_us: u32,
+    pub rx_bytes: u32,
+    /// `TIMING_*`.
+    pub flags: u8,
+}
+
+/// `Repair::kind`: a key frame.
+pub const REPAIR_KEY: u8 = 0;
+/// `Repair::kind`: reference frame invalidation.
+pub const REPAIR_RFI: u8 = 1;
+
+/// b30 type 13, viewer -> host: a repair request on the lane (also sent on TCP; the host
+/// deduplicates by `req_id`). Wire: `display u8, req_id u32, kind u8, first_frame u32,
+/// last_frame u32`. `kind` other than 0 or 1 is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Repair {
+    pub display: u8,
+    pub req_id: u32,
+    /// `REPAIR_KEY` or `REPAIR_RFI`.
+    pub kind: u8,
+    /// Lost lane frame ids, inclusive, wrapping.
+    pub first_frame: u32,
+    pub last_frame: u32,
+}
+
+/// `Profile::prof`: profile A.
+pub const PROFILE_A: u8 = 0;
+/// `Profile::prof`: profile B.
+pub const PROFILE_B: u8 = 1;
+
+/// b30 type 14, host -> viewer: the host's A/B profile and the active cap set (negotiated AND
+/// the profile's letters). Wire: `prof u8, active u32, flags u32`. `prof` other than 0 or 1
+/// is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Profile {
+    /// `PROFILE_A` or `PROFILE_B`.
+    pub prof: u8,
+    /// `caps::CAP_*` bits active now.
+    pub active: u32,
+    /// The host's flag letters as a bitset, for logs only.
+    pub flags: u32,
+}
+
 /// The decrypted inner part of a datagram.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Inner<'a> {
@@ -159,6 +438,27 @@ pub enum Inner<'a> {
     Ping { id: u32, send_us: u32 },
     Pong { id: u32, echo_us: u32 },
     Ack(Ack),
+    /// b30 type 8.
+    Nack(Nack),
+    /// b30 type 9: events `first_seq`, `first_seq + 1`, ... (1 to 255, each 1 to 65535 bytes).
+    Input {
+        first_seq: u32,
+        send_us: u32,
+        events: Vec<Vec<u8>>,
+    },
+    /// b30 type 10.
+    InputAck(InputAck),
+    /// b30 type 11.
+    FrameTiming(FrameTiming),
+    /// b30 type 12: checked as `Video` (frag_index < frag_count).
+    VideoRetx {
+        header: VideoHeader,
+        payload: &'a [u8],
+    },
+    /// b30 type 13.
+    Repair(Repair),
+    /// b30 type 14.
+    Profile(Profile),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,7 +468,9 @@ pub enum PacketError {
     BadVersion(u8),
     UnknownType(u8),
     /// Fields that cannot be valid: frag_index >= frag_count, frag_count 0, trailing bytes, a
-    /// parity shard without FEC fields or with frag_index >= fec_parity.
+    /// parity shard without FEC fields or with frag_index >= fec_parity; b30: a `Nack` not in
+    /// its strict form (`Nack::is_valid`, more than 8 ranges), an `Input` with no event or an
+    /// empty one, unknown `FrameTiming` flags, a `Repair` kind or `Profile` prof out of range.
     BadHeader,
 }
 
@@ -203,7 +505,26 @@ pub fn read_outer(datagram: &[u8]) -> Result<(u64, &[u8]), PacketError> {
     Ok((u64::from_le_bytes(seq), &datagram[OUTER_LEN..]))
 }
 
+/// The type byte and `VideoHeader` fields of a `Video`, `Fec` or `VideoRetx` datagram.
+fn put_video_header(t: PacketType, h: &VideoHeader, out: &mut Vec<u8>) {
+    out.push(t as u8);
+    out.extend_from_slice(&h.frame_id.to_le_bytes());
+    out.push(h.display);
+    out.push(h.epoch);
+    out.push(h.flags);
+    out.extend_from_slice(&h.frag_index.to_le_bytes());
+    out.extend_from_slice(&h.frag_count.to_le_bytes());
+    out.push(h.fec_block);
+    out.push(h.fec_parity);
+    out.extend_from_slice(&h.frame_len.to_le_bytes());
+    out.extend_from_slice(&h.send_us.to_le_bytes());
+}
+
 /// Appends the inner (plaintext) encoding of `inner` to `out`.
+///
+/// b30 types are written as given; a value outside its strict form (see `decode_inner`) is a
+/// caller bug and is refused by the receiver. `Input` writes at most `INPUT_MAX_EVENTS` events
+/// and debug-asserts that each fits a u16 length.
 pub fn encode_inner(inner: &Inner, out: &mut Vec<u8>) {
     match inner {
         Inner::Hello { lane_id } => {
@@ -215,22 +536,76 @@ pub fn encode_inner(inner: &Inner, out: &mut Vec<u8>) {
             out.extend_from_slice(&lane_id.to_le_bytes());
         }
         Inner::Video(h, payload) | Inner::Fec(h, payload) => {
-            out.push(if matches!(inner, Inner::Fec(..)) {
-                PacketType::Fec as u8
+            let t = if matches!(inner, Inner::Fec(..)) {
+                PacketType::Fec
             } else {
-                PacketType::Video as u8
-            });
-            out.extend_from_slice(&h.frame_id.to_le_bytes());
-            out.push(h.display);
-            out.push(h.epoch);
-            out.push(h.flags);
-            out.extend_from_slice(&h.frag_index.to_le_bytes());
-            out.extend_from_slice(&h.frag_count.to_le_bytes());
-            out.push(h.fec_block);
-            out.push(h.fec_parity);
-            out.extend_from_slice(&h.frame_len.to_le_bytes());
-            out.extend_from_slice(&h.send_us.to_le_bytes());
+                PacketType::Video
+            };
+            put_video_header(t, h, out);
             out.extend_from_slice(payload);
+        }
+        Inner::VideoRetx { header, payload } => {
+            put_video_header(PacketType::VideoRetx, header, out);
+            out.extend_from_slice(payload);
+        }
+        Inner::Nack(n) => {
+            debug_assert!(n.is_valid(), "{n:?}");
+            out.push(PacketType::Nack as u8);
+            out.push(n.display);
+            out.extend_from_slice(&n.frame_id.to_le_bytes());
+            out.extend_from_slice(&n.frag_count.to_le_bytes());
+            out.push(n.ranges.len() as u8);
+            for &(start, len) in n.ranges.iter() {
+                out.extend_from_slice(&start.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+            }
+        }
+        Inner::Input {
+            first_seq,
+            send_us,
+            events,
+        } => {
+            let count = events.len().min(INPUT_MAX_EVENTS);
+            debug_assert!(count == events.len(), "{} input events", events.len());
+            out.push(PacketType::Input as u8);
+            out.extend_from_slice(&first_seq.to_le_bytes());
+            out.extend_from_slice(&send_us.to_le_bytes());
+            out.push(count as u8);
+            for e in &events[..count] {
+                debug_assert!(!e.is_empty() && e.len() <= u16::MAX as usize);
+                out.extend_from_slice(&(e.len() as u16).to_le_bytes());
+                out.extend_from_slice(e);
+            }
+        }
+        Inner::InputAck(a) => {
+            out.push(PacketType::InputAck as u8);
+            out.extend_from_slice(&a.next_seq.to_le_bytes());
+            out.extend_from_slice(&a.echo_us.to_le_bytes());
+            out.extend_from_slice(&a.hold_us.to_le_bytes());
+        }
+        Inner::FrameTiming(t) => {
+            out.push(PacketType::FrameTiming as u8);
+            out.push(t.display);
+            out.extend_from_slice(&t.frame_id.to_le_bytes());
+            out.extend_from_slice(&t.send_us.to_le_bytes());
+            out.extend_from_slice(&t.first_rx_us.to_le_bytes());
+            out.extend_from_slice(&t.asm_us.to_le_bytes());
+            out.extend_from_slice(&t.rx_bytes.to_le_bytes());
+            out.push(t.flags);
+        }
+        Inner::Repair(r) => {
+            out.push(PacketType::Repair as u8);
+            out.push(r.display);
+            out.extend_from_slice(&r.req_id.to_le_bytes());
+            out.push(r.kind);
+            out.extend_from_slice(&r.first_frame.to_le_bytes());
+            out.extend_from_slice(&r.last_frame.to_le_bytes());
+        }
+        Inner::Profile(p) => {
+            out.push(PacketType::Profile as u8);
+            out.push(p.prof);
+            out.extend_from_slice(&p.active.to_le_bytes());
+            out.extend_from_slice(&p.flags.to_le_bytes());
         }
         Inner::Ping { id, send_us } => {
             out.push(PacketType::Ping as u8);
@@ -305,7 +680,7 @@ pub fn decode_inner(bytes: &[u8]) -> Result<Inner<'_>, PacketError> {
                 Inner::HelloAck { lane_id }
             }
         }
-        PacketType::Video | PacketType::Fec => {
+        PacketType::Video | PacketType::Fec | PacketType::VideoRetx => {
             let h = VideoHeader {
                 frame_id: r.u32()?,
                 display: r.u8()?,
@@ -327,8 +702,112 @@ pub fn decode_inner(bytes: &[u8]) -> Result<Inner<'_>, PacketError> {
                 if h.frag_count == 0 || h.frag_index >= h.frag_count {
                     return Err(PacketError::BadHeader);
                 }
-                Inner::Video(h, r.0)
+                if t == PacketType::VideoRetx {
+                    Inner::VideoRetx {
+                        header: h,
+                        payload: r.0,
+                    }
+                } else {
+                    Inner::Video(h, r.0)
+                }
             }
+        }
+        PacketType::Nack => {
+            let display = r.u8()?;
+            let frame_id = r.u32()?;
+            let frag_count = r.u16()?;
+            let n = r.u8()? as usize;
+            if n > NACK_MAX_RANGES {
+                return Err(PacketError::BadHeader);
+            }
+            let mut ranges = ArrayVec::new();
+            for _ in 0..n {
+                ranges.push((r.u16()?, r.u16()?));
+            }
+            r.end()?;
+            let nack = Nack {
+                display,
+                frame_id,
+                frag_count,
+                ranges,
+            };
+            if !nack.is_valid() {
+                return Err(PacketError::BadHeader);
+            }
+            Inner::Nack(nack)
+        }
+        PacketType::Input => {
+            let first_seq = r.u32()?;
+            let send_us = r.u32()?;
+            let count = r.u8()?;
+            if count == 0 {
+                return Err(PacketError::BadHeader);
+            }
+            let mut events = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let len = r.u16()? as usize;
+                if len == 0 {
+                    return Err(PacketError::BadHeader);
+                }
+                events.push(r.take(len)?.to_vec());
+            }
+            r.end()?;
+            Inner::Input {
+                first_seq,
+                send_us,
+                events,
+            }
+        }
+        PacketType::InputAck => {
+            let a = InputAck {
+                next_seq: r.u32()?,
+                echo_us: r.u32()?,
+                hold_us: r.u32()?,
+            };
+            r.end()?;
+            Inner::InputAck(a)
+        }
+        PacketType::FrameTiming => {
+            let t = FrameTiming {
+                display: r.u8()?,
+                frame_id: r.u32()?,
+                send_us: r.u32()?,
+                first_rx_us: r.u32()?,
+                asm_us: r.u32()?,
+                rx_bytes: r.u32()?,
+                flags: r.u8()?,
+            };
+            r.end()?;
+            if t.flags & !TIMING_FLAGS_KNOWN != 0 {
+                return Err(PacketError::BadHeader);
+            }
+            Inner::FrameTiming(t)
+        }
+        PacketType::Repair => {
+            let rep = Repair {
+                display: r.u8()?,
+                req_id: r.u32()?,
+                kind: r.u8()?,
+                first_frame: r.u32()?,
+                last_frame: r.u32()?,
+            };
+            r.end()?;
+            if rep.kind > REPAIR_RFI {
+                return Err(PacketError::BadHeader);
+            }
+            Inner::Repair(rep)
+        }
+        PacketType::Profile => {
+            let p = Profile {
+                prof: r.u8()?,
+                active: r.u32()?,
+                flags: r.u32()?,
+            };
+            r.end()?;
+            if p.prof > PROFILE_B {
+                return Err(PacketError::BadHeader);
+            }
+            Inner::Profile(p)
         }
         PacketType::Ping | PacketType::Pong => {
             let id = r.u32()?;
@@ -487,5 +966,345 @@ mod latency_tests {
         }
         // IPv6 + UDP headers on a 1500 B Ethernet MTU.
         assert!(PathClass::Lan.max_datagram() + 48 <= 1500);
+    }
+}
+
+#[cfg(test)]
+mod b30_tests {
+    use super::*;
+
+    fn enc(inner: &Inner) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_inner(inner, &mut out);
+        out
+    }
+
+    /// Every strict prefix is TooShort, one trailing byte is BadHeader.
+    fn assert_strict_length(bytes: &[u8]) {
+        for cut in 0..bytes.len() {
+            assert_eq!(
+                decode_inner(&bytes[..cut]),
+                Err(PacketError::TooShort),
+                "prefix {cut} of {bytes:?}"
+            );
+        }
+        let mut long = bytes.to_vec();
+        long.push(0);
+        assert_eq!(decode_inner(&long), Err(PacketError::BadHeader), "{bytes:?}");
+    }
+
+    fn nack(frag_count: u16, ranges: &[(u16, u16)]) -> Nack {
+        Nack {
+            display: 3,
+            frame_id: 0xFFFF_FFF0,
+            frag_count,
+            ranges: ArrayVec::try_from(ranges).unwrap(),
+        }
+    }
+
+    fn nack_bytes(frag_count: u16, n: u8, ranges: &[(u16, u16)]) -> Vec<u8> {
+        let mut b = vec![PacketType::Nack as u8, 1];
+        b.extend_from_slice(&7u32.to_le_bytes());
+        b.extend_from_slice(&frag_count.to_le_bytes());
+        b.push(n);
+        for (s, l) in ranges {
+            b.extend_from_slice(&s.to_le_bytes());
+            b.extend_from_slice(&l.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn b30_proto_type_numbers_and_old_types_unchanged() {
+        assert_eq!(VERSION, 1);
+        for (t, v) in [
+            (PacketType::Nack, 8u8),
+            (PacketType::Input, 9),
+            (PacketType::InputAck, 10),
+            (PacketType::FrameTiming, 11),
+            (PacketType::VideoRetx, 12),
+            (PacketType::Repair, 13),
+            (PacketType::Profile, 14),
+        ] {
+            assert_eq!(t as u8, v);
+            assert_eq!(PacketType::from_u8(v), Some(t));
+        }
+        assert_eq!(decode_inner(&[15]), Err(PacketError::UnknownType(15)));
+        // Types 1-7: the exact bytes of b27.
+        let h = VideoHeader {
+            frame_id: 0x0403_0201,
+            display: 5,
+            epoch: 6,
+            flags: 7,
+            frag_index: 0x0908,
+            frag_count: 0x0B0A,
+            fec_block: 0x0C,
+            fec_parity: 0x0D,
+            frame_len: 0x1110_0F0E,
+            send_us: 0x1514_1312,
+        };
+        let header = [
+            1u8, 2, 3, 4, 5, 6, 7, 8, 9, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13,
+            0x14, 0x15,
+        ];
+        let mut video = vec![3u8];
+        video.extend_from_slice(&header);
+        video.extend_from_slice(&[0xAA, 0xBB]);
+        assert_eq!(enc(&Inner::Video(h, &[0xAA, 0xBB])), video);
+        let mut fec = video.clone();
+        fec[0] = 4;
+        assert_eq!(enc(&Inner::Fec(h, &[0xAA, 0xBB])), fec);
+        assert_eq!(
+            enc(&Inner::Hello { lane_id: 0x0807_0605_0403_0201 }),
+            vec![1, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(
+            enc(&Inner::HelloAck { lane_id: 1 }),
+            vec![2, 1, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            enc(&Inner::Ping { id: 0x0403_0201, send_us: 0x0807_0605 }),
+            vec![5, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(
+            enc(&Inner::Pong { id: 1, echo_us: 2 }),
+            vec![6, 1, 0, 0, 0, 2, 0, 0, 0]
+        );
+        assert_eq!(
+            enc(&Inner::Ack(Ack {
+                display: 9,
+                settled: 0x0403_0201,
+                has_settled: true,
+                echo_send_us: 0x0807_0605,
+                hold_us: 0x0C0B_0A09,
+                lost_total: 0x100F_0E0D,
+            })),
+            vec![7, 9, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+        // VideoRetx: the Video layout under type 12.
+        let mut retx = video.clone();
+        retx[0] = 12;
+        assert_eq!(
+            enc(&Inner::VideoRetx {
+                header: h,
+                payload: &[0xAA, 0xBB]
+            }),
+            retx
+        );
+    }
+
+    #[test]
+    fn b30_proto_nack_round_trip_and_strict() {
+        for n in [
+            nack(0, &[]),
+            nack(1, &[(0, 1)]),
+            nack(40, &[(0, 2), (5, 1), (39, 1)]),
+            nack(
+                u16::MAX,
+                &[(0, 1), (2, 1), (4, 1), (6, 1), (8, 1), (10, 1), (12, 1), (u16::MAX - 1, 1)],
+            ),
+        ] {
+            let b = enc(&Inner::Nack(n.clone()));
+            assert_eq!(b.len(), 9 + 4 * n.ranges.len());
+            assert_eq!(decode_inner(&b), Ok(Inner::Nack(n)));
+            assert_strict_length(&b);
+        }
+        // Little-endian layout.
+        let b = enc(&Inner::Nack(nack(0x1102, &[(0x0403, 0x0605)])));
+        assert_eq!(
+            b,
+            vec![8, 3, 0xF0, 0xFF, 0xFF, 0xFF, 0x02, 0x11, 1, 0x03, 0x04, 0x05, 0x06]
+        );
+        // More than 8 ranges.
+        let nine: Vec<(u16, u16)> = (0..9).map(|i| (i * 2, 1)).collect();
+        assert_eq!(
+            decode_inner(&nack_bytes(100, 9, &nine)),
+            Err(PacketError::BadHeader)
+        );
+        assert_eq!(
+            decode_inner(&nack_bytes(100, 255, &[])),
+            Err(PacketError::BadHeader)
+        );
+        // n says 2, one range present: truncated.
+        assert_eq!(
+            decode_inner(&nack_bytes(100, 2, &[(0, 1)])),
+            Err(PacketError::TooShort)
+        );
+        // Whole frame with ranges; known count without ranges; empty range; beyond the count.
+        for bad in [
+            nack_bytes(0, 1, &[(0, 1)]),
+            nack_bytes(10, 0, &[]),
+            nack_bytes(10, 1, &[(3, 0)]),
+            nack_bytes(10, 1, &[(9, 2)]),
+            nack_bytes(10, 1, &[(10, 1)]),
+            nack_bytes(10, 2, &[(0, 1), (u16::MAX, 2)]),
+        ] {
+            assert_eq!(decode_inner(&bad), Err(PacketError::BadHeader), "{bad:?}");
+        }
+        assert!(decode_inner(&nack_bytes(10, 1, &[(9, 1)])).is_ok());
+    }
+
+    #[test]
+    fn b30_proto_input_round_trip_and_strict() {
+        let events = vec![vec![1u8], vec![2, 3, 4], vec![0xEE; 300]];
+        let inner = Inner::Input {
+            first_seq: u32::MAX,
+            send_us: 0x0102_0304,
+            events: events.clone(),
+        };
+        let b = enc(&inner);
+        assert_eq!(b.len(), input_inner_len(&events));
+        assert_eq!(b.len(), INPUT_HEADER_LEN + 3 * INPUT_EVENT_OVERHEAD + 1 + 3 + 300);
+        assert_eq!(&b[..12], &[9, 0xFF, 0xFF, 0xFF, 0xFF, 4, 3, 2, 1, 3, 1, 0]);
+        assert_eq!(decode_inner(&b), Ok(inner));
+        assert_strict_length(&b);
+        // 255 events, the most a datagram can say.
+        let many: Vec<Vec<u8>> = (0..INPUT_MAX_EVENTS).map(|i| vec![i as u8]).collect();
+        let inner = Inner::Input {
+            first_seq: 0,
+            send_us: 0,
+            events: many,
+        };
+        assert_eq!(decode_inner(&enc(&inner)), Ok(inner));
+        // No event, or an empty one.
+        let mut none = vec![9u8];
+        none.extend_from_slice(&[0; 8]);
+        none.push(0);
+        assert_eq!(decode_inner(&none), Err(PacketError::BadHeader));
+        let mut empty = none.clone();
+        *empty.last_mut().unwrap() = 1;
+        empty.extend_from_slice(&[0, 0]);
+        assert_eq!(decode_inner(&empty), Err(PacketError::BadHeader));
+        // An event length past the end.
+        let mut over = none.clone();
+        *over.last_mut().unwrap() = 1;
+        over.extend_from_slice(&[5, 0, 1, 2]);
+        assert_eq!(decode_inner(&over), Err(PacketError::TooShort));
+    }
+
+    #[test]
+    fn b30_proto_fixed_types_round_trip_and_strict() {
+        let cases = [
+            Inner::InputAck(InputAck {
+                next_seq: 0x0403_0201,
+                echo_us: 0x0807_0605,
+                hold_us: 0x0C0B_0A09,
+            }),
+            Inner::FrameTiming(FrameTiming {
+                display: 2,
+                frame_id: u32::MAX,
+                send_us: 1,
+                first_rx_us: 2,
+                asm_us: 3,
+                rx_bytes: 400_000,
+                flags: TIMING_FEC_USED | TIMING_RETX_USED,
+            }),
+            Inner::Repair(Repair {
+                display: 1,
+                req_id: 77,
+                kind: REPAIR_RFI,
+                first_frame: u32::MAX,
+                last_frame: 1,
+            }),
+            Inner::Repair(Repair {
+                kind: REPAIR_KEY,
+                ..Default::default()
+            }),
+            Inner::Profile(Profile {
+                prof: PROFILE_B,
+                active: 0x3F,
+                flags: 0x8000_0001,
+            }),
+            Inner::Profile(Profile::default()),
+        ];
+        for (inner, len) in cases.into_iter().zip([13usize, 23, 15, 15, 10, 10]) {
+            let b = enc(&inner);
+            assert_eq!(b.len(), len, "{inner:?}");
+            assert_eq!(decode_inner(&b), Ok(inner));
+            assert_strict_length(&b);
+        }
+        assert_eq!(
+            enc(&Inner::InputAck(InputAck {
+                next_seq: 0x0403_0201,
+                echo_us: 0,
+                hold_us: 0x0C0B_0A09,
+            })),
+            vec![10, 1, 2, 3, 4, 0, 0, 0, 0, 9, 10, 11, 12]
+        );
+        assert_eq!(
+            enc(&Inner::Profile(Profile {
+                prof: 1,
+                active: 0x0403_0201,
+                flags: 0x0807_0605,
+            })),
+            vec![14, 1, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        // Out-of-range enumerations and unknown flags.
+        let mut t = enc(&Inner::FrameTiming(FrameTiming::default()));
+        *t.last_mut().unwrap() = 0x04;
+        assert_eq!(decode_inner(&t), Err(PacketError::BadHeader));
+        let mut r = enc(&Inner::Repair(Repair::default()));
+        r[6] = 2;
+        assert_eq!(decode_inner(&r), Err(PacketError::BadHeader));
+        let mut p = enc(&Inner::Profile(Profile::default()));
+        p[1] = 2;
+        assert_eq!(decode_inner(&p), Err(PacketError::BadHeader));
+    }
+
+    #[test]
+    fn b30_proto_video_retx_round_trip_and_strict() {
+        let h = VideoHeader {
+            frame_id: 9,
+            display: 1,
+            epoch: 2,
+            flags: FLAG_KEY,
+            frag_index: 4,
+            frag_count: 5,
+            fec_block: 0x10,
+            fec_parity: 1,
+            frame_len: 5000,
+            send_us: 123,
+        };
+        let payload = [7u8; 900];
+        let inner = Inner::VideoRetx {
+            header: h,
+            payload: &payload,
+        };
+        let b = enc(&inner);
+        assert_eq!(b.len(), VIDEO_HEADER_LEN + payload.len());
+        assert_eq!(decode_inner(&b), Ok(inner));
+        for cut in 0..VIDEO_HEADER_LEN {
+            assert_eq!(decode_inner(&b[..cut]), Err(PacketError::TooShort));
+        }
+        for (frag_index, frag_count) in [(5u16, 5u16), (0, 0)] {
+            let bad = Inner::VideoRetx {
+                header: VideoHeader {
+                    frag_index,
+                    frag_count,
+                    ..h
+                },
+                payload: &payload,
+            };
+            assert_eq!(decode_inner(&enc(&bad)), Err(PacketError::BadHeader));
+        }
+    }
+
+    #[test]
+    fn b30_proto_array_vec() {
+        let mut v: ArrayVec<(u16, u16), 2> = ArrayVec::new();
+        assert!(v.is_empty());
+        v.push((1, 2));
+        assert_eq!(v.try_push((3, 4)), Ok(()));
+        assert!(v.is_full());
+        assert_eq!(v.try_push((5, 6)), Err((5, 6)));
+        assert_eq!(v.len(), 2);
+        assert_eq!(&v[..], &[(1, 2), (3, 4)]);
+        assert_eq!(v.iter().map(|r| r.0).sum::<u16>(), 4);
+        assert_eq!(v.pop(), Some((3, 4)));
+        let w: ArrayVec<(u16, u16), 2> = [(1, 2)].into_iter().collect();
+        assert_eq!(v, w);
+        assert!(ArrayVec::<u8, 2>::try_from(&[1u8, 2, 3][..]).is_err());
+        v.clear();
+        assert_eq!(v, ArrayVec::default());
     }
 }

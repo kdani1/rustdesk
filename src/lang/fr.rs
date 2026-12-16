@@ -789,5 +789,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Cancel microphone forwarding", ""),
         ("Microphone permission denied", ""),
         ("Auto game mode", ""),
+        ("Playback", ""),
+        ("Smooth", ""),
+        ("Low latency", ""),
+        ("Native stream resolution", ""),
     ].iter().cloned().collect();
 }

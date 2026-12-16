@@ -67,6 +67,9 @@ pub const OPTION_REFRESH: &'static str = "refresh";
 /// enable-refresh-keyframe a forced key frame that is never counted as a viewer's refresh (no
 /// M13 escalation to a restart), else a refresh as before.
 pub const OPTION_LANE_KEY: &'static str = "lane_key";
+/// b23 GDR: a live UDP lane lost frames of this display and its viewer takes an intra-refresh
+/// wave: one when the encoder has them and the wave budget allows, else `OPTION_LANE_KEY`.
+pub const OPTION_LANE_WAVE: &'static str = "lane_wave";
 
 /// One encoded message as the capture loop saw it: any key frame in it, and its size.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -157,6 +160,15 @@ const DXGI_HEADLESS_RECHECK: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const DXGI_RETRY_RESET_AFTER: Duration = Duration::from_secs(30);
 
+/// b25: the captured output has no active monitor behind it (a sleeping monitor Windows still
+/// lists, or the ghost of a virtual display after its plug-out): DXGI delivers no image from it,
+/// so retrying only freezes the picture. Before b25 this was "no monitor device at all", which a
+/// virtual display's own monitor, or a ghost next to it, made wrong both ways.
+#[cfg(windows)]
+fn no_real_monitor(display_name: &str) -> bool {
+    crate::platform::windows::output_has_monitor(display_name) == Some(false)
+}
+
 // display name -> index into `DXGI_RETRY_BACKOFF`. A display has an entry from its first
 // DXGI failure (level 0) until a DXGI run that lasts `DXGI_RETRY_RESET_AFTER`.
 #[cfg(windows)]
@@ -170,6 +182,245 @@ fn dxgi_retry_level() -> &'static Mutex<HashMap<String, usize>> {
 fn dxgi_vram_tried() -> &'static Mutex<HashSet<String>> {
     static TRIED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
     TRIED.get_or_init(Default::default)
+}
+
+// b26: how long the input stays unscaled after an in-place mode change before "rfi_restore"
+// restarts; a fullscreen game sets several modes within about a second.
+#[cfg_attr(not(all(windows, feature = "vram")), allow(dead_code))]
+const RFI_RESTORE_SETTLE: Duration = Duration::from_secs(2);
+
+/// b26: an encoder opened for a scaled input has no RFI (FFmpeg blit). An in-place mode change
+/// that makes the input unscaled keeps it; the capture loop restarts once the unscaled state has
+/// held `RFI_RESTORE_SETTLE`, so the encoder is chosen again. Once per scaled -> unscaled change.
+#[cfg_attr(not(all(windows, feature = "vram")), allow(dead_code))]
+struct RfiRestore {
+    scaled: bool,
+    unscaled_at: Option<Instant>,
+}
+
+#[cfg_attr(not(all(windows, feature = "vram")), allow(dead_code))]
+impl RfiRestore {
+    fn new(scaled: bool) -> Self {
+        Self {
+            scaled,
+            unscaled_at: None,
+        }
+    }
+
+    /// The input is `scaled` now. True while it has been unscaled for `RFI_RESTORE_SETTLE` after
+    /// being scaled, until `done`.
+    fn settled(&mut self, scaled: bool, now: Instant) -> bool {
+        if scaled {
+            self.scaled = true;
+            self.unscaled_at = None;
+            return false;
+        }
+        if std::mem::take(&mut self.scaled) {
+            self.unscaled_at = Some(now);
+        }
+        matches!(self.unscaled_at, Some(at) if now.saturating_duration_since(at) >= RFI_RESTORE_SETTLE)
+    }
+
+    /// Looked at: nothing more until the input is scaled and unscaled again.
+    fn done(&mut self) {
+        self.unscaled_at = None;
+    }
+
+    /// b26: not decided now (no internet viewer or lane yet, GDI): look again after another
+    /// `RFI_RESTORE_SETTLE` while the input stays unscaled.
+    fn retry(&mut self, now: Instant) {
+        self.unscaled_at = Some(now);
+    }
+}
+
+/// b30 `l` (B30-SPEC 1.3): the live resolution ladder's lower rung. The upper rung is the size
+/// the stream would have without it.
+pub(super) const LADDER_LOW: (i32, i32) = (1280, 720);
+/// Down when the applied bitrate stays at or under this for `LADDER_DOWN_AFTER`.
+const LADDER_DOWN_KBPS: u32 = 3000;
+const LADDER_DOWN_AFTER: Duration = Duration::from_secs(10);
+/// Up when it stays at or above this for `LADDER_UP_AFTER`.
+const LADDER_UP_KBPS: u32 = 4500;
+const LADDER_UP_AFTER: Duration = Duration::from_secs(30);
+/// At least this long on a rung (a switch the flag or a LAN viewer forces up excepted).
+const LADDER_DWELL: Duration = Duration::from_secs(30);
+/// The 4th switch within 5 minutes locks the lower rung for the session: a down that is the 4th
+/// locks after it, an up that would be the 4th is not made and locks.
+const LADDER_LOCK_SWITCHES: usize = 4;
+const LADDER_LOCK_WINDOW: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LadderStep {
+    Down,
+    Up,
+}
+
+/// b30 `l`: one display's live ladder, kept across its capture loop's restarts (each switch is
+/// one restart: the new encoder's first frame is the switch's one key frame).
+#[derive(Debug, Default, Clone)]
+pub(super) struct LiveLadder {
+    /// On the lower rung (what the next encoder opens at).
+    low: bool,
+    below_since: Option<Instant>,
+    above_since: Option<Instant>,
+    last_switch: Option<Instant>,
+    switches: std::collections::VecDeque<Instant>,
+    locked: bool,
+    /// The connections the session started with; a set with none of them is a new session.
+    conns: Vec<i32>,
+    /// The last tick found the ladder eligible (`ladder_limit` applies the rung only then).
+    eligible: bool,
+}
+
+impl LiveLadder {
+    pub(super) fn low(&self) -> bool {
+        self.low
+    }
+
+    pub(super) fn locked(&self) -> bool {
+        self.locked
+    }
+
+    fn switch(&mut self, now: Instant, low: bool) {
+        self.low = low;
+        self.last_switch = Some(now);
+        self.switches.push_back(now);
+        self.below_since = None;
+        self.above_since = None;
+    }
+
+    /// Once a second: the viewers `conns`, the applied bitrate (configured kbps), and whether
+    /// the ladder may run (`eligible`: every viewer internet with `l`, a scalable encoder).
+    /// Some(step) when the encoder has to reopen at the other rung.
+    pub(super) fn tick(
+        &mut self,
+        now: Instant,
+        conns: &[i32],
+        kbps: u32,
+        eligible: bool,
+    ) -> Option<LadderStep> {
+        if !conns.is_empty() && !conns.iter().any(|c| self.conns.contains(c)) {
+            // A new session: its own switch count and lock (the rung is the encoder's; a
+            // lower rung the new session is not eligible for goes up below).
+            *self = Self {
+                low: self.low,
+                conns: conns.to_vec(),
+                ..Default::default()
+            };
+        } else {
+            // The same session (a reconnect of one of its peers keeps the count and lock).
+            for c in conns {
+                if !self.conns.contains(c) {
+                    self.conns.push(*c);
+                }
+            }
+        }
+        self.eligible = eligible;
+        while self
+            .switches
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > LADDER_LOCK_WINDOW)
+        {
+            self.switches.pop_front();
+        }
+        if !eligible {
+            self.below_since = None;
+            self.above_since = None;
+            if self.low {
+                // LAN viewer, flag off, no scalable encoder: back to the full size at once
+                // (counted toward the lock; once locked the ladder stays at full size).
+                self.switch(now, false);
+                if self.switches.len() >= LADDER_LOCK_SWITCHES {
+                    self.locked = true;
+                }
+                return Some(LadderStep::Up);
+            }
+            return None;
+        }
+        let dwell = self
+            .last_switch
+            .map_or(true, |t| now.saturating_duration_since(t) >= LADDER_DWELL);
+        if !self.low {
+            self.above_since = None;
+            // Locked: no more switches this session (a forced Up may have left it here).
+            if self.locked || kbps > LADDER_DOWN_KBPS {
+                self.below_since = None;
+                return None;
+            }
+            let since = *self.below_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= LADDER_DOWN_AFTER && dwell {
+                self.switch(now, true);
+                if self.switches.len() >= LADDER_LOCK_SWITCHES {
+                    self.locked = true;
+                }
+                return Some(LadderStep::Down);
+            }
+            return None;
+        }
+        self.below_since = None;
+        if self.locked || kbps < LADDER_UP_KBPS {
+            self.above_since = None;
+            return None;
+        }
+        let since = *self.above_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= LADDER_UP_AFTER && dwell {
+            if self.switches.len() + 1 >= LADDER_LOCK_SWITCHES {
+                self.locked = true;
+                self.above_since = None;
+                return None;
+            }
+            self.switch(now, false);
+            return Some(LadderStep::Up);
+        }
+        None
+    }
+}
+
+lazy_static::lazy_static! {
+    // b30 `l`: display index -> its live ladder.
+    static ref LIVE_LADDERS: Mutex<HashMap<usize, LiveLadder>> = Default::default();
+}
+
+/// b30 `l`: the size limit the ladder puts on display `display`'s next encoder, if any.
+#[cfg_attr(not(all(windows, feature = "vram")), allow(dead_code))]
+fn ladder_limit(display: usize) -> Option<(i32, i32)> {
+    LIVE_LADDERS
+        .lock()
+        .ok()?
+        .get(&display)
+        .filter(|l| l.low() && l.eligible)
+        .map(|_| LADDER_LOW)
+}
+
+/// b30 `l` (review): the capture loop of `display` ended with its last viewer; the next session
+/// starts at full size with its own count and lock (nothing carries over to a LAN or flags-off
+/// session).
+#[cfg_attr(not(all(windows, feature = "vram")), allow(dead_code))]
+fn ladder_forget(display: usize) {
+    if let Ok(mut m) = LIVE_LADDERS.lock() {
+        m.remove(&display);
+    }
+}
+
+/// b30 `l`: one second of display `display`'s ladder; Some(step) restarts its capture loop.
+#[cfg_attr(not(all(windows, feature = "vram")), allow(dead_code))]
+fn ladder_tick(
+    display: usize,
+    now: Instant,
+    conns: &[i32],
+    kbps: u32,
+    eligible: bool,
+) -> Option<(LadderStep, bool)> {
+    let mut m = LIVE_LADDERS.lock().ok()?;
+    if !eligible && !m.get(&display).is_some_and(|l| l.low()) {
+        // Nothing to undo: no state for displays the ladder never ran on.
+        if let Some(l) = m.get_mut(&display) {
+            l.tick(now, conns, kbps, false);
+        }
+        return None;
+    }
+    let l = m.entry(display).or_default();
+    l.tick(now, conns, kbps, eligible).map(|s| (s, l.locked()))
 }
 
 #[cfg(windows)]
@@ -539,6 +790,10 @@ pub(super) struct CapturerInfo {
     pub privacy_mode_id: i32,
     pub _capturer_privacy_mode_id: i32,
     pub capturer: Box<dyn TraitCapturer>,
+    /// b25: the platform's device name of the captured display (`\\.\DISPLAY12` on Windows; empty for a
+    /// camera). Not the service name ("monitor0"), which stays with the index while the display
+    /// behind it changes (a sleeping monitor replaced by our virtual display).
+    pub device_name: String,
 }
 
 impl Deref for CapturerInfo {
@@ -646,6 +901,7 @@ fn get_capturer_monitor(
         privacy_mode_id,
         _capturer_privacy_mode_id: capturer_privacy_mode_id,
         capturer,
+        device_name: name,
     })
 }
 
@@ -687,6 +943,7 @@ fn get_capturer_camera(current: usize) -> ResultType<CapturerInfo> {
         privacy_mode_id,
         _capturer_privacy_mode_id: privacy_mode_id,
         capturer,
+        device_name: String::new(),
     });
 }
 fn get_capturer(
@@ -702,6 +959,9 @@ fn get_capturer(
 
 fn run(vs: VideoService) -> ResultType<()> {
     let mut _raii = Raii::new(vs.idx, vs.sp.name());
+    // b25h: 1 ms timer while this capture loop runs (DXGI waits, sleeps, refresh deadlines).
+    #[cfg(windows)]
+    let _timer_resolution = crate::platform::windows::timer_resolution_1ms();
     // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
     //
     // ensure_inited() is needed because clear() may be called.
@@ -768,10 +1028,11 @@ fn run(vs: VideoService) -> ResultType<()> {
             .lock()
             .unwrap()
             .contains_key(sp.name().as_str())
-        && crate::platform::windows::present_monitor_count() == 0;
+        && no_real_monitor(&c.device_name);
     #[cfg(windows)]
     if started_headless {
         log::info!("no monitor attached and dxgi failed before, start on gdi");
+        super::display_service::set_dxgi_blank(&c.device_name, true);
         c.set_gdi();
         #[cfg(feature = "vram")]
         VRamEncoder::set_fallback_gdi(sp.name(), true);
@@ -787,9 +1048,10 @@ fn run(vs: VideoService) -> ResultType<()> {
     // opens with, and the join/leave generation they were read at. Checked again once the
     // encoder is open (a viewer joining or leaving meanwhile leaves them unsure) and in the loop.
     let wan_generation_before = scrap::codec::wan_generation();
-    let wan_encoder_settings = (
+    let mut wan_encoder_settings = (
         scrap::codec::nvenc_nominal_fps(),
         scrap::codec::nvenc_vbv_frames(),
+        scrap::codec::nv_vbv_frames(),
     );
     if scrap::codec::wan_encoder_profile() {
         log::info!(
@@ -806,6 +1068,13 @@ fn run(vs: VideoService) -> ResultType<()> {
     );
     let client_record = video_qos.record();
     drop(video_qos);
+    // Host stream resolution: the viewers' sizes this encoder opens for (see the loop).
+    let mut stream_gen_seen = super::stream_size::viewer_gen();
+    let mut stream = super::stream_size::Decision::new(
+        display_idx,
+        &sp.subscriber_ids(),
+        (c.width, c.height),
+    );
     let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
         &c,
         sp.name(),
@@ -815,6 +1084,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         last_portable_service_running,
         vs.source,
         display_idx,
+        &mut stream,
     ) {
         Ok(result) => result,
         Err(err) => {
@@ -835,6 +1105,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 last_portable_service_running,
                 vs.source,
                 display_idx,
+                &mut stream,
             )?
         }
     };
@@ -850,6 +1121,36 @@ fn run(vs: VideoService) -> ResultType<()> {
         .then(crate::platform::windows::mmcss_capture);
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
+    let encoder_size = stream_encoder_size(&encoder_cfg, &c);
+    super::stream_size::on_encoder_open(
+        vs.source,
+        display_idx,
+        &stream,
+        encoder_size,
+        encoder.scales_input_texture(),
+    );
+    stream.log();
+    // The viewers learn the stream size before its first frame (a texture renderer drops frames
+    // of another size).
+    #[cfg(all(windows, feature = "vram"))]
+    if vs.source.is_monitor() {
+        if let Some(display) = super::stream_size::switch_display_due(display_idx) {
+            if let Some(msg_out) =
+                make_display_changed_msg(display_idx, Some(display.clone()), VideoSource::Monitor)
+            {
+                let msg_out = Arc::new(msg_out);
+                sp.send_shared(msg_out.clone());
+                sp.snapshot(move |sps| {
+                    sps.send_shared(msg_out.clone());
+                    Ok(())
+                })?;
+                super::stream_size::note_switch_display(VideoSource::Monitor, display_idx, &display);
+                log::info!("LATENCY stream_size display={display_idx} switch_display sent at start");
+            }
+        }
+    }
+    #[cfg(all(windows, feature = "vram"))]
+    let mut redup_budget = super::stream_size::RedupBudget::default();
     #[cfg(target_os = "android")]
     if vs.source.is_monitor() {
         if let Err(e) = check_change_scale(encoder.is_hardware()) {
@@ -861,6 +1162,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         let mut qos = VIDEO_QOS.lock().unwrap();
         qos.store_bitrate_at(encoder.bitrate(), quality);
         qos.set_bitrate_curve(bitrate_curve(&encoder_cfg));
+        qos.set_kbps_encoder(encoder.takes_kbps());
     }
     VIDEO_QOS
         .lock()
@@ -874,6 +1176,9 @@ fn run(vs: VideoService) -> ResultType<()> {
     // The new encoder's first frame is a key frame.
     if sp.is_option_true(OPTION_LANE_KEY) {
         sp.set_option_bool(OPTION_LANE_KEY, false);
+    }
+    if sp.is_option_true(OPTION_LANE_WAVE) {
+        sp.set_option_bool(OPTION_LANE_WAVE, false);
     }
     #[cfg(windows)]
     let key_tag = encoder_tag(&encoder_cfg, codec_format);
@@ -889,6 +1194,22 @@ fn run(vs: VideoService) -> ResultType<()> {
         crate::udp_video::rfi::reset_display(display_idx);
     }
     let mut rfi = RfiPending::default();
+    // b23 GDR: waves this loop started (4 in 5 s escalate to an IDR).
+    #[cfg(windows)]
+    let mut wave_budget = crate::udp_video::gdr::WaveBudget::default();
+    // b30 `l`: when the live ladder last looked.
+    #[cfg(all(windows, feature = "vram"))]
+    let mut live_ladder_at = Instant::now();
+    // b23: the resolution ladder, shadow (stream-ladder), monitors only.
+    let mut ladder = if vs.source.is_monitor() {
+        super::video_qos::ladder::Ladder::new(
+            display_idx,
+            encoder_size.0.max(0) as u32,
+            encoder_size.1.max(0) as u32,
+        )
+    } else {
+        None
+    };
 
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
@@ -916,6 +1237,9 @@ fn run(vs: VideoService) -> ResultType<()> {
     // Set when the first DXGI image of this run cleared the display's GDI mark (see the loop).
     #[cfg(all(windows, feature = "vram"))]
     let mut dxgi_vram_restore = false;
+    // b26: reopen with RFI once an in-place mode change leaves the input unscaled.
+    #[cfg(all(windows, feature = "vram"))]
+    let mut rfi_restore = RfiRestore::new(encoder_size != (c.width as i32, c.height as i32));
     #[cfg(windows)]
     start_uac_elevation_check();
 
@@ -927,13 +1251,21 @@ fn run(vs: VideoService) -> ResultType<()> {
     let repeat_encode_max = 10;
     let mut encode_fail_counter = 0;
     let mut first_frame = true;
-    let capture_width = c.width;
-    let capture_height = c.height;
+    // The encoder's size (the recorder and kept frames); below the display's with stream scaling.
+    let capture_width = encoder_size.0 as usize;
+    let capture_height = encoder_size.1 as usize;
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
     let mut latency_stats =
         super::latency_stats::LatencyStats::new(vs.source, display_idx, encoder.bitrate());
     #[cfg(windows)]
     latency_stats.set_gpu_priority(gpu_priority.label());
+    latency_stats.set_stream(
+        stream.cap_label(),
+        encoder_size,
+        encoder_size != (c.width as i32, c.height as i32),
+    );
+    // Per-frame records (udp-video-frame-log) count from this loop's pts origin.
+    latency_stats.set_frame_origin(start);
     // M13: refreshes served by a forced key frame (enable-refresh-keyframe, read per refresh).
     #[cfg(windows)]
     let mut key_refresh = super::key_refresh::KeyRefresh::default();
@@ -1001,19 +1333,85 @@ fn run(vs: VideoService) -> ResultType<()> {
                 bail_switch!("nv_rfi");
             }
             if vs.source.is_monitor() {
-                if let Some(from_pts) = crate::udp_video::rfi::take_request(display_idx) {
+                if let Some((from_pts, gdr_ok, lanes)) =
+                    crate::udp_video::rfi::take_request_lanes(display_idx)
+                {
                     match encoder.invalidate_refs(from_pts) {
                         scrap::codec::Rfi::Done => {
                             rfi.on_invalidated(from_pts);
                             latency_stats.on_rfi(true);
+                            // b24: the lanes count repairs and fallbacks for their stop rule.
+                            crate::udp_video::rfi::report(&lanes, true);
+                        }
+                        // b23 GDR: too late for RFI, and every lane asking takes a wave.
+                        scrap::codec::Rfi::TooLate
+                            if gdr_ok
+                                && start_wave(
+                                    &mut encoder,
+                                    &mut wave_budget,
+                                    display_idx,
+                                    "rfi_late",
+                                ) =>
+                        {
+                            latency_stats.on_rfi(false);
                         }
                         r => {
                             log::debug!("rfi from pts {from_pts}: {r:?}, key frame instead");
                             latency_stats.on_rfi(false);
+                            crate::udp_video::rfi::report(&lanes, false);
                             sp.set_option_bool(OPTION_LANE_KEY, true);
                         }
                     }
                 }
+            }
+        }
+        if sp.is_option_true(OPTION_LANE_WAVE) {
+            sp.set_option_bool(OPTION_LANE_WAVE, false);
+            #[cfg(windows)]
+            let started = vs.source.is_monitor()
+                && start_wave(&mut encoder, &mut wave_budget, display_idx, "lane_key");
+            #[cfg(not(windows))]
+            let started = false;
+            if !started {
+                sp.set_option_bool(OPTION_LANE_KEY, true);
+            }
+        }
+        if let Some(l) = ladder.as_mut().filter(|l| l.due()) {
+            let fps = (1.0 / spf.as_secs_f64().max(0.001)).round() as u32;
+            l.tick(
+                display_idx,
+                latency_stats.kbps_cfg().unwrap_or(encoder.bitrate()),
+                fps,
+                latency_stats.take_qp_p50(),
+                Config::get_option(base::config::keys::OPTION_ENABLE_LATENCY_LOG) == "Y",
+            );
+        }
+        // b30 `l`: the live ladder, once a second: monitors with a texture encoder that scales
+        // its input, every viewer on the internet with the flag. A switch reopens the encoder.
+        #[cfg(all(windows, feature = "vram"))]
+        if vs.source.is_monitor() && live_ladder_at.elapsed() >= Duration::from_secs(1) {
+            live_ladder_at = Instant::now();
+            let conns = sp.subscriber_ids();
+            let scalable = matches!(&encoder_cfg, EncoderCfg::VRAM(v) if VRamEncoder::scales_input(&v.feature))
+                && !c.is_gdi()
+                && !last_portable_service_running
+                && c._capturer_privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID;
+            let eligible = scalable
+                && VIDEO_QOS.lock().unwrap().all_wan_flag(&conns, |id| {
+                    super::video_qos::fast::abr_flags(id).ladder
+                });
+            let kbps = latency_stats.kbps_cfg().unwrap_or(encoder.bitrate());
+            if let Some((step, locked)) =
+                ladder_tick(display_idx, Instant::now(), &conns, kbps, eligible)
+            {
+                log::info!(
+                    "LATENCY ladder display={display_idx} switch={step:?} kbps_cfg={kbps} eligible={} locked={} out={}x{}",
+                    eligible as u8,
+                    locked as u8,
+                    encoder_size.0,
+                    encoder_size.1
+                );
+                bail_switch!("ladder");
             }
         }
         if sp.is_option_true(OPTION_LANE_KEY) {
@@ -1030,7 +1428,10 @@ fn run(vs: VideoService) -> ResultType<()> {
             #[cfg(windows)]
             if keyframe {
                 let now = Instant::now();
-                match key_refresh.on_lane_key(now) {
+                // b30 `u`: the first repair of a loss episode skips the minimum key interval.
+                let first = vs.source.is_monitor()
+                    && super::key_refresh::take_episode_skip(display_idx, now);
+                match key_refresh.on_lane_key_first(now, first) {
                     super::key_refresh::LaneKey::Wait => {}
                     super::key_refresh::LaneKey::Merged => {
                         sp.set_option_bool(OPTION_LANE_KEY, false);
@@ -1070,6 +1471,16 @@ fn run(vs: VideoService) -> ResultType<()> {
                 // Cleared here: the encoder keeps running, so run() does not start over.
                 sp.set_option_bool(OPTION_REFRESH, false);
                 if vs.source.is_monitor() {
+                    #[cfg(feature = "vram")]
+                    mode_change_if_display_changed(
+                        &mut c,
+                        &encoder,
+                        display_idx,
+                        &mut redup_budget,
+                        &dxgi_recovery_state,
+                        &mut latency_stats,
+                        true,
+                    )?;
                     // A real display change still restarts capture.
                     try_broadcast_display_changed(&sp, display_idx, &c, true)?;
                 }
@@ -1167,8 +1578,32 @@ fn run(vs: VideoService) -> ResultType<()> {
             let settings = (
                 scrap::codec::nvenc_nominal_fps(),
                 scrap::codec::nvenc_vbv_frames(),
+                scrap::codec::nv_vbv_frames(),
             );
-            if wan_settings_unsure || settings != wan_encoder_settings {
+            // b23: the NV SDK driver takes the profile's frame rate and VBV by reconfiguring; an
+            // encoder that is not it ignores the NV-only VBV.
+            let changed = wan_settings_unsure || settings != wan_encoder_settings;
+            if changed && encoder.reconfigure_wan() {
+                wan_encoder_settings = settings;
+                #[cfg(windows)]
+                {
+                    virtual_fps = encoder.virtual_fps().then(|| {
+                        super::virtual_fps::VirtualFps::new(
+                            Config::get_option(
+                                base::config::keys::OPTION_NVENC_FPS_FROM_SEND_RATE,
+                            ) == "Y",
+                        )
+                    });
+                    static_refine = super::key_refresh::StaticRefine::new(encoder.small_vbv());
+                }
+                log::info!(
+                    "wan encoder profile: {} internet viewer(s), reconfigured without a restart (nominal fps/vbv frames/nv vbv frames {settings:?})",
+                    scrap::codec::wan_viewers()
+                );
+            } else if changed
+                && (wan_settings_unsure
+                    || (settings.0, settings.1) != (wan_encoder_settings.0, wan_encoder_settings.1))
+            {
                 log::info!(
                     "switch due to wan encoder profile changed{}: {} internet viewer(s), nominal fps/vbv frames {wan_encoder_settings:?} -> {settings:?}",
                     if wan_settings_unsure { " while the encoder opened" } else { "" },
@@ -1177,6 +1612,21 @@ fn run(vs: VideoService) -> ResultType<()> {
                 bail_switch!("wan_profile");
             }
             wan_settings_unsure = false;
+        }
+        // A viewer's reported size or native request changed: restart when this encoder's size
+        // no longer follows from them (a viewer leaving keeps the size).
+        let stream_gen_now = super::stream_size::viewer_gen();
+        if stream_gen_now != stream_gen_seen {
+            stream_gen_seen = stream_gen_now;
+            if super::stream_size::size_outdated(
+                vs.source,
+                display_idx,
+                &sp.subscriber_ids(),
+                (c.width as i32, c.height as i32),
+            ) {
+                log::info!("switch due to stream size changed");
+                bail_switch!("stream_size");
+            }
         }
         #[cfg(windows)]
         if let Some(at) = gdi_fallback_at {
@@ -1194,12 +1644,17 @@ fn run(vs: VideoService) -> ResultType<()> {
                     .map_or(true, |checked| checked.elapsed() >= DXGI_HEADLESS_RECHECK)
             {
                 dxgi_headless_checked = Some(Instant::now());
-                let headless = crate::platform::windows::present_monitor_count() == 0;
+                let headless = no_real_monitor(&c.device_name);
                 monitor_confirmed = !headless && !dxgi_headless;
                 if headless != dxgi_headless {
                     dxgi_headless = headless;
                     if headless {
                         log::info!("no monitor attached: staying on gdi, dxgi is not retried until one appears");
+                        // b25: any way onto GDI (a capturer GDI from creation, a DXGI error)
+                        // reaches this look within DXGI_RETRY_BACKOFF[0].
+                        if vs.source.is_monitor() {
+                            super::display_service::set_dxgi_blank(&c.device_name, true);
+                        }
                     } else {
                         log::info!("a monitor is attached again, dxgi is retried at the next look");
                     }
@@ -1218,8 +1673,11 @@ fn run(vs: VideoService) -> ResultType<()> {
         } else if !dxgi_retry_reset && !c.is_gdi() && start.elapsed() >= DXGI_RETRY_RESET_AFTER {
             dxgi_retry_reset = true;
             dxgi_retry_level().lock().unwrap().remove(sp.name().as_str());
+            if vs.source.is_monitor() {
+                super::display_service::set_dxgi_blank(&c.device_name, false);
+            }
             #[cfg(feature = "vram")]
-            dxgi_vram_tried().lock().unwrap().remove(sp.name().as_str());
+            dxgi_vram_tried().lock().unwrap().remove(c.device_name.as_str());
         }
         // After a GDI spell (headless start, failed DXGI try) the mark that keeps every display
         // off the texture encoder was still set when this run's encoder was created. The first
@@ -1234,11 +1692,62 @@ fn run(vs: VideoService) -> ResultType<()> {
             if !c.is_gdi() && !encoder.input_texture() {
                 Encoder::update(scrap::codec::EncodingUpdate::Check);
                 if VRamEncoder::try_get(&c.device(), Encoder::negotiated_codec()).is_some()
-                    && dxgi_vram_tried().lock().unwrap().insert(sp.name())
+                    && dxgi_vram_tried().lock().unwrap().insert(c.device_name.clone())
                 {
                     log::info!("dxgi delivers again, restart for the texture encoder");
                     bail_switch!("dxgi_vram");
                 }
+            }
+        }
+        // b26: the encoder was opened for a scaled input without RFI and the input is unscaled
+        // now: restart when a fresh choice would be unscaled with RFI. Internet viewers only.
+        // b27: off unless the 'r' WAN flag is on (b26 restarts cost 215-226 ms freezes and the
+        // restored RFI never repaired a loss: rfi_ok 0 of 7).
+        #[cfg(all(windows, feature = "vram"))]
+        let rfi_settled = rfi_restore.settled(
+            encoder_size != (c.width as i32, c.height as i32),
+            Instant::now(),
+        );
+        #[cfg(all(windows, feature = "vram"))]
+        if rfi_settled && !crate::udp_video::host::wan_flags().rfi_restore {
+            // b27 review: flag off: consume the arming, so a later flip to an 'r' profile does
+            // not restart for a mode change minutes old.
+            rfi_restore.done();
+        } else if rfi_settled {
+            let mut decided = false;
+            if let EncoderCfg::VRAM(v) = &encoder_cfg {
+                let wan = scrap::codec::wan_viewers();
+                if wan > 0 && !c.is_gdi() && VRamEncoder::rfi_restorable(v) {
+                    decided = true;
+                    let mut fresh = super::stream_size::Decision::new(
+                        display_idx,
+                        &sp.subscriber_ids(),
+                        (c.width, c.height),
+                    );
+                    fresh.vram(VRamEncoder::scales_input(&v.feature), true, true);
+                    let restart = !fresh.scaled();
+                    log::info!(
+                        "LATENCY rfi_restore display={} host={}x{} out={}x{} fresh_out={}x{} wan={} restart={}",
+                        display_idx,
+                        c.width,
+                        c.height,
+                        encoder_size.0,
+                        encoder_size.1,
+                        fresh.out.0,
+                        fresh.out.1,
+                        wan,
+                        restart as u8
+                    );
+                    if restart {
+                        rfi_restore.done();
+                        bail_switch!("rfi_restore");
+                    }
+                }
+            }
+            if decided {
+                rfi_restore.done();
+            } else {
+                rfi_restore.retry(Instant::now());
             }
         }
         #[cfg(all(windows, feature = "vram"))]
@@ -1261,6 +1770,16 @@ fn run(vs: VideoService) -> ResultType<()> {
         let now = time::Instant::now();
         if vs.source.is_monitor() && last_check_displays.elapsed().as_millis() > 1000 {
             last_check_displays = now;
+            #[cfg(all(windows, feature = "vram"))]
+            mode_change_if_display_changed(
+                &mut c,
+                &encoder,
+                display_idx,
+                &mut redup_budget,
+                &dxgi_recovery_state,
+                &mut latency_stats,
+                false,
+            )?;
             // This check may be redundant, but it is better to be safe.
             // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
             try_broadcast_display_changed(&sp, display_idx, &c, false)?;
@@ -1373,11 +1892,20 @@ fn run(vs: VideoService) -> ResultType<()> {
                     let age = c.last_present_age();
                     #[cfg(not(windows))]
                     let age = None;
+                    let encode = grab_done.elapsed();
                     latency_stats.on_frame(
                         grab_done.saturating_duration_since(grab_begin),
-                        grab_done.elapsed(),
+                        encode,
                         !send_conn_ids.is_empty(),
                         age,
+                    );
+                    latency_stats.on_frame_record(
+                        ms,
+                        grab_done,
+                        age,
+                        encode,
+                        _encoded.map(|e| (e.bytes, e.key)),
+                        !send_conn_ids.is_empty(),
                     );
                     frame_controller.set_send(now, send_conn_ids);
                     send_counter += 1;
@@ -1425,6 +1953,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 dxgi_retry_level().lock().unwrap().entry(sp.name()).or_insert(0);
                             }
                             log::info!("No image for {:?}, fall back to gdi", start.elapsed());
+                            if vs.source.is_monitor() && no_real_monitor(&c.device_name) {
+                                super::display_service::set_dxgi_blank(&c.device_name, true);
+                            }
                         } else {
                             try_gdi += 1;
                         }
@@ -1569,6 +2100,22 @@ fn run(vs: VideoService) -> ResultType<()> {
                 }
             }
             Err(err) => {
+                // A display mode change that keeps the stream size: the capturer duplicates the
+                // output again and the encoder keeps running.
+                #[cfg(all(windows, feature = "vram"))]
+                if vs.source.is_monitor() && !c.is_gdi() && err.kind() == ConnectionReset {
+                    let mode_change = handle_mode_change(
+                        &mut c,
+                        &encoder,
+                        display_idx,
+                        &mut redup_budget,
+                        &dxgi_recovery_state,
+                        &mut latency_stats,
+                    )?;
+                    if mode_change == ModeChange::InPlace {
+                        continue;
+                    }
+                }
                 #[cfg(windows)]
                 // The display-change check can restart capture before error handling below.
                 let recovery_attempt = if !c.is_gdi() && err.kind() == ConnectionReset {
@@ -1603,6 +2150,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                         dxgi_retry_level().lock().unwrap().entry(sp.name()).or_insert(0);
                     }
                     log::info!("dxgi error, fall back to gdi: {:?}", err);
+                    if vs.source.is_monitor() && no_real_monitor(&c.device_name) {
+                        super::display_service::set_dxgi_blank(&c.device_name, true);
+                    }
                     continue;
                 }
                 return Err(err.into());
@@ -1717,6 +2267,16 @@ fn run(vs: VideoService) -> ResultType<()> {
         latency_stats.tick(spf, deadline_pacing);
     }
 
+    // b25: the service stops capturing this display (unsubscribed or stopped; a restart leaves
+    // through bail_switch! instead). Its GDI mark would otherwise keep every other display, the
+    // virtual display a connection moved to included, off the texture encoder.
+    #[cfg(all(windows, feature = "vram"))]
+    if vs.source.is_monitor() {
+        VRamEncoder::set_fallback_gdi(sp.name(), false);
+        // b30 `l`: the ladder's rung and lock end with the session (a switch leaves through
+        // bail_switch! and keeps them).
+        ladder_forget(display_idx);
+    }
     Ok(())
 }
 
@@ -1768,6 +2328,7 @@ fn setup_encoder(
     last_portable_service_running: bool,
     source: VideoSource,
     display_idx: usize,
+    stream: &mut super::stream_size::Decision,
 ) -> ResultType<(
     Encoder,
     EncoderCfg,
@@ -1782,6 +2343,8 @@ fn setup_encoder(
         client_record || record_incoming,
         last_portable_service_running,
         source,
+        display_idx,
+        stream,
     );
     Encoder::set_fallback(&encoder_cfg);
     let codec_format = Encoder::negotiated_codec();
@@ -1833,7 +2396,10 @@ fn get_encoder_config(
     record: bool,
     _portable_service: bool,
     _source: VideoSource,
+    _display_idx: usize,
+    stream: &mut super::stream_size::Decision,
 ) -> EncoderCfg {
+    stream.reset();
     #[cfg(all(windows, feature = "vram"))]
     if _portable_service || c.is_gdi() || _source == VideoSource::Camera {
         log::info!("gdi:{}, portable:{}", c.is_gdi(), _portable_service);
@@ -1848,13 +2414,47 @@ fn get_encoder_config(
         CodecFormat::H264 | CodecFormat::H265 => {
             #[cfg(feature = "vram")]
             if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
+                // Host stream resolution: only the in-process DXGI capturer of a monitor.
+                #[cfg(windows)]
+                let dxgi = !c.is_gdi()
+                    && !_portable_service
+                    && _source.is_monitor()
+                    && c._capturer_privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID;
+                #[cfg(not(windows))]
+                let dxgi = false;
+                stream.vram(
+                    VRamEncoder::scales_input(&feature),
+                    dxgi,
+                    VRamEncoder::rfi_would_open(&feature),
+                );
+                // b30 `l`: the live ladder's lower rung, on an encoder that scales its input
+                // (a scaled input opens without RFI).
+                #[cfg(windows)]
+                if dxgi && VRamEncoder::scales_input(&feature) {
+                    if let Some(limit) = ladder_limit(_display_idx) {
+                        let out = super::stream_size::fit(stream.out, Some(limit));
+                        if out != stream.out {
+                            log::info!(
+                                "LATENCY ladder display={} live rung {}x{} -> {}x{}",
+                                _display_idx,
+                                stream.out.0,
+                                stream.out.1,
+                                out.0,
+                                out.1
+                            );
+                            stream.out = out;
+                            stream.scale_capable = true;
+                        }
+                    }
+                }
                 return EncoderCfg::VRAM(VRamEncoderConfig {
                     device: c.device(),
-                    width: c.width,
-                    height: c.height,
+                    width: stream.out.0 as _,
+                    height: stream.out.1 as _,
                     quality,
                     feature,
                     keyframe_interval,
+                    scaled: stream.scaled(),
                 });
             }
             #[cfg(feature = "hwcodec")]
@@ -1901,6 +2501,146 @@ fn get_encoder_config(
             keyframe_interval,
         }),
     }
+}
+
+// The size the encoder was opened at.
+fn stream_encoder_size(cfg: &EncoderCfg, c: &CapturerInfo) -> (i32, i32) {
+    match cfg {
+        #[cfg(feature = "vram")]
+        EncoderCfg::VRAM(v) => (v.width as i32, v.height as i32),
+        _ => (c.width as i32, c.height as i32),
+    }
+}
+
+#[cfg(all(windows, feature = "vram"))]
+#[derive(Debug, PartialEq, Eq)]
+enum ModeChange {
+    InPlace,
+    Restart,
+}
+
+/// Host stream resolution: after `ACCESS_LOST` (or a display change seen in the display list) on
+/// a scale-capable texture encoder, duplicates the output again on the same device. `InPlace`
+/// when the encoder keeps its size for the new mode: capture goes on with no restart, no
+/// `SwitchDisplay` and no key frame. `Restart`: today's path (display_changed). A failed
+/// re-duplication restarts capture as a DXGI recovery attempt.
+#[cfg(all(windows, feature = "vram"))]
+fn handle_mode_change(
+    c: &mut CapturerInfo,
+    encoder: &Encoder,
+    display_idx: usize,
+    budget: &mut super::stream_size::RedupBudget,
+    dxgi_recovery_state: &Mutex<DxgiRecoveryState>,
+    latency_stats: &mut super::latency_stats::LatencyStats,
+) -> ResultType<ModeChange> {
+    use std::io::ErrorKind::{Interrupted, PermissionDenied, Unsupported};
+    const RETRY_FOR: Duration = Duration::from_millis(300);
+    const RETRY_EVERY: Duration = Duration::from_millis(10);
+    let started = Instant::now();
+    if c.is_gdi()
+        || !encoder.input_texture()
+        || !encoder.scales_input_texture()
+        || !super::stream_size::is_scale_capable(VideoSource::Monitor, display_idx)
+    {
+        return Ok(ModeChange::Restart);
+    }
+    if !budget.take(started) {
+        log::info!("mode change: too many in-place re-duplications, restart capture");
+        return Ok(ModeChange::Restart);
+    }
+    let res = loop {
+        match c.capturer.reduplicate() {
+            Ok(r) => break Ok(r),
+            Err(e)
+                if matches!(e.kind(), Interrupted | PermissionDenied | ConnectionReset)
+                    && started.elapsed() < RETRY_FOR =>
+            {
+                std::thread::sleep(RETRY_EVERY);
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let (origin, width, height) = match res {
+        Ok(r) => r,
+        Err(e) if e.kind() == Unsupported => return Ok(ModeChange::Restart),
+        Err(e) => {
+            log::warn!(
+                "mode change: re-duplication failed after {:?}: {e:?}, restart capture",
+                started.elapsed()
+            );
+            if dxgi_recovery_state.lock().unwrap().next_attempt().is_some() {
+                bail_switch!("dxgi_access_lost");
+            }
+            // Recovery exhausted: the caller's ACCESS_LOST handling falls back to GDI as before
+            // (a restart here would retry DXGI forever, the budget being per capture loop).
+            return Ok(ModeChange::Restart);
+        }
+    };
+    let real = (width as i32, height as i32);
+    if !super::stream_size::in_place_possible(VideoSource::Monitor, display_idx, real) {
+        log::info!(
+            "mode change: display {display_idx} now {width}x{height} at {origin:?}, the stream size changes, restart"
+        );
+        return Ok(ModeChange::Restart);
+    }
+    c.origin = origin;
+    c.width = width;
+    c.height = height;
+    // The mouse mapping reads the real rectangle from the synced list: refresh it now.
+    crate::display_service::check_displays_changed().ok();
+    let encoder_size = (encoder.yuvfmt().w as i32, encoder.yuvfmt().h as i32);
+    latency_stats.on_redup(encoder_size != real);
+    log::info!(
+        "LATENCY switch source=monitor display={} reason=mode_change restarts=0 gap_ms={} host={}x{} out={}x{}",
+        display_idx,
+        started.elapsed().as_millis(),
+        width,
+        height,
+        encoder_size.0,
+        encoder_size.1
+    );
+    Ok(ModeChange::InPlace)
+}
+
+/// The synced display list shows this display at another mode than the capturer (the periodic
+/// check, or a refresh): try the in-place re-duplication first. On `Restart` the caller's
+/// `try_broadcast_display_changed` restarts as before.
+#[cfg(all(windows, feature = "vram"))]
+fn mode_change_if_display_changed(
+    c: &mut CapturerInfo,
+    encoder: &Encoder,
+    display_idx: usize,
+    budget: &mut super::stream_size::RedupBudget,
+    dxgi_recovery_state: &Mutex<DxgiRecoveryState>,
+    latency_stats: &mut super::latency_stats::LatencyStats,
+    refresh: bool,
+) -> ResultType<()> {
+    if c.is_gdi() || !super::stream_size::is_scale_capable(VideoSource::Monitor, display_idx) {
+        return Ok(());
+    }
+    if refresh {
+        crate::display_service::check_displays_changed().ok();
+    }
+    let Some(d) = check_display_changed(
+        c.ndisplay,
+        c.current,
+        (c.origin.0, c.origin.1, c.width, c.height),
+    ) else {
+        return Ok(());
+    };
+    // Only this display's mode or position; a display added or removed restarts as before.
+    if (d.x, d.y, d.width, d.height) == (c.origin.0, c.origin.1, c.width as i32, c.height as i32) {
+        return Ok(());
+    }
+    handle_mode_change(
+        c,
+        encoder,
+        display_idx,
+        budget,
+        dxgi_recovery_state,
+        latency_stats,
+    )?;
+    Ok(())
 }
 
 fn get_recorder(
@@ -2018,7 +2758,16 @@ fn handle_one_frame(
     let mut encoded = None;
     let first = *first_frame;
     *first_frame = false;
-    match encoder.encode_to_message(frame, ms) {
+    let result = encoder.encode_to_message(frame, ms);
+    if let Some(us) = encoder.take_hw_encode_us() {
+        latency_stats.on_hw_encode(us);
+    }
+    if result.is_ok() {
+        if let Some(qp) = encoder.last_qp() {
+            latency_stats.on_qp(qp);
+        }
+    }
+    match result {
         Ok(vf) => {
             *encode_fail_counter = 0;
             let recovery = rfi.take(encoder);
@@ -2079,6 +2828,35 @@ fn check_new_subscriber(sp: &GenericService) -> ResultType<()> {
         }
         Ok(())
     })
+}
+
+/// b23 GDR: asks the encoder for an intra-refresh wave instead of a key frame. False (the caller
+/// forces a key frame): no waves on this encoder, or `gdr::BUDGET_MAX` waves within
+/// `gdr::BUDGET_WINDOW` already.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn start_wave(
+    encoder: &mut Encoder,
+    budget: &mut crate::udp_video::gdr::WaveBudget,
+    display: usize,
+    reason: &str,
+) -> bool {
+    if !budget.take(Instant::now()) {
+        // Requests come at the rate of the viewers' losses.
+        hbb_common::throttled_log!(
+            Duration::from_secs(1),
+            info,
+            "GDR host display={display} gdr_budget: {} waves in {} s, key frame instead ({reason})",
+            crate::udp_video::gdr::BUDGET_MAX,
+            crate::udp_video::gdr::BUDGET_WINDOW.as_secs()
+        );
+        return false;
+    }
+    if !encoder.request_wave() {
+        budget.refund();
+        return false;
+    }
+    log::info!("GDR host display={display} gdr_start reason={reason}");
+    true
 }
 
 // Records and sends one encoded frame to the display's connections. `recovery`: the frame is
@@ -2226,10 +3004,11 @@ fn try_broadcast_display_changed(
     ) {
         log::info!("Display {} changed", display);
         if let Some(msg_out) =
-            make_display_changed_msg(display_idx, Some(display), VideoSource::Monitor)
+            make_display_changed_msg(display_idx, Some(display.clone()), VideoSource::Monitor)
         {
             let msg_out = Arc::new(msg_out);
             sp.send_shared(msg_out.clone());
+            super::stream_size::note_switch_display(VideoSource::Monitor, display_idx, &display);
             // switch display may occur before the first video frame, add snapshot to send to new subscribers
             sp.snapshot(move |sps| {
                 sps.send_shared(msg_out.clone());
@@ -2246,7 +3025,7 @@ pub fn make_display_changed_msg(
     opt_display: Option<DisplayInfo>,
     source: VideoSource,
 ) -> Option<Message> {
-    let display = match opt_display {
+    let mut display = match opt_display {
         Some(d) => d,
         None => match source {
             VideoSource::Monitor => display_service::get_display_info(display_idx)?,
@@ -2255,6 +3034,8 @@ pub fn make_display_changed_msg(
                 .clone(),
         },
     };
+    // The stream size; `display.name` (supported modes below) stays the real display's.
+    super::stream_size::rewrite_display(source, display_idx, &mut display);
     let mut misc = Misc::new();
     misc.set_switch_display(SwitchDisplay {
         display: display_idx as _,
@@ -2307,12 +3088,24 @@ fn check_qos(
     *spf = video_qos.spf();
     let fps_cap = video_qos.fps();
     let mut measured_fps = None;
+    // b30 `v`: whether an internet viewer has the virtual fps scale cap, once a second.
+    #[cfg_attr(not(windows), allow(unused_mut, unused_variables))]
+    let mut vfps_cap = None;
     // Fast mode (roadmap M16): a cut the encoder takes now, for its reaction time.
     let mut fast_cut = None;
     if *ratio != video_qos.ratio() {
         *ratio = video_qos.ratio();
         if encoder.support_changing_quality() {
-            allow_err!(encoder.set_quality(*ratio));
+            // b23: an encoder that takes kbps gets the stream curve's kbps for the ratio.
+            match super::video_qos::kbps_for(&video_qos, encoder, *ratio) {
+                Some(kbps) => {
+                    if let Some(r) = encoder.set_bitrate_kbps(kbps) {
+                        allow_err!(r);
+                    }
+                    latency_stats.on_kbps_cfg(kbps);
+                }
+                None => allow_err!(encoder.set_quality(*ratio)),
+            }
             video_qos.store_bitrate_at(encoder.bitrate(), *ratio);
             fast_cut = video_qos.take_fast_cut();
         } else {
@@ -2333,6 +3126,21 @@ fn check_qos(
         *second_instant = Instant::now();
         video_qos.update_display_data(&name, *send_counter);
         *send_counter = 0;
+        vfps_cap = Some(video_qos.any_wan_flag(|id| {
+            super::video_qos::fast::abr_flags(id).vfps_cap
+        }));
+        // b23: the curve's kbps can change at the same ratio (wan-max-kbps of an internet viewer
+        // joining or leaving): checked once a second. A value the encoder refused is not asked
+        // again every second (its error would repeat in the log).
+        if let Some(kbps) = super::video_qos::kbps_for(&video_qos, encoder, *ratio)
+            .filter(|k| *k != encoder.bitrate() && Some(*k) != latency_stats.kbps_cfg())
+        {
+            if let Some(r) = encoder.set_bitrate_kbps(kbps) {
+                allow_err!(r);
+            }
+            latency_stats.on_kbps_cfg(kbps);
+            video_qos.store_bitrate_at(encoder.bitrate(), *ratio);
+        }
     }
     drop(video_qos);
     if let Some((conn, onset, unlogged)) = fast_cut {
@@ -2349,6 +3157,14 @@ fn check_qos(
     // Virtual framerate, after the lock: the NVENC SDK driver reconfigures the encoder here.
     #[cfg(windows)]
     if let Some(vf) = virtual_fps.as_mut() {
+        if let Some(on) = vfps_cap {
+            if vf.set_scale_cap(on) {
+                log::info!(
+                    "virtual fps: {name} scale cap {}",
+                    if on { "1.2 (internet, v)" } else { "off" }
+                );
+            }
+        }
         if let Some(fps) = vf.next(fps_cap, measured_fps) {
             let first = vf.applied() == 0;
             if encoder.set_fps(fps) {
@@ -2376,7 +3192,7 @@ fn check_qos(
         }
     }
     #[cfg(not(windows))]
-    let _ = (fps_cap, measured_fps, latency_stats);
+    let _ = (fps_cap, measured_fps, latency_stats, vfps_cap);
     Ok(())
 }
 
@@ -2451,5 +3267,262 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
         .send((hbb_common::tokio::time::Instant::now(), Arc::new(msg_out)))
     {
         log::error!("Failed to send screenshot, {}", e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latency_rfi_restore_b26_once_after_unscaled_settles() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut r = RfiRestore::new(true);
+        assert!(!r.settled(true, t0));
+        // In-place mode change: the input is unscaled from t0 + 100 ms.
+        assert!(!r.settled(false, t0 + ms(100)));
+        assert!(!r.settled(false, t0 + ms(100) + RFI_RESTORE_SETTLE - ms(1)));
+        assert!(r.settled(false, t0 + ms(100) + RFI_RESTORE_SETTLE));
+        r.done();
+        assert!(!r.settled(false, t0 + ms(100) + RFI_RESTORE_SETTLE * 10));
+    }
+
+    /// b26 review: a check that could not decide (no internet lane yet) looks again later.
+    #[test]
+    fn latency_rfi_restore_b26_retry_looks_again() {
+        let t0 = Instant::now();
+        let mut r = RfiRestore::new(true);
+        assert!(!r.settled(false, t0));
+        assert!(r.settled(false, t0 + RFI_RESTORE_SETTLE));
+        r.retry(t0 + RFI_RESTORE_SETTLE);
+        assert!(!r.settled(false, t0 + RFI_RESTORE_SETTLE * 2 - Duration::from_millis(1)));
+        assert!(r.settled(false, t0 + RFI_RESTORE_SETTLE * 2));
+    }
+
+    #[test]
+    fn latency_rfi_restore_b26_never_for_an_unscaled_open() {
+        let t0 = Instant::now();
+        let mut r = RfiRestore::new(false);
+        assert!(!r.settled(false, t0));
+        assert!(!r.settled(false, t0 + RFI_RESTORE_SETTLE * 10));
+    }
+
+    #[test]
+    fn latency_rfi_restore_b26_mode_flaps_restart_the_settle_and_rearm() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut r = RfiRestore::new(true);
+        // A fullscreen game sets several modes: scaled again before the settle ends.
+        assert!(!r.settled(false, t0));
+        assert!(!r.settled(true, t0 + ms(300)));
+        assert!(!r.settled(false, t0 + ms(600)));
+        assert!(!r.settled(false, t0 + RFI_RESTORE_SETTLE));
+        assert!(r.settled(false, t0 + ms(600) + RFI_RESTORE_SETTLE));
+        r.done();
+        // A later scaled -> unscaled change gets its own look.
+        let t1 = t0 + RFI_RESTORE_SETTLE * 10;
+        assert!(!r.settled(true, t1));
+        assert!(!r.settled(false, t1 + ms(1)));
+        assert!(r.settled(false, t1 + ms(1) + RFI_RESTORE_SETTLE));
+    }
+}
+
+/// b30 (area 5): `l`, the live resolution ladder.
+#[cfg(test)]
+mod b30_ladder_tests {
+    use super::*;
+
+    const S: Duration = Duration::from_secs(1);
+    const CONNS: &[i32] = &[7];
+
+    // One tick a second for `secs` at `kbps`; the steps taken.
+    fn ticks(
+        l: &mut LiveLadder,
+        t: &mut Instant,
+        secs: u64,
+        kbps: u32,
+        eligible: bool,
+    ) -> Vec<LadderStep> {
+        let mut out = Vec::new();
+        for _ in 0..secs {
+            *t += S;
+            out.extend(l.tick(*t, CONNS, kbps, eligible));
+        }
+        out
+    }
+
+    #[test]
+    fn b30_ladder_hysteresis_and_dwell() {
+        let mut t = Instant::now();
+        let mut l = LiveLadder::default();
+        // 3001 kbps never goes down; 3000 for 9 s does not either.
+        assert!(ticks(&mut l, &mut t, 30, 3001, true).is_empty());
+        assert!(ticks(&mut l, &mut t, 10, 3000, true).is_empty());
+        // The 11th second at or under 3000 (10 s after the first): down, once.
+        assert_eq!(ticks(&mut l, &mut t, 1, 2500, true), vec![LadderStep::Down]);
+        assert!(l.low());
+        assert!(ticks(&mut l, &mut t, 5, 2500, true).is_empty());
+        // 4499 never goes up; 4500 for 30 s does, not before.
+        assert!(ticks(&mut l, &mut t, 40, 4499, true).is_empty());
+        assert!(ticks(&mut l, &mut t, 30, 4500, true).is_empty());
+        assert_eq!(ticks(&mut l, &mut t, 1, 6000, true), vec![LadderStep::Up]);
+        assert!(!l.low());
+        // Dwell: a collapse right after an up waits 30 s on the rung, then 10 s at 3000 are
+        // already behind it.
+        let d = ticks(&mut l, &mut t, 29, 1000, true);
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(ticks(&mut l, &mut t, 1, 1000, true), vec![LadderStep::Down]);
+        // A bitrate between the thresholds holds the rung.
+        assert!(ticks(&mut l, &mut t, 120, 3500, true).is_empty());
+        assert!(l.low());
+    }
+
+    #[test]
+    fn b30_ladder_locks_after_four_switches_in_5_min() {
+        let mut t = Instant::now();
+        let mut l = LiveLadder::default();
+        let mut steps = Vec::new();
+        for _ in 0..6 {
+            steps.extend(ticks(&mut l, &mut t, 31, 1000, true));
+            steps.extend(ticks(&mut l, &mut t, 31, 8000, true));
+        }
+        // Down, up, down; the up that would be the 4th switch in 5 minutes is not made: the
+        // lower rung for the rest of the session.
+        assert_eq!(
+            steps,
+            vec![LadderStep::Down, LadderStep::Up, LadderStep::Down]
+        );
+        assert!(l.low() && l.locked());
+        assert!(ticks(&mut l, &mut t, 600, 9000, true).is_empty());
+        // A new session (other viewers) starts unlocked, on the rung the encoder has.
+        let mut t2 = t + S;
+        assert_eq!(l.tick(t2, &[8], 9000, true), None);
+        assert!(!l.locked() && l.low());
+        for _ in 0..30 {
+            t2 += S;
+            if let Some(s) = l.tick(t2, &[8], 9000, true) {
+                assert_eq!(s, LadderStep::Up);
+                return;
+            }
+        }
+        panic!("no up in the new session");
+    }
+
+    #[test]
+    fn b30_ladder_lock_window_is_5_min() {
+        let mut t = Instant::now();
+        let mut l = LiveLadder::default();
+        // Fast switching: down, up, down as soon as dwell and holds allow.
+        assert_eq!(ticks(&mut l, &mut t, 11, 1000, true), vec![LadderStep::Down]);
+        assert_eq!(ticks(&mut l, &mut t, 31, 8000, true), vec![LadderStep::Up]);
+        assert_eq!(ticks(&mut l, &mut t, 31, 1000, true), vec![LadderStep::Down]);
+        // Three switches in 73 s: the next up would be the 4th, so it is not made.
+        assert!(ticks(&mut l, &mut t, 60, 8000, true).is_empty());
+        assert!(l.locked());
+        // Spread out over more than 5 minutes there is no lock.
+        let mut t = Instant::now();
+        let mut l = LiveLadder::default();
+        let mut n = 0;
+        for _ in 0..4 {
+            n += ticks(&mut l, &mut t, 200, 1000, true).len();
+            n += ticks(&mut l, &mut t, 200, 8000, true).len();
+        }
+        assert_eq!(n, 8);
+        assert!(!l.locked() && !l.low());
+    }
+
+    #[test]
+    fn b30_ladder_one_restart_per_switch_and_lan_back_up() {
+        let mut t = Instant::now();
+        let mut l = LiveLadder::default();
+        // Exactly one step (one restart, whose first frame is the one key frame) per switch.
+        let d = ticks(&mut l, &mut t, 60, 1000, true);
+        assert_eq!(d, vec![LadderStep::Down]);
+        // Not eligible any more (a LAN viewer joined, the flag went off): back up at once,
+        // dwell or not, once.
+        t += S;
+        assert_eq!(l.tick(t, CONNS, 1000, false), Some(LadderStep::Up));
+        assert!(!l.low());
+        assert!(ticks(&mut l, &mut t, 60, 1000, false).is_empty());
+        // Never down while not eligible (LAN unchanged).
+        let mut l = LiveLadder::default();
+        assert!(ticks(&mut l, &mut t, 120, 100, false).is_empty());
+        assert!(!l.low());
+    }
+
+    #[test]
+    fn b30_ladder_low_rung_size() {
+        use super::super::stream_size::fit;
+        assert_eq!(fit((1920, 1080), Some(LADDER_LOW)), (1280, 720));
+        assert_eq!(fit((2560, 1440), Some(LADDER_LOW)), (1280, 720));
+        assert_eq!(fit((1280, 720), Some(LADDER_LOW)), (1280, 720));
+        // The shared table: no state, no limit; a display the ladder never ran on stays so.
+        assert_eq!(ladder_limit(usize::MAX - 3), None);
+        let t = Instant::now();
+        assert_eq!(ladder_tick(usize::MAX - 3, t, &[1], 100, false), None);
+        assert!(LIVE_LADDERS.lock().unwrap().get(&(usize::MAX - 3)).is_none());
+    }
+
+    /// Review: A/B flips (eligible every other minute) at a low bitrate switch at most 4 times
+    /// in 5 minutes; the forced up counts toward the lock and a locked ladder never goes down.
+    #[test]
+    fn b30_ladder_ab_flips_bounded_by_lock() {
+        let mut t = Instant::now();
+        let mut l = LiveLadder::default();
+        let mut steps = Vec::new();
+        for _ in 0..10 {
+            steps.extend(ticks(&mut l, &mut t, 60, 1000, true));
+            steps.extend(ticks(&mut l, &mut t, 60, 1000, false));
+        }
+        assert_eq!(
+            steps,
+            vec![
+                LadderStep::Down,
+                LadderStep::Up,
+                LadderStep::Down,
+                LadderStep::Up
+            ]
+        );
+        assert!(l.locked() && !l.low());
+        // A viewer joining the session (same session) keeps the lock.
+        t += S;
+        assert_eq!(l.tick(t, &[7, 9], 1000, true), None);
+        t += S;
+        assert_eq!(l.tick(t, &[9], 1000, true), None);
+        assert!(l.locked());
+    }
+
+    /// Review: the lower rung does not carry over to the next session: the size limit applies
+    /// only while eligible, and the capture loop's end forgets the display's ladder.
+    #[test]
+    fn b30_ladder_no_carry_over() {
+        let d = usize::MAX - 5;
+        let mut t = Instant::now();
+        let mut steps = Vec::new();
+        for _ in 0..11 {
+            t += S;
+            steps.extend(ladder_tick(d, t, CONNS, 1000, true));
+        }
+        assert_eq!(steps.len(), 1);
+        assert_eq!(ladder_limit(d), Some(LADDER_LOW));
+        // The internet session ends: its capture loop ends with the last viewer.
+        ladder_forget(d);
+        assert_eq!(ladder_limit(d), None);
+        // A LAN viewer: no limit, no state, no restart.
+        t += S;
+        assert_eq!(ladder_tick(d, t, &[8], 1000, false), None);
+        assert!(LIVE_LADDERS.lock().unwrap().get(&d).is_none());
+        // A stale low entry that is not eligible gives no size limit.
+        LIVE_LADDERS.lock().unwrap().insert(
+            d,
+            LiveLadder {
+                low: true,
+                eligible: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ladder_limit(d), None);
+        ladder_forget(d);
     }
 }

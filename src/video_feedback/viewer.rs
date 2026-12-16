@@ -21,7 +21,6 @@ use base::{
         VideoFeedbackUdp, VideoFrame,
     },
 };
-use hbb_common::config::LocalConfig;
 use std::{
     collections::VecDeque,
     sync::{
@@ -43,10 +42,12 @@ const DONE_CAP: usize = 256;
 
 /// Whether this viewer sends feedback to a host that advertised `host_version`: Windows and
 /// Android viewers (`client::VIEWER_LATENCY_DEFAULTS`), and not with `enable-video-feedback=N`.
+/// Read through `opt::get_local`: exactly `LocalConfig::get_option` unless a process-local
+/// override is set (the lane simulator, `rustdesk-agent view --opt`; never the product).
 pub fn enabled(host_version: u32) -> bool {
     crate::client::VIEWER_LATENCY_DEFAULTS
         && host_version >= VERSION
-        && LocalConfig::get_option(keys::OPTION_ENABLE_VIDEO_FEEDBACK) != "N"
+        && crate::udp_video::opt::get_local(keys::OPTION_ENABLE_VIDEO_FEEDBACK) != "N"
 }
 
 /// A frame the video thread finished.
@@ -115,6 +116,9 @@ pub struct UdpCounts {
     pub frames_lost: u64,
     pub fec_recovered: u64,
     pub fec_unrecoverable: u64,
+    /// b23: not a counter but the reassembler's peak per-frame delivery rate over the last
+    /// 10 s, kbit/s: `add` keeps the larger, `minus` keeps `self`'s.
+    pub deliv_peak_kbps: u32,
 }
 
 impl UdpCounts {
@@ -125,6 +129,7 @@ impl UdpCounts {
         self.frames_lost += o.frames_lost;
         self.fec_recovered += o.fec_recovered;
         self.fec_unrecoverable += o.fec_unrecoverable;
+        self.deliv_peak_kbps = self.deliv_peak_kbps.max(o.deliv_peak_kbps);
     }
 
     /// `self - o`, each field at least 0.
@@ -136,6 +141,7 @@ impl UdpCounts {
             frames_lost: self.frames_lost.saturating_sub(o.frames_lost),
             fec_recovered: self.fec_recovered.saturating_sub(o.fec_recovered),
             fec_unrecoverable: self.fec_unrecoverable.saturating_sub(o.fec_unrecoverable),
+            deliv_peak_kbps: self.deliv_peak_kbps,
         }
     }
 
@@ -161,6 +167,11 @@ struct Win {
     lost: u64,
     dropped: u64,
     bytes: u64,
+}
+
+/// b30: `t` as µs since `base` on a wrapping u32 clock, 0 skipped (0 means "not known").
+fn clock_u32(base: Instant, t: Instant) -> u32 {
+    (us_since(base, t) as u32).max(1)
 }
 
 /// One session's feedback state in the io_loop (created when the host's PeerInfo asks for it).
@@ -194,7 +205,21 @@ impl Collector {
     }
 
     /// A video frame entered the decoder path.
-    pub fn on_arrival(&mut self, vf: &VideoFrame, at: Instant, queue_len: usize, udp: bool) {
+    ///
+    /// b30 (`VideoFeedbackFrame` fields 7-9, always filled when known): for a live lane frame,
+    /// when its first datagram arrived (`first_rx`) and when it was assembled (`assembled`) on
+    /// the lane's receive thread, as µs since this collector's base on a wrapping u32 clock
+    /// (never 0, which means "not known"), and its lane frame id. None for a TCP frame.
+    pub fn on_arrival(
+        &mut self,
+        vf: &VideoFrame,
+        at: Instant,
+        queue_len: usize,
+        udp: bool,
+        first_rx: Option<Instant>,
+        assembled: Option<Instant>,
+        lane_frame_id: Option<u32>,
+    ) {
         let Some((pts, bytes)) = frame_key(vf) else {
             return;
         };
@@ -213,6 +238,9 @@ impl Collector {
             bytes,
             queue_len: queue_len.min(u32::MAX as usize) as u32,
             udp,
+            first_rx_us: first_rx.map_or(0, |t| clock_u32(self.base, t)),
+            assembled_us: assembled.map_or(0, |t| clock_u32(self.base, t)),
+            lane_frame_id: lane_frame_id.unwrap_or(0),
             ..Default::default()
         });
     }
@@ -303,6 +331,7 @@ impl Collector {
                 })
                 .into(),
             dropped: std::mem::take(&mut self.dropped),
+            deliv_peak_kbps: udp.deliv_peak_kbps,
             ..Default::default()
         };
         self.seq = self.seq.wrapping_add(1);
@@ -374,8 +403,8 @@ mod latency_tests {
         let t0 = Instant::now();
         let mut c = Collector::new(t0);
         assert!(c.build(t0, Vec::new()).is_none(), "nothing to report");
-        c.on_arrival(&frame(0, 100, 1000), t0 + Duration::from_millis(5), 2, false);
-        c.on_arrival(&frame(1, 100, 500), t0 + Duration::from_millis(6), 0, true);
+        c.on_arrival(&frame(0, 100, 1000), t0 + Duration::from_millis(5), 2, false, None, None, None);
+        c.on_arrival(&frame(1, 100, 500), t0 + Duration::from_millis(6), 0, true, None, None, None);
         let done = vec![(
             0,
             vec![Done {
@@ -425,7 +454,7 @@ mod latency_tests {
         let t0 = Instant::now();
         let mut c = Collector::new(t0);
         for i in 0..(MAX_FRAMES + 3) {
-            c.on_arrival(&frame(0, i as i64, 10), t0, 0, true);
+            c.on_arrival(&frame(0, i as i64, 10), t0, 0, true, None, None, None);
         }
         let lost: Vec<LostRange> = (0..(MAX_LOST + 2) as u32)
             .map(|i| LostRange {
@@ -442,6 +471,7 @@ mod latency_tests {
             frames_lost: 1,
             fec_recovered: 2,
             fec_unrecoverable: 1,
+            deliv_peak_kbps: 0,
         };
         c.on_udp(&counts, &lost);
         let fb = feedback(c.build(t0, Vec::new()).unwrap());
@@ -452,10 +482,38 @@ mod latency_tests {
         assert_eq!((udp.datagrams_expected, udp.datagrams_received), (100, 90));
         assert_eq!(udp.fec_recovered, 2);
         // Counters are per batch.
-        c.on_arrival(&frame(0, 1000, 10), t0, 0, false);
+        c.on_arrival(&frame(0, 1000, 10), t0, 0, false, None, None, None);
         let fb = feedback(c.build(t0 + INTERVAL, Vec::new()).unwrap());
         assert!(fb.udp.is_none());
         assert_eq!(fb.dropped, 0);
+    }
+
+    /// b30: fields 7-9 carry the lane timing of a lane frame and stay 0 for a TCP frame; the
+    /// host's spread rule reads them back.
+    #[test]
+    fn b30_client_feedback_lane_timing_fields() {
+        let t0 = Instant::now();
+        let mut c = Collector::new(t0);
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        c.on_arrival(&frame(0, 1, 10), ms(20), 0, true, Some(ms(10)), Some(ms(14)), Some(77));
+        c.on_arrival(&frame(0, 2, 10), ms(40), 0, false, None, None, None);
+        // A first datagram at the base itself is 1 µs, not "unknown".
+        c.on_arrival(&frame(0, 3, 10), ms(60), 0, true, Some(t0), Some(ms(1)), Some(0));
+        let fb = feedback(c.build(ms(70), Vec::new()).unwrap());
+        let f = &fb.frames;
+        assert_eq!(
+            (f[0].first_rx_us, f[0].assembled_us, f[0].lane_frame_id),
+            (10_000, 14_000, 77)
+        );
+        assert_eq!(
+            crate::video_feedback::host::asm_spread_us(f[0].first_rx_us, f[0].assembled_us),
+            Some(4_000)
+        );
+        assert_eq!((f[1].first_rx_us, f[1].assembled_us, f[1].lane_frame_id), (0, 0, 0));
+        assert_eq!((f[2].first_rx_us, f[2].assembled_us), (1, 1_000));
+        // The u32 clock wraps after about 71 minutes.
+        let late = t0 + Duration::from_micros(u32::MAX as u64 + 5);
+        assert_eq!(clock_u32(t0, late), 4);
     }
 
     #[test]

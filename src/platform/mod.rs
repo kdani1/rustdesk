@@ -23,6 +23,19 @@ pub mod windows_qos;
 #[cfg(windows)]
 pub mod windows_gpu_priority;
 
+// DWM composition timing and QPC for the viewer release gate (client::release_gate).
+#[cfg(windows)]
+pub mod windows_dwm_timing;
+
+// DirectComposition video overlay for the Flutter viewer (option viewer-video-overlay, off by
+// default; pure part in client::video_overlay). dcomp.dll is loaded at run time.
+#[cfg(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter"))]
+pub mod windows_video_overlay;
+
+// b30 network priority of the UDP video lane (B30-SPEC 1.4). On every target: other targets get
+// the same API as no-ops, so the lane code calls it without cfg.
+pub mod windows_net_priority;
+
 #[cfg(target_os = "macos")]
 pub mod macos;
 

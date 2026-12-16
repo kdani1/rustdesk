@@ -1421,7 +1421,17 @@ class InputModel {
   /// a new connection gets one only while captured. The Quest lets a captured mouse go.
   void resetHostPointerCaptured(String why) {
     if (isAndroid) quest.resetHostPointerCaptured(why);
+    if (isWindows) _relativeMouse.resetAuto();
   }
+
+  /// Windows automatic game mode: whether this session is the one in front in its window.
+  set isActiveSession(bool Function() f) => _relativeMouse.isActiveSession = f;
+
+  /// Windows: stateGlobal.isFocused from the window itself.
+  Future<void> refreshWindowFocus() => _relativeMouse.refreshWindowFocus();
+
+  /// Windows automatic game mode: retry a capture that waits for this window.
+  void retryAutoEnter(String why) => _relativeMouse.retryAutoEnter(why);
 
   /// Keyboard permission or view-only changed: the Quest re-checks its mouse capture.
   void questPermissionsChanged(String why) {
@@ -1789,7 +1799,7 @@ class InputModel {
     }
     if (isPhysicalMouse.value) {
       // An automatic entry that had to wait for this window to be in front.
-      _relativeMouse.retryAutoEnter();
+      _relativeMouse.retryAutoEnter('hover');
       if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
@@ -2039,6 +2049,8 @@ class InputModel {
         if (isMobile && _overNoDisplay(canvasPosition)) return;
         handleMouse(_getMouseEvent(e, _kMouseEventDown), canvasPosition);
       }
+      // After the press went out: relative mode entered now gets its release from raw input.
+      if (e.kind == ui.PointerDeviceKind.mouse) _relativeMouse.rearmOnClick();
     }
   }
 
@@ -2083,6 +2095,8 @@ class InputModel {
       _queryOtherWindowCoords = false;
     }
     if (isPhysicalMouse.value) {
+      // A drag sends no hover: a capture waiting for this window is retried here.
+      if (e.buttons != 0) _relativeMouse.retryAutoEnter('move');
       if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,

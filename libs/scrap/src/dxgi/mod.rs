@@ -289,6 +289,54 @@ impl Capturer {
         Err(io::ErrorKind::WouldBlock.into())
     }
 
+    /// Host stream resolution: after a display mode change (`ACCESS_LOST`), duplicates the
+    /// output again on the same device, so a texture encoder opened on it keeps running. The old
+    /// duplication is released first; on error the capturer has none (the caller restarts it).
+    /// Returns the new origin, width and height.
+    pub fn reduplicate(&mut self) -> io::Result<((i32, i32), usize, usize)> {
+        if self.gdi_capturer.is_some() || self.device.is_null() || self.display.inner.is_null() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        unsafe {
+            if let Err(err) = self.release_frame() {
+                hbb_common::log::warn!("DXGI frame cleanup failed before re-duplicating: {err}");
+            }
+            self.duplication = ComPtr(ptr::null_mut());
+            self.texture = ComPtr(ptr::null_mut());
+            self.surface = ComPtr(ptr::null_mut());
+            self.hdr = None;
+            let mut desc: DXGI_OUTPUT_DESC = mem::zeroed();
+            wrap_hresult((*self.display.inner.0).GetDesc(&mut desc))?;
+            self.display.desc = desc;
+            let mut duplication = ptr::null_mut();
+            wrap_hresult(Self::duplicate_output(
+                &self.display,
+                self.device.0,
+                &mut duplication,
+            ))?;
+            self.duplication = ComPtr(duplication);
+            let mut dupl_desc: DXGI_OUTDUPL_DESC = mem::zeroed();
+            (*duplication).GetDesc(&mut dupl_desc);
+            let (width, height) = (self.display.width(), self.display.height());
+            let (mode_w, mode_h) = (
+                dupl_desc.ModeDesc.Width as LONG,
+                dupl_desc.ModeDesc.Height as LONG,
+            );
+            // The output's desktop rectangle can lag the duplicated mode while it changes.
+            if (mode_w, mode_h) != (width, height) && (mode_h, mode_w) != (width, height) {
+                self.duplication = ComPtr(ptr::null_mut());
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.fastlane = dupl_desc.DesktopImageInSystemMemory == TRUE
+                && dupl_desc.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT;
+            self.rotate = Self::create_rotations(self.device.0, self.context.0, &self.display);
+            self.width = width as usize;
+            self.height = height as usize;
+            self.frame_state = FrameState::Idle;
+            Ok((self.display.origin(), self.width, self.height))
+        }
+    }
+
     fn create_rotations(
         device: *mut ID3D11Device,
         context: *mut ID3D11DeviceContext,

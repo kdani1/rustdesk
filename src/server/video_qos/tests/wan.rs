@@ -67,6 +67,7 @@ fn latency_wan_caps_off_when_options_say_zero() {
     let caps = WanCaps {
         max_ratio: None,
         max_fps: None,
+        max_kbps: None,
     };
     let mut qos = super::smoke::session(90, Quality::Custom(4.0));
     qos.new_display("first".to_owned());

@@ -39,6 +39,81 @@ const HEADLESS_WAIT_IDLE: Duration = Duration::from_secs(3);
 /// Fork: the last `try_get_displays` (the 300 ms poll among others) found no real display.
 #[cfg(windows)]
 static NO_DISPLAYS_SEEN: AtomicBool = AtomicBool::new(false);
+/// b25: a monitor capture got no DXGI image while no monitor device is present: Windows still
+/// lists the output of a monitor in deep sleep or switched off, so `NO_DISPLAYS_SEEN` stays
+/// false and the session ran on GDI (~26 ms a grab, 30 fps). The headless virtual display is
+/// plugged in for it as for a PC without displays, and the connections move to it.
+#[cfg(windows)]
+static DXGI_BLANK_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// b25: the capture of `display_name` found no DXGI image (`blank`), or ran on DXGI long enough
+/// (`!blank`; a run on one of our virtual displays says nothing about the real one).
+#[cfg(windows)]
+pub(crate) fn set_dxgi_blank(display_name: &str, blank: bool) {
+    if blank {
+        if !DXGI_BLANK_SEEN.swap(true, Ordering::Relaxed) {
+            log::info!("LATENCY vdisplay headless: no dxgi image from {display_name}");
+        }
+    } else if DXGI_BLANK_SEEN.load(Ordering::Relaxed)
+        && !virtual_display_manager::is_virtual_device(display_name)
+    {
+        DXGI_BLANK_SEEN.store(false, Ordering::Relaxed);
+        log::info!("LATENCY vdisplay headless: dxgi delivers from {display_name} again");
+    }
+}
+
+/// b25: a headless virtual display stands in for a display without a DXGI image: connections
+/// capturing another display move to it (`Connection::headless_switch_check`).
+#[cfg(windows)]
+pub(crate) fn headless_switch_pending() -> bool {
+    DXGI_BLANK_SEEN.load(Ordering::Relaxed)
+        && virtual_display_manager::is_rustdesk_idd()
+        && virtual_display_manager::rustdesk_idd::has_headless()
+}
+
+/// b25: the index of our virtual display among the synced displays, once they list it and the
+/// list went out to the viewers. Blocking (device enumeration, a few ms).
+#[cfg(windows)]
+pub(crate) fn headless_display_idx() -> Option<usize> {
+    if TEMP_IGNORE_DISPLAYS_CHANGED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let displays = {
+        let sync = SYNC_DISPLAYS.lock().unwrap();
+        if !sync.is_synced {
+            return None;
+        }
+        sync.displays.clone()
+    };
+    virtual_display_idx(&displays)
+}
+
+/// b25: where one of our virtual displays is in `displays`. Blocking (device enumeration).
+#[cfg(windows)]
+pub(crate) fn virtual_display_idx(displays: &[DisplayInfo]) -> Option<usize> {
+    // A ghost of our driver (no monitor behind it) is not a display to move to.
+    displays.iter().position(|d| {
+        virtual_display_manager::is_virtual_device(&d.name)
+            && crate::platform::windows::output_has_monitor(&d.name) != Some(false)
+    })
+}
+
+/// b25: no monitor device is present but our virtual displays' own (the RustDesk IDD's monitor
+/// is a present device too). Blocking (device enumeration).
+#[cfg(windows)]
+pub(crate) fn no_real_monitor() -> bool {
+    // An enumeration failure counts as a monitor there, as for `present_monitor_count`.
+    crate::platform::windows::present_monitor_count_checked()
+        .map_or(false, |n| n <= virtual_display_manager::virtual_monitor_count())
+}
+
+/// b25: no DXGI image was seen and no monitor device is present. Blocking (device enumeration).
+#[cfg(windows)]
+fn dxgi_blank_headless_now() -> bool {
+    DXGI_BLANK_SEEN.load(Ordering::Relaxed)
+        && virtual_display_manager::is_rustdesk_idd()
+        && no_real_monitor()
+}
 
 struct ChangedResolution {
     original: (i32, i32),
@@ -557,6 +632,7 @@ pub fn temp_ignore_displays_changed() -> SimpleCallOnReturn {
             std::thread::sleep(Duration::from_millis(1000));
             TEMP_IGNORE_DISPLAYS_CHANGED.store(false, Ordering::Relaxed);
             // Trigger the display changed message.
+            super::stream_size::forget_peer_info();
             SYNC_DISPLAYS.lock().unwrap().is_synced = false;
         }),
     }
@@ -568,6 +644,7 @@ pub fn resync_displays() {
     if !TEMP_IGNORE_DISPLAYS_CHANGED.load(Ordering::Relaxed) {
         let mut sync = SYNC_DISPLAYS.lock().unwrap();
         if !sync.displays.is_empty() {
+            super::stream_size::forget_peer_info();
             sync.is_synced = false;
         }
     }
@@ -671,6 +748,9 @@ fn displays_to_msg(displays: Vec<DisplayInfo>) -> Message {
         ..Default::default()
     };
     pi.displays = displays.clone();
+    for (idx, d) in pi.displays.iter_mut().enumerate() {
+        super::stream_size::rewrite_display(super::video_service::VideoSource::Monitor, idx, d);
+    }
 
     #[cfg(windows)]
     if crate::platform::is_installed() {
@@ -735,7 +815,9 @@ pub fn check_displays_changed() -> ResultType<()> {
 
 fn get_displays_msg() -> Option<Message> {
     let displays = SYNC_DISPLAYS.lock().unwrap().get_update_sync_displays()?;
-    Some(displays_to_msg(displays))
+    let msg = displays_to_msg(displays);
+    // A mode change the stream size hides sends nothing, so viewers do not refresh the video.
+    super::stream_size::peer_info_changed(&msg).then_some(msg)
 }
 
 fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
@@ -747,6 +829,7 @@ fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
         sp.snapshot(|sps| {
             if !TEMP_IGNORE_DISPLAYS_CHANGED.load(Ordering::Relaxed) {
                 if sps.has_subscribes() {
+                    super::stream_size::forget_peer_info();
                     SYNC_DISPLAYS.lock().unwrap().is_synced = false;
                     bail!("new subscriber");
                 }
@@ -823,6 +906,11 @@ pub(super) fn get_original_resolution(
 
 pub(super) fn get_sync_displays() -> Vec<DisplayInfo> {
     SYNC_DISPLAYS.lock().unwrap().displays.clone()
+}
+
+/// Runs `f` on the synced (real) display list without copying it.
+pub(super) fn with_sync_displays<R>(f: impl FnOnce(&[DisplayInfo]) -> R) -> R {
+    f(&SYNC_DISPLAYS.lock().unwrap().displays)
 }
 
 pub(super) fn get_display_info(idx: usize) -> Option<DisplayInfo> {
@@ -989,11 +1077,17 @@ pub fn get_primary_2(all: &Vec<Display>) -> usize {
 #[inline]
 #[cfg(windows)]
 fn no_displays(displays: &Vec<Display>) -> bool {
+    // b25: an output without an active monitor (a ghost Windows keeps on the desktop, see
+    // `output_has_monitor`) is no display: it delivers no DXGI image.
+    let displays: Vec<&Display> = displays
+        .iter()
+        .filter(|d| crate::platform::windows::output_has_monitor(&d.name()) != Some(false))
+        .collect();
     let display_len = displays.len();
     if display_len == 0 {
         true
     } else if display_len == 1 {
-        let display = &displays[0];
+        let display = displays[0];
         if display.width() > DUMMY_DISPLAY_SIDE_MAX_SIZE
             || display.height() > DUMMY_DISPLAY_SIDE_MAX_SIZE
         {
@@ -1053,7 +1147,12 @@ fn plug_in_headless_if_no_displays() {
     {
         log::warn!("LATENCY vdisplay headless: virtual display requests still running");
     }
-    let none_now = || Display::all().map_or(false, |d| no_displays(&d));
+    // b25h: a headless display already in (kept from the last session) is a display.
+    let none_now = || {
+        Display::all().map_or(false, |d| no_displays(&d))
+            || (dxgi_blank_headless_now()
+                && !virtual_display_manager::rustdesk_idd::has_headless())
+    };
     if !none_now() {
         return;
     }
@@ -1085,7 +1184,8 @@ fn has_remote_connection() -> bool {
 #[cfg(windows)]
 fn display_missing_now() -> bool {
     crate::platform::windows::present_monitor_count() == 0
-        && Display::all().map_or(false, |d| no_displays(&d))
+        && (DXGI_BLANK_SEEN.load(Ordering::Relaxed)
+            || Display::all().map_or(false, |d| no_displays(&d)))
 }
 
 #[cfg(windows)]
@@ -1104,7 +1204,8 @@ struct MissingDisplayWatch {
 fn plug_in_headless_if_display_missing(watch: &mut MissingDisplayWatch) {
     use virtual_display_manager::rustdesk_idd;
     // Cheap checks first; the device enumeration only runs while no real display is listed.
-    let missing = NO_DISPLAYS_SEEN.load(Ordering::Relaxed)
+    let missing = (NO_DISPLAYS_SEEN.load(Ordering::Relaxed)
+        || DXGI_BLANK_SEEN.load(Ordering::Relaxed))
         && !TEMP_IGNORE_DISPLAYS_CHANGED.load(Ordering::Relaxed)
         && rustdesk_idd::is_idle()
         && !rustdesk_idd::has_headless()
@@ -1126,8 +1227,9 @@ fn plug_in_headless_if_display_missing(watch: &mut MissingDisplayWatch) {
     }
     watch.last_try = Some(std::time::Instant::now());
     log::info!(
-        "LATENCY vdisplay headless: no display for {} ms during a session, plugging one in",
-        since.elapsed().as_millis()
+        "LATENCY vdisplay headless: no display for {} ms during a session (dxgi_blank={}), plugging one in",
+        since.elapsed().as_millis(),
+        DXGI_BLANK_SEEN.load(Ordering::Relaxed)
     );
     rustdesk_idd::plug_in_headless_queued(|| {
         !TEMP_IGNORE_DISPLAYS_CHANGED.load(Ordering::Relaxed)
@@ -1174,7 +1276,7 @@ pub(crate) fn physical_display_back_now() -> bool {
     physical_display_back(
         &displays,
         crate::platform::windows::present_monitor_count(),
-        virtual_display_manager::virtual_display_counts().0,
+        virtual_display_manager::virtual_monitor_count(),
     )
 }
 

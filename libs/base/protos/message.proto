@@ -5,6 +5,11 @@ message EncodedVideoFrame {
   bytes data = 1;
   bool key = 2;
   int64 pts = 3;
+  // Fork-only (b23, docs/UDP-VIDEO.md "GDR"): an intra-refresh wave of the host's NV SDK driver:
+  // 1 = the wave's first frame, 2 = its clean frame (the first after the wave, every area
+  // refreshed); 0 or absent = neither. `key` stays false, so a stock viewer decodes it as the
+  // P frame it is.
+  uint32 gdr = 1001;
 }
 
 message EncodedVideoFrames { repeated EncodedVideoFrame frames = 1; }
@@ -89,9 +94,16 @@ message LoginRequest {
   // marker; offered no live lane any more), 3 = live mode with EPOCH, 4 = also takes FEC parity
   // shards (M21; offered UdpVideoOffer.fec_percent), 5 = also resumes at RECOVERY_POINT frames
   // (M22), 6 = also takes internet lanes (M24, UdpVideoOffer.wan; advertised only when the
-  // session is direct and the viewer knows the host's address). Stock hosts ignore it, so they
-  // never offer a lane.
+  // session is direct and the viewer knows the host's address), 7 = also takes forwarded lanes
+  // (a wan offer with the host's public `ip`, also on relay; advertised unless the host's
+  // address is on the LAN). Stock hosts ignore it, so they never offer a lane.
   uint32 udp_video_version = 1001;
+  // Fork-only (b32, virtual display follow): 1 = toward a host that advertises platform_additions
+  // "vdisplay_follow", every OptionMessage.custom_fps this viewer sends after login is the user's
+  // own setting (its fps controller uses Misc.auto_adjust_fps), so the host may set the refresh
+  // rate of its RustDesk IDD displays from it. 0 or absent = a viewer whose custom_fps may be
+  // adaptive: never changes the refresh rate. Next free 1003.
+  uint32 vdisplay_follow = 1002;
 }
 
 message Terminal {
@@ -116,8 +128,12 @@ message Features {
   uint32 video_feedback = 1001;
   // Fork-only (game mode): the host's virtual Xbox 360 pad for Misc.gamepad_state.
   // 0 or absent = not supported (stock or non-Windows host, or not remote control),
-  // 1 = available, 2 = supported but no usable driver (ViGEmBus missing). Next free 1003.
+  // 1 = available, 2 = supported but no usable driver (ViGEmBus missing).
   uint32 gamepad = 1002;
+  // Fork-only (b23, docs/UDP-VIDEO.md "GDR"): the host repairs losses of a viewer that sets
+  // UdpVideoFeedback.gdr_ok with intra-refresh waves of this many frames; 0 or absent = never
+  // (enable-nvenc-gdr not Y). Next free 1004.
+  uint32 gdr = 1003;
 }
 
 message CodecAbility {
@@ -605,6 +621,15 @@ message Cliprdr {
 message Resolution {
   int32 width = 1;
   int32 height = 2;
+  // Fork-only (b32, virtual display follow): only in Misc.change_display_resolution, sent only
+  // to a host that advertises platform_additions "vdisplay_follow". `refresh_hz`: the refresh
+  // rate the viewer wants the display at (0 or absent = keep it); the host maps it to a rate its
+  // RustDesk IDD display offers. `auto_match`: the viewer's automatic request at connect (its
+  // own screen's size and rate); the host applies it to its RustDesk IDD displays only and
+  // ignores it on any other display. Width and height 0 keep the size. Stock hosts ignore both
+  // fields. Fork tag plan: next free 1003.
+  int32 refresh_hz = 1001;
+  bool auto_match = 1002;
 }
 
 message DisplayResolution {
@@ -712,6 +737,13 @@ message OptionMessage {
   BoolOption disable_camera = 17;
   BoolOption terminal_persistent = 18;
   BoolOption show_my_cursor = 19;
+  // Fork-only (host stream resolution, docs/LATENCY-METRICS.md "Stream size"): the viewer's
+  // largest local monitor in physical pixels, 0x0 or absent = unknown. Sent at login by
+  // desktop viewers. Fork tag plan: next free 1003.
+  Resolution viewer_max_resolution = 1001;
+  // Fork-only: Yes asks the host to stream its displays at their native size (viewer option
+  // native-stream); sent at login and mid-session.
+  BoolOption native_stream = 1002;
 }
 
 message TestDelay {
@@ -954,7 +986,15 @@ message UdpVideoOffer {
   // on, at `port`, which is the lane socket's public port as the rendezvous server saw it (or
   // its local port when the server did not answer, and on IPv6). Before its HELLOs the viewer
   // tells its own public port in UdpVideoControl KindCandidate, so the host can punch toward it.
+  // Forwarded lane, only to a viewer of udp_video_version >= 7: `ip` is the host's public IPv4
+  // address (host option udp-video-public-host) and `port` its fixed udp-video-port, which the
+  // host's router forwards; the viewer sends HELLO there, on any session but WebRTC (relay
+  // too). The host does not punch and ignores KindCandidate.
   bool wan = 11;
+  // b30, only to a viewer of udp_video_version >= 8: the lane capability bits the host supports
+  // (CAP_* in src/udp_video/caps.rs: 0x01 NACK, 0x02 INPUT, 0x04 TIMING, 0x08 REPAIR, 0x10 HOLD,
+  // 0x20 KEEPALIVE). 0 or absent = none; the viewer then sends no new datagram types.
+  uint32 caps = 12;
 }
 
 // Fork-only lane control, both directions over the session stream.
@@ -980,6 +1020,13 @@ message UdpVideoControl {
     // UDP port (`port`) as the rendezvous server saw it (or its local port); the host sends
     // punch datagrams to the session peer's IP at that port until the viewer's HELLO comes in.
     KindCandidate = 6;
+    // b30 lane input, viewer -> host: input continues on TCP; the TCP input messages after this
+    // one start at seq `input_seq`. The host skips the first `next_seq - input_seq` of them (it
+    // already applied those from the lane) and ignores lane input until KindInputUdp.
+    KindInputTcp = 7;
+    // b30 lane input, viewer -> host: lane input resumes at seq `input_seq`. The host holds lane
+    // events that arrive early (at most 64 events or 250 ms), then sets its next seq.
+    KindInputUdp = 8;
   }
   Kind kind = 1;
   uint64 lane_id = 2;
@@ -993,6 +1040,11 @@ message UdpVideoControl {
   bool in_band = 6;
   // KindCandidate: the viewer's public lane port.
   uint32 port = 7;
+  // b30 KindReady: the offered capability bits the viewer accepts (offer `caps` minus its veto);
+  // the host stores this echo as the negotiated set. 0 or absent = none.
+  uint32 caps = 8;
+  // b30 KindInputTcp / KindInputUdp: the lane input seq the switch takes effect at.
+  uint32 input_seq = 9;
 }
 
 message UdpVideoLastFrame {
@@ -1043,6 +1095,9 @@ message VideoFeedback {
   VideoFeedbackUdp udp = 6;
   // Entries left out because a batch carries at most 64 frames, 64 done and 16 lost.
   uint32 dropped = 7;
+  // b23, UDP lane: the highest per-frame delivery rate (frames of 8+ fragments, first to last
+  // fragment) the reassembler saw over the last 10 s, kbit/s; 0 = none (absent).
+  uint32 deliv_peak_kbps = 8;
 }
 message VideoFeedbackFrame {
   int32 display = 1;
@@ -1055,6 +1110,11 @@ message VideoFeedbackFrame {
   uint32 queue_len = 5;
   // Came over the UDP video lane.
   bool udp = 6;
+  // b30, UDP lane only (0 = absent): viewer feedback-clock microseconds (mod 2^32) when the
+  // frame's first fragment arrived, and when the frame was assembled; the lane frame id.
+  uint32 first_rx_us = 7;
+  uint32 assembled_us = 8;
+  uint32 lane_frame_id = 9;
 }
 message VideoFeedbackDone {
   int32 display = 1;
@@ -1090,6 +1150,14 @@ message UdpVideoFeedback {
   bool request_keyframe = 3;
   uint32 lost_from = 4;
   uint32 lost_to = 5;
+  // b23 GDR: this viewer's decoder runs and can resume at a GDR_START frame of an intra-refresh
+  // wave (hidden until GDR_CLEAN), so the host may repair with a wave instead of a key frame.
+  // Sent only to a host with Features.gdr > 0.
+  bool gdr_ok = 6;
+  // b30 `u`: the req_id of the lane Repair (type 13) the viewer sent for the same loss, 0 when
+  // none. The host acts on one of the two copies (B30-SPEC 1.3 "u"): it pairs them by display
+  // and frame range, and also by req_id when both carry one.
+  uint32 req_id = 7;
 }
 
 message VoiceCallRequest {

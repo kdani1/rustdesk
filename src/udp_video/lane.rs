@@ -8,7 +8,10 @@ use super::{
     fragment::{
         fragment, Event, FragmentError, FrameMeta, LossStats, Reassembler, ReassemblyConfig,
     },
-    packet::{decode_inner, encode_inner, Ack, Inner, PathClass},
+    packet::{
+        decode_inner, encode_inner, Ack, FrameTiming, Inner, InputAck, Nack, PathClass, Profile,
+        Repair, VideoHeader,
+    },
 };
 use std::time::Instant;
 
@@ -84,7 +87,10 @@ impl LaneSender {
 }
 
 /// What one datagram amounted to, besides video fragments (those surface through `poll`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The b30 variants (types 8-14) come out as decoded; their seq is counted like any other
+/// (B30-SPEC 2.1). A `VideoRetx` is not pushed into the reassembler here: the viewer hands it
+/// to `Reassembler::push_retx` itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Received {
     Video,
     Hello { lane_id: u64 },
@@ -92,6 +98,39 @@ pub enum Received {
     Ping { id: u32, send_us: u32 },
     Pong { id: u32, echo_us: u32 },
     Ack(Ack),
+    /// b30 type 8, at the host.
+    Nack(Nack),
+    /// b30 type 9, at the host: events `first_seq`, `first_seq + 1`, ...
+    Input {
+        first_seq: u32,
+        send_us: u32,
+        events: Vec<Vec<u8>>,
+    },
+    /// b30 type 10, at the viewer.
+    InputAck(InputAck),
+    /// b30 type 11, at the host.
+    FrameTiming(FrameTiming),
+    /// b30 type 12, at the viewer: a retransmitted data fragment.
+    VideoRetx {
+        header: VideoHeader,
+        payload: Vec<u8>,
+    },
+    /// b30 type 13, at the host.
+    Repair(Repair),
+    /// b30 type 14, at the viewer.
+    Profile(Profile),
+}
+
+/// b30 lane input as the host's receive thread hands it to the connection (`LiveHooks::input`
+/// in `host.rs`, drained by `server::lane_input::LaneInputState::on_batch`): one `Input`
+/// datagram's events, serialized protobuf `Message`s with seqs from `first_seq`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaneInputBatch {
+    pub first_seq: u32,
+    /// The datagram's `send_us` (viewer clock), echoed in `InputAck::echo_us`.
+    pub send_us: u32,
+    pub recv_at: Instant,
+    pub events: Vec<Vec<u8>>,
 }
 
 /// Datagrams dropped before reassembly, by reason.
@@ -169,6 +208,24 @@ impl LaneReceiver {
             Inner::Ping { id, send_us } => Received::Ping { id, send_us },
             Inner::Pong { id, echo_us } => Received::Pong { id, echo_us },
             Inner::Ack(a) => Received::Ack(a),
+            Inner::Nack(n) => Received::Nack(n),
+            Inner::Input {
+                first_seq,
+                send_us,
+                events,
+            } => Received::Input {
+                first_seq,
+                send_us,
+                events,
+            },
+            Inner::InputAck(a) => Received::InputAck(a),
+            Inner::FrameTiming(t) => Received::FrameTiming(t),
+            Inner::VideoRetx { header, payload } => Received::VideoRetx {
+                header,
+                payload: payload.to_vec(),
+            },
+            Inner::Repair(r) => Received::Repair(r),
+            Inner::Profile(p) => Received::Profile(p),
         })
     }
 
@@ -488,6 +545,120 @@ mod latency_tests {
         let (loss, _) = rx.take_stats();
         assert_eq!(loss.fec_recovered, 1);
         assert_eq!(loss.fec_shards as usize, pos[0].1.len() + 1);
+        assert_eq!(loss.frames_lost, 0);
+    }
+
+    #[test]
+    fn b30_proto_lane_routes_new_types_and_counts_their_seq() {
+        use crate::udp_video::packet::{ArrayVec, REPAIR_RFI, TIMING_RETX_USED};
+        let (mut tx, mut rx) = ends(PathClass::WanV4);
+        let now = Instant::now();
+        let h = VideoHeader {
+            frame_id: 4,
+            frag_index: 1,
+            frag_count: 3,
+            frame_len: 2000,
+            ..Default::default()
+        };
+        let nack = Nack {
+            display: 0,
+            frame_id: 4,
+            frag_count: 3,
+            ranges: ArrayVec::try_from(&[(1u16, 2u16)][..]).unwrap(),
+        };
+        let cases: Vec<(Inner, Received)> = vec![
+            (Inner::Nack(nack.clone()), Received::Nack(nack)),
+            (
+                Inner::Input {
+                    first_seq: 10,
+                    send_us: 11,
+                    events: vec![vec![1, 2], vec![3]],
+                },
+                Received::Input {
+                    first_seq: 10,
+                    send_us: 11,
+                    events: vec![vec![1, 2], vec![3]],
+                },
+            ),
+            (
+                Inner::InputAck(InputAck {
+                    next_seq: 12,
+                    echo_us: 11,
+                    hold_us: 5,
+                }),
+                Received::InputAck(InputAck {
+                    next_seq: 12,
+                    echo_us: 11,
+                    hold_us: 5,
+                }),
+            ),
+            (
+                Inner::FrameTiming(FrameTiming {
+                    frame_id: 4,
+                    flags: TIMING_RETX_USED,
+                    ..Default::default()
+                }),
+                Received::FrameTiming(FrameTiming {
+                    frame_id: 4,
+                    flags: TIMING_RETX_USED,
+                    ..Default::default()
+                }),
+            ),
+            (
+                Inner::VideoRetx {
+                    header: h,
+                    payload: &[9u8; 50],
+                },
+                Received::VideoRetx {
+                    header: h,
+                    payload: vec![9u8; 50],
+                },
+            ),
+            (
+                Inner::Repair(Repair {
+                    req_id: 3,
+                    kind: REPAIR_RFI,
+                    first_frame: 4,
+                    last_frame: 4,
+                    ..Default::default()
+                }),
+                Received::Repair(Repair {
+                    req_id: 3,
+                    kind: REPAIR_RFI,
+                    first_frame: 4,
+                    last_frame: 4,
+                    ..Default::default()
+                }),
+            ),
+            (
+                Inner::Profile(Profile {
+                    prof: 1,
+                    active: 0x19,
+                    flags: 7,
+                }),
+                Received::Profile(Profile {
+                    prof: 1,
+                    active: 0x19,
+                    flags: 7,
+                }),
+            ),
+        ];
+        // A frame's datagrams with the new types between them: no seq gap, nothing lost.
+        let f = frame_bytes(3000, 1);
+        let video = tx.frame(&f, meta(0, FLAG_KEY)).unwrap();
+        for mut d in video {
+            assert_eq!(rx.on_datagram(&mut d, now), Ok(Received::Video));
+            for (inner, want) in &cases {
+                let mut d = tx.seal(inner).unwrap();
+                assert_eq!(rx.on_datagram(&mut d, now).as_ref(), Ok(want));
+            }
+        }
+        // The retransmission was not given to the reassembler: frame 0 only, delivered once.
+        assert_eq!(frames_of(&rx.poll(now)), vec![(0, f)]);
+        let (loss, drops) = rx.take_stats();
+        assert_eq!(drops, DropStats::default());
+        assert!(loss.datagrams_expected > 0);
+        assert_eq!(loss.datagrams_received, loss.datagrams_expected);
         assert_eq!(loss.frames_lost, 0);
     }
 

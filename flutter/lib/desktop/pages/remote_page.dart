@@ -159,13 +159,23 @@ class _RemotePageState extends State<RemotePage>
       // session under the pointer (automatic game mode), stops taking keys, and its raw-input
       // thread (keyed to the whole window) stops taking the mouse for a hidden session.
       _tabStateSubscription = widget.tabController?.state.listen((_) {
-        if (_isSelectedTab) return;
+        if (_isSelectedTab) {
+          _ffi.inputModel
+              .refreshWindowFocus()
+              .then((_) => _ffi.inputModel.retryAutoEnter('tab'));
+          return;
+        }
         if (_rawKeyFocusNode.hasFocus) {
           _rawKeyFocusNode.unfocus();
         }
         if (_ffi.inputModel.relativeMouseMode.value) {
           _ffi.inputModel.setRelativeMouseMode(false);
         }
+      });
+      // Automatic game mode takes the mouse only for the session in front in a focused window.
+      _ffi.inputModel.isActiveSession = () => _windowsCanFocusRemoteInput;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _ffi.inputModel.refreshWindowFocus();
       });
     }
     Get.put<FFI>(_ffi, tag: widget.id);
@@ -555,6 +565,7 @@ class _RemotePageState extends State<RemotePage>
       }
       _ffi.inputModel.onWindowFocus();
     }
+    if (isWindows) _ffi.inputModel.retryAutoEnter('focus');
     _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);
   }
 

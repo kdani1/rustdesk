@@ -248,7 +248,39 @@ pub const OPTION_ENABLE_REFRESH_KEYFRAME: &str = "enable-refresh-keyframe";
 // key and scene-change frames, less sharp until static refine (below) improves them. Read when an
 // encoder is created. Only together with static refine: enable-static-refine=N turns the VBV off
 // too. See docs/LATENCY-METRICS.md.
+// b23: also applies to hwcodec's NV SDK driver (rc vbvBufferSize = vbvInitialDelay, kept in
+// frames on every bitrate and frame rate change; lowDelayKeyFrameScale only at "1"). With an
+// internet viewer connected the NV SDK driver runs at this value, or 2 when it is empty (the
+// internet encoder profile does not turn it off there).
 pub const OPTION_NVENC_VBV_FRAMES: &str = "nvenc-vbv-frames";
+// Windows host, server option (Config), b23: multiPass of hwcodec's NV SDK driver: "quarter"
+// (two-pass, first pass at quarter resolution: NVIDIA's lever for a strict VBV at ultra-low
+// latency), "full" (two-pass at full resolution); anything else (default) keeps the preset's.
+// Costs encode time. Read when an encoder opens.
+pub const OPTION_NVENC_MULTIPASS: &str = "nvenc-multipass";
+// Windows host, server option (Config), b23: slices per picture of the nvenc encoders (FFmpeg
+// nvenc and the NV SDK driver; AMF and QSV unchanged). Empty or "1" (default): one slice, as
+// before; 2-32 for an A/B of the bit cost (no early send yet). Read when an encoder opens.
+pub const OPTION_NVENC_SLICES: &str = "nvenc-slices";
+// Windows host, server option (Config), b23, off by default (docs/UDP-VIDEO.md "GDR"): "Y"
+// repairs a live UDP lane's loss with an intra-refresh wave of the NV SDK driver (HEVC, with
+// enable-nvenc-rfi and the GPU's intra refresh cap) instead of an IDR, when reference frame
+// invalidation is too late and the viewer said its decoder can resume on a wave (gdr_ok). The
+// lag key, TCP overflow repair, new viewers and fresh decoders still get IDRs; 4 waves in 5 s
+// escalate to an IDR. Read when an encoder opens (the wave config) and at each login (Features.gdr).
+pub const OPTION_ENABLE_NVENC_GDR: &str = "enable-nvenc-gdr";
+// Windows host, server option (Config), b23 GDR: frames per intra-refresh wave, default 8
+// (12-16 on a starved link spreads the intra cost thinner); clamped to 5..60 (a shorter wave
+// would end while frames still list the lost ones as references).
+pub const OPTION_NVENC_GDR_FRAMES: &str = "nvenc-gdr-frames";
+// Windows host, server option (Config), b23 GDR: "Y" repeats SPS/PPS on a wave's first frame
+// (only needed for a decoder starting on a wave, which is deferred); default off.
+pub const OPTION_NVENC_GDR_SPSPPS: &str = "nvenc-gdr-spspps";
+// Host, server option (Config), b23 (docs/LATENCY-METRICS.md "Ladder"): the resolution ladder.
+// "shadow" (default) logs the rung step it would take (`LADDER shadow`) without changing
+// anything; "N" turns it off; "Y" (live) is refused until the encoder can change its size in
+// place (NV SDK driver `set_size`), and runs as shadow meanwhile. Read every second.
+pub const OPTION_STREAM_LADDER: &str = "stream-ladder";
 // Windows host, server option (Config): static refine. After a key frame or a large frame, when
 // the screen then stays unchanged for 150 ms, the last image is encoded again up to 3 times so a
 // small VBV does not leave text blurry. On exactly when nvenc-vbv-frames > 0 (roadmap M14: the two
@@ -275,6 +307,7 @@ pub const OPTION_NVENC_FPS_FROM_SEND_RATE: &str = "nvenc-fps-from-send-rate";
 // ignored), and a refresh restarts capture instead of forcing a key frame (enable-refresh-keyframe
 // ignored). "same": the configured options everywhere. Read when an encoder is created; a running
 // stream restarts (switch reason "wan_profile") when the profile it opened with no longer holds.
+// b23: hwcodec's NV SDK driver reconfigures its frame rate and VBV instead (no restart).
 pub const OPTION_WAN_ENCODER_PROFILE: &str = "wan-encoder-profile";
 // Host, server option (Config): the highest custom image quality (viewer scale, 100 = ratio 2.0)
 // the stream runs at while a video viewer on an internet address is connected, divided by the
@@ -285,6 +318,12 @@ pub const OPTION_WAN_MAX_IMAGE_QUALITY: &str = "wan-max-image-quality";
 // (custom fps), like wan-max-image-quality. Empty (default): 60. "0": no cap. Read when such a
 // viewer logs in.
 pub const OPTION_WAN_MAX_FPS: &str = "wan-max-fps";
+// Host, server option (Config), b23, empty or "0" by default: on an encoder that takes its bitrate
+// in kbps (hwcodec's NV SDK driver), the kbps that wan-max-image-quality stands for while an
+// internet viewer is connected; the encoder's curve is scaled by it at every quality (the lowest
+// value among such viewers). Default: the curve's own value (about 6.6 Mbps at 1440p, 4.8 Mbps at
+// 1080p for HEVC). Read when such a viewer logs in.
+pub const OPTION_WAN_MAX_KBPS: &str = "wan-max-kbps";
 // Viewer, local option: present pacing, "always show the newest frame". Every frame is still
 // decoded, but a stale one is not handed to the UI while a newer one waits; the soft renderer
 // replaces a buffer Flutter has not fetched yet instead of dropping the newer frame. On by
@@ -299,6 +338,30 @@ pub const OPTION_ENABLE_VIEWER_PRESENT_PACING: &str = "enable-viewer-present-pac
 // default elsewhere ("Y" turns it on). Read when a connection starts. See
 // docs/LATENCY-METRICS.md.
 pub const OPTION_ENABLE_GENTLE_FPS_CONTROL: &str = "enable-gentle-fps-control";
+// Windows viewer, local option: game policy of gentle fps control. While the host reports its
+// pointer captured by a game (Misc.pointer_captured), and for 120 s after a release, the floor is
+// 3/4 of the custom fps, frames present pacing skips do not count as a present overload (only
+// soft-render drops do), a calm tick no longer needs 90 % of received frames shown, and the fps
+// climbs back to min(custom, capacity / 1.2) after 2 calm ticks and 2 s. On by default ("N"
+// turns it off); has no effect on other platforms. Read every status tick while the pointer is
+// captured or held. See docs/LATENCY-METRICS.md.
+pub const OPTION_VIEWER_GAME_FPS_POLICY: &str = "viewer-game-fps-policy";
+// Windows viewer: smooth playout. Received frames are held and released on an even cadence,
+// with a depth from the measured arrival jitter (p95 of the lateness over 10 s, up to
+// `viewer-playout-max-ms`). "smooth" always, "low" never (the existing newest-frame path), empty
+// or "auto": smooth only while the host reports its pointer captured by a game (or released less
+// than 120 s ago) on an internet connection (relay, a public address, or rtt_min >= 8 ms). A
+// per-peer value (the toolbar's Playback item) wins over this local one. No effect on other
+// platforms. Read every status tick. See docs/LATENCY-METRICS.md.
+pub const OPTION_VIEWER_PLAYOUT: &str = "viewer-playout";
+// Windows viewer, local option: the most smooth playout may add, in ms (0-250, default 100).
+// Read when a display's video thread starts.
+pub const OPTION_VIEWER_PLAYOUT_MAX_MS: &str = "viewer-playout-max-ms";
+// Windows viewer, local option, b24: smooth playout releases a frame that arrived at or past its
+// depth (late) on the next slot of the due grid at or after now, and a late frame never restarts
+// the grid (only one early by more than half an interval, or a floor restart, does). On unless
+// "N" ("N": the b23 rule, a late frame due at once). Read when a display's video thread starts.
+pub const OPTION_VIEWER_PLAYOUT_LATE_GRID: &str = "viewer-playout-late-grid";
 // Viewer, local option: send the decode-capacity fps limit as Misc.auto_adjust_fps (upstream
 // tag 28) instead of OptionMessage.custom_fps (roadmap M16), so custom_fps stays the user's
 // setting and the host can tell the two apart. Only to hosts of version 1.2.2 or later, which
@@ -364,6 +427,12 @@ pub const OPTION_VIDEO_SNDBUF_KB: &str = "video-sndbuf-kb";
 // next connection; `rustdesk --option enable-split-session-io N` from a terminal session (never
 // split) turns it off. See docs/LATENCY-METRICS.md.
 pub const OPTION_ENABLE_SPLIT_SESSION_IO: &str = "enable-split-session-io";
+// Windows host, server option, b23 (docs/LATENCY-METRICS.md "Host: TCP video write pacing"): the
+// split writer of an internet viewer's TCP session (not KCP) writes each video frame in chunks
+// at R = clamp(frame / (0.75 x frame interval), k x ref, 2.5 x ref), ref the larger of the
+// encoder's bitrate and the frame bytes queued over 1 s. The value is k (1..=2.5, e.g. "1.25");
+// empty, "0" or invalid: off (the default, one write per frame as before). Read every second.
+pub const OPTION_TCP_VIDEO_PACE: &str = "tcp-video-pace";
 // Host, server option (Config): fast bitrate estimator in shadow mode (roadmap M15). Windows: on
 // unless "N"; other platforms: off unless "Y". Each authorized remote-control or camera
 // connection runs a delay-based congestion estimator fed by its video writes, the TCP meter (when enable-tcp-meter gives one) and the
@@ -374,8 +443,11 @@ pub const OPTION_ENABLE_SPLIT_SESSION_IO: &str = "enable-split-session-io";
 // the shorter slices and the stall reports, once no connection has it on). See
 // docs/LATENCY-METRICS.md.
 pub const OPTION_ENABLE_FAST_ABR_SHADOW: &str = "enable-fast-abr-shadow";
-// Host, server option (Config): fast bitrate adaptation live (roadmap M16). "Y" turns it on;
-// anything else (default) leaves the bitrate to the TestDelay controller. With "Y" each
+// Host, server option (Config): fast bitrate adaptation live (roadmap M16). "Y" turns it on for
+// every connection; empty or "auto" (b23 default) turns it on per connection while that viewer is
+// on the internet, has per-frame feedback, streams one display and the host's pointer is captured
+// by a game (or was released less than 120 s ago), and hands the bitrate back (shadow) when that
+// ends; anything else ("N") leaves the bitrate to the TestDelay controller. With "Y" each
 // connection's estimator (the one enable-fast-abr-shadow runs; "Y" runs it even with the shadow
 // option "N") sets the shared encoder's bitrate within 100-200 ms: the stream takes the lowest
 // target over the connections whose estimator is eligible (one display, ABR on, no frame acks),
@@ -420,8 +492,19 @@ pub const OPTION_ENABLE_UDP_VIDEO: &str = "enable-udp-video";
 pub const OPTION_UDP_VIDEO_SHADOW_EVERY: &str = "udp-video-shadow-every";
 // Windows host, server option, live mode: datagrams the sender puts on the wire back to back
 // before it waits for the pacer (1..=64, "0" = unpaced, every frame at once). Empty or invalid:
-// 8 (about 11 KB). Read at each offer.
+// 8 (about 11 KB); b23: 4 on an internet or forwarded lane with udp-video-pace-wan on. Read at
+// each offer.
 pub const OPTION_UDP_VIDEO_BURST: &str = "udp-video-burst";
+// Windows host, server option, b23 (docs/UDP-VIDEO.md "WAN pacing"): on an internet or forwarded
+// live lane the pacing rate follows the stream instead of the LAN rule: max(frame / 60 ms,
+// clamp(frame / (0.75 x frame interval), 1.5 x ref, udp-video-pace-kmax x ref)) with ref the
+// larger of the encoder's bitrate with FEC and the bytes queued to the lane over 1 s (b24: no
+// longer the viewer's peak per-frame delivery rate, which is only logged). On unless "N" ("N"
+// restores the b22 rule and burst). Read at each offer.
+pub const OPTION_UDP_VIDEO_PACE_WAN: &str = "udp-video-pace-wan";
+// Windows host, server option, b23: the highest multiple of ref the WAN pacing rate takes for a
+// frame (1.5..=10). Empty or invalid: 2.5. Read at each offer.
+pub const OPTION_UDP_VIDEO_PACE_KMAX: &str = "udp-video-pace-kmax";
 // Windows host, server option, live mode: no authenticated datagram from the other end for this
 // many milliseconds ends the lane and video goes back to TCP (200..=10000). Empty or invalid:
 // 1000. Sent to the viewer in the offer, which uses it the same way. Read at each offer.
@@ -441,42 +524,87 @@ pub const OPTION_UDP_VIDEO_FEC_PERCENT: &str = "udp-video-fec-percent";
 //   the rendezvous server), sends datagrams of at most 1024 (IPv4) / 1184 (IPv6) bytes and
 //   marks no DSCP. Any failure leaves the video on the session stream. Read at each offer.
 // - Windows viewer, local option (LocalConfig), on by default: "N" stops advertising internet
-//   lanes (lane v5 instead of v6), so a reconnect keeps a WAN session's video on TCP/KCP. LAN
-//   lanes are unaffected (enable-udp-video governs them).
+//   lanes (lane v5 instead of v7, which also takes forwarded lanes), so a reconnect keeps a WAN
+//   session's video on TCP/KCP. LAN lanes are unaffected (enable-udp-video governs them).
 pub const OPTION_ENABLE_UDP_VIDEO_WAN: &str = "enable-udp-video-wan";
+// Windows viewer, local option, b24 (docs/UDP-VIDEO.md): a live lane's oldest incomplete frame is
+// lost on its timer only when something arrived after its last fragment (the host moved on);
+// while the lane is silent (a cellular stall) it waits up to 400 ms, and frames read out of a
+// stalled queue give no delivery rate sample. On unless "N" ("N": the b23 rule). Read when a lane
+// starts.
+pub const OPTION_UDP_VIDEO_STALL_TOLERANT: &str = "udp-video-stall-tolerant";
+// Forwarded UDP video lane (docs/UDP-VIDEO.md "Forwarded lane"). Windows host, server options,
+// both empty by default (off). With enable-udp-video live or shadow and enable-udp-video-wan=Y,
+// a session the LAN lane refuses (relay included, never WebRTC) gets an internet lane on this
+// fixed UDP port (1024..=65535), which the router forwards to this PC, at the address
+// udp-video-public-host names (a DNS name or IPv4 address, resolved at each offer). Only a
+// viewer of lane v7 gets it; the viewer sends HELLO first, so it works behind a CGNAT. A busy
+// port or an unresolved name leaves the video on the session stream. Read at each offer.
+pub const OPTION_UDP_VIDEO_PORT: &str = "udp-video-port";
+pub const OPTION_UDP_VIDEO_PUBLIC_HOST: &str = "udp-video-public-host";
 // Per-frame video feedback (roadmap M23, docs/UDP-VIDEO.md "Per-frame feedback"). The same key
 // on both sides:
-// - Windows host, server option (Config), off by default: "Y" advertises
+// - Windows host, server option (Config), on by default since b23 ("N" turns it off): advertises
 //   Features.video_feedback to remote-control viewers, records each video frame's send time
 //   and size, and takes the viewer's feedback batches: one-way queueing delay (`q_owd`), GCC
-//   trendline, jitter, the viewer's own delay, UDP loss. Measurement only unless
-//   video-feedback-qos is "Y". Read at each login.
+//   trendline, jitter, the viewer's own delay, UDP loss, and (b23) the peak per-frame delivery
+//   rate of a live lane. Measurement only when video-feedback-qos is "N". Read at each login.
 // - Windows viewer, local option (LocalConfig), on by default: "N" sends no feedback even to a
 //   host that asks for it. Read at each login.
 pub const OPTION_ENABLE_VIDEO_FEEDBACK: &str = "enable-video-feedback";
-// Windows host, server option, off by default (M23): "Y" lets the viewer's feedback steer the
-// host: the queueing delay and UDP datagram loss it reports go into video_qos's delay sample,
-// and a live UDP lane whose frames keep getting lost after FEC goes back to TCP. Needs
-// enable-video-feedback=Y. Read every second.
+// Windows host, server option, on by default since b23 ("N" turns it off) (M23): the viewer's
+// feedback steers the host: the queueing delay and UDP datagram loss it reports go into
+// video_qos's delay sample, and a live UDP lane whose frames keep getting lost after FEC goes back
+// to TCP. Needs enable-video-feedback. Read every second.
 pub const OPTION_VIDEO_FEEDBACK_QOS: &str = "video-feedback-qos";
 // Windows host, server option, off by default (M23): "Y" adapts the FEC parity of a live UDP
 // lane to the datagram loss the viewer's feedback reports: clamp(10, 50, 2 x loss% + 5),
 // raised at once, lowered after 2 s. Needs enable-video-feedback=Y and a lane with parity
 // (viewer lane v4, udp-video-fec-percent not "0"). Read every second.
 pub const OPTION_UDP_VIDEO_FEC_ADAPTIVE: &str = "udp-video-fec-adaptive";
-// Windows host, server option, off by default (roadmap M22, docs/UDP-VIDEO.md "RFI"): "Y" repairs
-// a live UDP lane's frame loss by reference frame invalidation instead of a key frame. The
+// Windows host, server option, on by default since b23 ("N" turns it off) (roadmap M22,
+// docs/UDP-VIDEO.md "RFI"): repairs a live UDP lane's frame loss by reference frame invalidation
+// instead of a key frame. b23: HEVC on NVIDIA is opened as the NV SDK driver from the start
+// (unless it is scaled for the stream size or failed in this process), so no capture restart
+// switches to it when a lane comes. The
 // viewer's loss report then invalidates the lost frames on the encoder and the next frame,
 // flagged RECOVERY_POINT on that lane only, references only frames the viewer has; when that is
-// not possible (more than 4 frames since the loss, H.264, no NVENC support) a key frame repairs
-// it as before. Needs an NVIDIA GPU with the HEVC codec and a viewer of lane v5: while such a
-// lane is offered, HEVC on NVIDIA is encoded by the NV SDK driver of hwcodec (DPB 5, one
+// not possible (more frames since the loss than the DPB minus one, H.264, no NVENC support) a key
+// frame repairs it as before. Needs an NVIDIA GPU with the HEVC codec and a viewer of lane v5:
+// while such a lane is offered, HEVC on NVIDIA is encoded by the NV SDK driver of hwcodec (b24:
+// DPB up to 15, the HEVC level 5.1 limit for the size less the current picture, falling back
+// to 8 and 5; one
 // reference, forced IDRs and encode_last) instead of FFmpeg nvenc (an NV SDK driver encoder that
 // hwcodec picked itself gets the same settings), switched at the next encoder start or by a
 // capture restart; a failing NV SDK driver with RFI goes back to the encoder as before for the
 // process. Without such a lane every encoder opens as upstream. Read at each offer and when an
 // encoder is created.
 pub const OPTION_ENABLE_NVENC_RFI: &str = "enable-nvenc-rfi";
+// Host stream resolution (b23, docs/LATENCY-METRICS.md "Stream size"). Windows host, server option
+// (Config), on by default: "N" streams every display at its own size (and restarts the encoder on
+// every display mode change, as before). Otherwise a display captured through DXGI with a texture
+// encoder on hwcodec's FFmpeg or MFX driver is encoded at most at the largest screen of its
+// viewers (fork viewers report it at login; stream-max-resolution caps all of them), scaled down
+// on the GPU, aspect kept, never up; the host reports the display at that size and maps mouse
+// and cursor coordinates. With no size to go by (stock or Android viewers, no cap) a display mode
+// change of the same aspect ratio that is not smaller keeps the encoder's size. A display mode
+// change that keeps the stream size re-duplicates the output without restarting the encoder.
+// Read when an encoder opens.
+pub const OPTION_STREAM_SCALE: &str = "stream-scale";
+// Host, server option (Config), empty by default: the largest stream size, "WIDTHxHEIGHT" (e.g.
+// "1920x1080"), for every viewer including stock and Android ones. Only where stream-scale applies.
+// Read when an encoder opens.
+pub const OPTION_STREAM_MAX_RESOLUTION: &str = "stream-max-resolution";
+// Viewer, per-peer toggle option ("Native stream resolution"), off by default: "Y" asks the host to
+// stream its displays at their own size instead of the largest local screen. Sent at login and
+// when toggled.
+pub const OPTION_NATIVE_STREAM: &str = "native-stream";
+// b32 viewer, local option: on unless "N". On every connection to a host that advertises
+// platform_additions "vdisplay_follow", the viewer asks for its own screen (the monitor of the
+// session window, else the primary one: size and refresh rate) on the host's current display and
+// sets its custom fps to that rate. The host applies the size and rate to its RustDesk IDD
+// displays only. Read when the peer info arrives.
+pub const OPTION_AUTO_MATCH_LOCAL_DISPLAY: &str = "auto-match-local-display";
 
 // DEFAULT_DISPLAY_SETTINGS, OVERWRITE_DISPLAY_SETTINGS
 pub const OPTION_AUTO_FORWARD_MICROPHONE: &str = "allow-auto-forward-microphone";
@@ -547,7 +675,12 @@ pub const KEYS_LOCAL_SETTINGS: &[&str] = &[
     OPTION_ENABLE_AUTO_GAME_MODE,
     OPTION_ENABLE_VIEWER_PRESENT_PACING,
     OPTION_ENABLE_GENTLE_FPS_CONTROL,
+    OPTION_VIEWER_GAME_FPS_POLICY,
+    OPTION_VIEWER_PLAYOUT,
+    OPTION_VIEWER_PLAYOUT_MAX_MS,
+    OPTION_VIEWER_PLAYOUT_LATE_GRID,
     OPTION_ENABLE_FPS_CAP_SPLIT,
+    OPTION_AUTO_MATCH_LOCAL_DISPLAY,
     OPTION_ENABLE_VIEWER_PRIORITY_BOOST,
     OPTION_ENABLE_VIEWER_DECODE_NO_OUTPUT,
     OPTION_ENABLE_ANDROID_SURFACE_DECODE,
@@ -555,6 +688,7 @@ pub const KEYS_LOCAL_SETTINGS: &[&str] = &[
     OPTION_AUDIO_TARGET_MS,
     OPTION_ENABLE_UDP_VIDEO,
     OPTION_ENABLE_UDP_VIDEO_WAN,
+    OPTION_UDP_VIDEO_STALL_TOLERANT,
     OPTION_ENABLE_VIDEO_FEEDBACK,
     OPTION_DISABLE_GROUP_PANEL,
     OPTION_DISABLE_DISCOVERY_PANEL,

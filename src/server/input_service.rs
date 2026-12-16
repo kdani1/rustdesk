@@ -55,6 +55,7 @@ fn pointer_captured_message(captured: bool) -> Message {
 #[cfg(windows)]
 fn check_pointer_captured(sp: &MouseCursorService, state: &mut StateCursor) {
     let captured = crate::platform::windows::is_pointer_captured();
+    super::video_qos::fast::on_pointer_captured(captured);
     if captured != state.pointer_captured {
         state.pointer_captured = captured;
         super::log::info!("pointer captured: {captured}");

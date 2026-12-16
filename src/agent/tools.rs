@@ -142,7 +142,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "run",
-            "description": "Run ONE command in a remote terminal (PowerShell on Windows hosts) and return its captured output and exit code. The session is shown on the host; nothing is hidden.",
+            "description": "Run ONE command in a remote terminal (PowerShell on Windows hosts, the login shell, e.g. zsh or bash, on macOS and Linux hosts) and return its captured output and exit code. The session is shown on the host; nothing is hidden.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -465,13 +465,22 @@ fn run(args: &Value) -> Result<String, String> {
         // the result. ';' separates the statements, the trailing CR submits, and
         // try/catch keeps the end marker printing even if the command throws.
         // Commands with embedded newlines are not supported by this one-line form.
-        s.session.send_terminal_input(
-            tid,
+        // macOS and Linux hosts open the user's POSIX login shell (zsh, bash), which
+        // cannot parse the PowerShell line: there the markers come from printf with
+        // the marker split across two arguments (same echo-safety as above), and
+        // `{ ...; }` keeps the command's own exit status for the end marker.
+        let input = if is_posix_platform(&PeerConfig::load(&peer_id).info.platform) {
+            format!(
+                "printf '%s%s\\n' '__RD' '_BEGIN_{nonce}__'; {{ {command} ; }}; printf '%s%s%s\\n' '__RD' '_END_{nonce}_' \"$?\"\r",
+                nonce = nonce, command = command
+            )
+        } else {
             format!(
                 "Remove-Module PSReadLine -EA 0; $ProgressPreference='SilentlyContinue'; Write-Output ('__RD'+'_BEGIN_{nonce}__'); try {{ {command} }} catch {{ Write-Output ('ERR: ' + $_) }}; Write-Output ('__RD'+'_END_{nonce}_'+$LASTEXITCODE)\r",
                 nonce = nonce, command = command
-            ),
-        );
+            )
+        };
+        s.session.send_terminal_input(tid, input);
 
         // Poll for the end marker.
         let deadline = std::time::Instant::now() + timeout;
@@ -519,6 +528,14 @@ fn run(args: &Value) -> Result<String, String> {
     })();
     s.session.close();
     result
+}
+
+/// Whether a peer's stored platform (`PeerConfig.info.platform`, saved at login)
+/// runs a POSIX shell in its terminal. Unknown or empty: Windows (PowerShell), as
+/// before this check existed.
+fn is_posix_platform(platform: &str) -> bool {
+    let p = platform.to_ascii_lowercase();
+    p.contains("mac") || p.contains("linux")
 }
 
 /// Text strictly between the BEGIN marker line and the END marker.

@@ -36,6 +36,12 @@ const RTT_SAMPLES: usize = 10;
 const MAX_SHOWN_GAP: Duration = Duration::from_secs(1);
 // A shown gap longer than this is a stutter (`gap50`).
 const STUTTER_GAP: Duration = Duration::from_millis(50);
+// One refresh period at 60 Hz, in microseconds: `would_late_17` / `would_late_33` count frames
+// that arrived more than one / two of them after the best frame.
+const REFRESH_60HZ_US: u32 = 16_667;
+// UI hand-offs closer than half a 60 Hz refresh to the previous one (`close8`): most likely
+// both land in the same refresh, so one of them is never on screen.
+const CLOSE_HANDOFF: Duration = Duration::from_millis(8);
 
 lazy_static::lazy_static! {
     // Keyed by `stream_key()` of a video thread's queue, so concurrent sessions do not mix.
@@ -158,6 +164,32 @@ fn format_min_p50_max(s: Option<Summary>) -> String {
     }
 }
 
+/// `late=` as "p50/p95/p99" ms (or "n/a"), and how many samples exceed one and two 60 Hz
+/// refresh periods; b24: and 50 and 100 ms (`would_late_50` / `would_late_100`: what a smooth
+/// playout cap of that many ms would leave late).
+fn late_report(late: &Samples) -> (String, usize, usize, usize, usize) {
+    if late.0.is_empty() {
+        return ("n/a".to_owned(), 0, 0, 0, 0);
+    }
+    let mut v = late.0.clone();
+    v.sort_unstable();
+    let n = v.len();
+    let at = |p: f64| v[((p * n as f64).ceil() as usize).clamp(1, n) - 1];
+    let over = |us: u32| n - v.partition_point(|x| *x <= us);
+    (
+        format!(
+            "{:.1}/{:.1}/{:.1}",
+            us_to_ms(at(0.5)),
+            us_to_ms(at(0.95)),
+            us_to_ms(at(0.99))
+        ),
+        over(REFRESH_60HZ_US),
+        over(2 * REFRESH_60HZ_US),
+        over(50_000),
+        over(100_000),
+    )
+}
+
 /// Identifies one video thread. io_loop and the decoder thread share the queue `Arc`.
 pub fn stream_key<T>(queue: &Arc<T>) -> usize {
     Arc::as_ptr(queue) as *const () as usize
@@ -195,10 +227,20 @@ pub struct DecodedFrame {
     pub paced: bool,
     // Decoded without output (`DecodeOutput::DecodedNoOutput`): no conversion was done.
     pub no_output: bool,
+    // Smooth playout: held before the decode, and waited for the due time before the UI
+    // callback. Left out of `queue` and `to_ui`; `total` keeps them.
+    pub hold_us: u64,
+    pub release_us: u64,
+    /// Viewer release gate (`client::release_gate`): None = gate off, or the frame bypassed it
+    /// before its need was computed; `Some(us)` = eligible, waited `us` (0: not held). The wait
+    /// is part of `release_us`, so `to_ui` leaves it out and `total_to_ui(est)` keeps it.
+    pub gate_us: Option<u64>,
 }
 
 struct StreamLatency {
     display: usize,
+    /// b30 (B30-SPEC 1.1): the session's `prof= flags= caps=` fields (`set_lane_field`).
+    lane: String,
     base: Instant,
     pending: VecDeque<Pending>,
     last_pts: Option<i64>,
@@ -246,6 +288,16 @@ struct StreamLatency {
     gap50: usize,
     gap_long: usize,
     gap_max: Duration,
+    // Arrival lateness of each decoded frame: transit over the clock anchor, without the
+    // `rtt_min/2` that `net+server(est)` adds.
+    late: Samples,
+    // UI hand-offs less than `CLOSE_HANDOFF` after the previous one, this window.
+    close8: usize,
+    // Release gate: the waits of shown frames the gate was eligible for (`gate_us` Some), and
+    // how many of them waited. Only printed when the window had any.
+    gate: Samples,
+    gate_n: usize,
+    gate_held: usize,
     seq: u64,
     latest: Option<serde_json::Value>,
 }
@@ -255,6 +307,7 @@ impl StreamLatency {
         let now = Instant::now();
         Self {
             display,
+            lane: String::new(),
             base: now,
             pending: VecDeque::new(),
             last_pts: None,
@@ -288,6 +341,11 @@ impl StreamLatency {
             gap50: 0,
             gap_long: 0,
             gap_max: Duration::ZERO,
+            late: Default::default(),
+            close8: 0,
+            gate: Default::default(),
+            gate_n: 0,
+            gate_held: 0,
             seq: 0,
             latest: None,
         }
@@ -376,6 +434,11 @@ impl StreamLatency {
         Some(extra + floor)
     }
 
+    fn late_us(&self, transit_us: i64) -> Option<u64> {
+        let anchor = self.anchor_buckets.iter().map(|(_, min)| *min).min()?;
+        Some((transit_us - anchor).max(0) as u64)
+    }
+
     // What every decoded frame records: its pending entry and its `net+server(est)` sample.
     fn on_decoded(
         &mut self,
@@ -397,6 +460,9 @@ impl StreamLatency {
             self.net_srv.push(net);
             self.last_net_us = Some(net.as_micros() as u64);
         }
+        if let Some(late) = pending.as_ref().and_then(|p| self.late_us(p.transit_us)) {
+            self.late.push(Duration::from_micros(late));
+        }
         (pending, net)
     }
 
@@ -412,11 +478,22 @@ impl StreamLatency {
         self.decode
             .push(frame.decode_end.saturating_duration_since(frame.decode_start));
         if let Some(p) = &pending {
-            self.queue.push(frame.dequeued.saturating_duration_since(p.recv));
+            self.queue.push(
+                frame
+                    .dequeued
+                    .saturating_duration_since(p.recv)
+                    .saturating_sub(Duration::from_micros(frame.hold_us)),
+            );
         }
         if ui_dropped {
             self.ui_dropped += 1;
             return;
+        }
+        if self
+            .last_shown
+            .map_or(false, |last| ui_done.saturating_duration_since(last) < CLOSE_HANDOFF)
+        {
+            self.close8 += 1;
         }
         if ui_replaced {
             self.ui_replaced += 1;
@@ -443,8 +520,18 @@ impl StreamLatency {
             self.prev_shown = self.last_shown;
         }
         self.last_shown = Some(ui_done);
-        self.to_ui
-            .push(ui_done.saturating_duration_since(frame.decode_end));
+        if let Some(us) = frame.gate_us {
+            self.gate.push(Duration::from_micros(us));
+            self.gate_n += 1;
+            if us > 0 {
+                self.gate_held += 1;
+            }
+        }
+        self.to_ui.push(
+            ui_done
+                .saturating_duration_since(frame.decode_end)
+                .saturating_sub(Duration::from_micros(frame.release_us)),
+        );
         if let (Some(p), Some(net)) = (pending, net) {
             self.total.push(net + ui_done.saturating_duration_since(p.recv));
         }
@@ -485,8 +572,11 @@ impl StreamLatency {
             let rate = |n: usize| (secs > 0.0).then(|| n as f64 / secs);
             let fmt_rate = |n: usize| rate(n).map_or("n/a".to_owned(), |r| format!("{:.1}", r));
             let skipped = c.decoded.saturating_sub(c.shown);
-            let line = format!(
-                "LATENCY client display={} codec={} hw={} pacing={} fps={:.1} net+server(est)={} queue={} decode={} to_ui={} ui_take={} total_to_ui(est)={} offset_err<={} queue_len={} ui_dropped={} ui_replaced={} rtt_min={} rx_fps={} dec_fps={} shown_fps={} skip={} decode_skip={} decode_skip_conv={} noout={} owed_lost={} recheck_rej={} rej_before={} shown_gap={} gap50={} gap_long={} gap_max_ms={} discard={} dec_fail={} via={} render={}",
+            let (late, late_17, late_33, late_50, late_100) = late_report(&self.late);
+            // b24: shown frames not followed by another hand-off within half a refresh.
+            let onscreen = c.displayed().saturating_sub(self.close8);
+            let mut line = format!(
+                "LATENCY client display={} codec={} hw={} pacing={} fps={:.1} net+server(est)={} queue={} decode={} to_ui={} ui_take={} total_to_ui(est)={} offset_err<={} queue_len={} ui_dropped={} ui_replaced={} rtt_min={} rx_fps={} dec_fps={} shown_fps={} skip={} decode_skip={} decode_skip_conv={} noout={} owed_lost={} recheck_rej={} rej_before={} shown_gap={} gap50={} gap_long={} gap_max_ms={} late={} would_late_17={} would_late_33={} would_late_50={} would_late_100={} close8={} onscreen_fps={} discard={} dec_fail={} via={} render={}",
                 self.display,
                 self.codec.map_or("-".to_owned(), |c| c.to_string()),
                 self.gpu_texture,
@@ -518,6 +608,13 @@ impl StreamLatency {
                 self.gap50,
                 self.gap_long,
                 self.gap_max.as_millis(),
+                late,
+                late_17,
+                late_33,
+                late_50,
+                late_100,
+                self.close8,
+                fmt_rate(onscreen),
                 c.discarded,
                 c.failed,
                 if self.via.is_empty() { "?" } else { self.via },
@@ -531,6 +628,23 @@ impl StreamLatency {
                     "soft"
                 },
             );
+            // Release gate: only when the window had eligible frames, so a session with the
+            // gate off logs the line as before.
+            if self.gate_n > 0 {
+                if let Some(g) = self.gate.summary() {
+                    line.push_str(&format!(
+                        " gate={:.1}/{:.1} gate_held={:.1}",
+                        us_to_ms(g.p50),
+                        us_to_ms(g.p95),
+                        self.gate_held as f64 * 100.0 / self.gate_n as f64
+                    ));
+                }
+            }
+            // b30 (B30-SPEC 1.1): the session's A/B profile fields, last.
+            if !self.lane.is_empty() {
+                line.push(' ');
+                line.push_str(&self.lane);
+            }
             let round1 = |v: f64| (v * 10.0).round() / 10.0;
             self.seq += 1;
             self.latest = Some(serde_json::json!({
@@ -569,6 +683,11 @@ impl StreamLatency {
         self.gap50 = 0;
         self.gap_long = 0;
         self.gap_max = Duration::ZERO;
+        self.late.clear();
+        self.close8 = 0;
+        self.gate.clear();
+        self.gate_n = 0;
+        self.gate_held = 0;
         report
     }
 }
@@ -606,6 +725,18 @@ pub fn refresh_streams(
         None
     } else {
         Some(serde_json::Value::Object(out).to_string())
+    }
+}
+
+/// b30 (B30-SPEC 1.1): io_loop, once per second: the session's `prof= flags= caps=` fields,
+/// appended to stream `key`'s `LATENCY client display=` lines.
+pub fn set_lane_field(key: usize, field: &str) {
+    if let Ok(mut map) = STREAMS.lock() {
+        if let Some(s) = map.get_mut(&key) {
+            if s.lane != field {
+                s.lane = field.to_owned();
+            }
+        }
     }
 }
 
@@ -1042,12 +1173,30 @@ mod tests {
         assert_eq!(s.counts_secs, 0.0);
     }
 
+    /// b30 (review, B30-SPEC 1.1): the session's `prof= flags= caps=` fields end the line once
+    /// io_loop set them; without them the line is as before.
+    #[test]
+    fn b30_client_latency_line_carries_profile_fields() {
+        let mut s = StreamLatency::new(0);
+        s.frames = 1;
+        let line = s.maybe_report(s.window_start + REPORT_INTERVAL).unwrap();
+        assert!(line.ends_with("render=soft"), "{line}");
+        s.lane = "prof=B flags=p caps=18".to_owned();
+        s.frames = 1;
+        let line = s.maybe_report(s.window_start + REPORT_INTERVAL).unwrap();
+        assert!(line.ends_with(" render=soft prof=B flags=p caps=18"), "{line}");
+    }
+
     fn pacer() -> super::super::PresentPacer {
         super::super::PresentPacer::new(Arc::new(super::super::PresentPacing {
             enabled: true,
             key_frames_pending: Default::default(),
             newest_pts: std::sync::atomic::AtomicI64::new(i64::MIN),
             decode_no_output: true,
+            playout: std::sync::atomic::AtomicU8::new(
+                super::super::playout::DECISION_UNSUPPORTED,
+            ),
+            arrivals: Default::default(),
         }))
     }
 
@@ -1147,6 +1296,9 @@ mod tests {
             surface: false,
             paced: true,
             no_output: pts == 0,
+            hold_us: 0,
+            release_us: 0,
+            gate_us: None,
         };
         s.on_frame_skipped(frame(0, t0 + Duration::from_millis(2)), 1);
         s.on_frame_done(
@@ -1183,6 +1335,9 @@ mod tests {
             surface: false,
             paced: true,
             no_output,
+            hold_us: 0,
+            release_us: 0,
+            gate_us: None,
         };
         s.on_frame_skipped(frame(true, t0, 1), 1);
         s.on_frame_skipped(frame(false, t0 + Duration::from_millis(5), 6), 1);
@@ -1208,6 +1363,9 @@ mod tests {
             surface: false,
             paced: true,
             no_output: false,
+            hold_us: 0,
+            release_us: 0,
+            gate_us: None,
         };
         s.on_frame_done(frame(ms(0)), ms(0), false, false, 0);
         s.on_frame_done(frame(ms(17)), ms(17), false, false, 0);
@@ -1233,6 +1391,9 @@ mod tests {
             surface: false,
             paced: true,
             no_output: false,
+            hold_us: 0,
+            release_us: 0,
+            gate_us: None,
         };
         for at in [0, 16, 76, 92, 1292, 1308] {
             s.on_frame_done(frame(ms(at)), ms(at), false, false, 0);
@@ -1241,5 +1402,96 @@ mod tests {
         assert_eq!(s.gap_max, Duration::from_millis(1200));
         let line = s.maybe_report(s.window_start + REPORT_INTERVAL).unwrap();
         assert!(line.contains(" gap50=1 gap_long=1 gap_max_ms=1200 "), "{line}");
+    }
+
+    #[test]
+    fn latency_late_counts_frames_behind_the_best_one() {
+        let mut s = StreamLatency::new(0);
+        let t0 = s.base + Duration::from_millis(1000);
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let frame = |pts: i64, at: Instant| DecodedFrame {
+            pts: Some(pts),
+            dequeued: at,
+            decode_start: at,
+            decode_end: at,
+            format: CodecFormat::H265,
+            gpu_texture: true,
+            surface: false,
+            paced: true,
+            no_output: false,
+            hold_us: 0,
+            release_us: 0,
+            gate_us: None,
+        };
+        // On time, 20 ms late, then 40 ms late right behind it: the last two are handed to
+        // the UI 3 ms apart.
+        for (pts, at) in [(0, 0), (17, 37), (33, 73)] {
+            s.on_received(pts, ms(at));
+        }
+        for (pts, at) in [(0, 1), (17, 74), (33, 77)] {
+            s.on_frame_done(frame(pts, ms(at)), ms(at), false, false, 0);
+        }
+        let line = s.maybe_report(s.window_start + REPORT_INTERVAL).unwrap();
+        assert!(
+            line.contains(
+                " late=20.0/40.0/40.0 would_late_17=2 would_late_33=1 would_late_50=0 \
+                 would_late_100=0 close8=1 onscreen_fps=n/a "
+            ),
+            "{line}"
+        );
+    }
+
+    /// Release gate (T22): without eligible frames the line has no `gate=`; with them it ends
+    /// in `gate=<p50/p95 ms> gate_held=<pct>` (before the b30 profile fields).
+    #[test]
+    fn latency_release_gate_client_line_suffix() {
+        let frame = |at: Instant, gate_us: Option<u64>| DecodedFrame {
+            pts: None,
+            dequeued: at,
+            decode_start: at,
+            decode_end: at,
+            format: CodecFormat::H265,
+            gpu_texture: true,
+            surface: false,
+            paced: true,
+            no_output: false,
+            hold_us: 0,
+            release_us: gate_us.unwrap_or(0),
+            gate_us,
+        };
+        let mut s = StreamLatency::new(0);
+        let t0 = s.base + Duration::from_millis(1000);
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        for i in 0..4u64 {
+            s.on_frame_done(frame(ms(i * 17), None), ms(i * 17), false, false, 0);
+        }
+        let line = s.maybe_report(s.window_start + REPORT_INTERVAL).unwrap();
+        assert!(!line.contains("gate"), "{line}");
+        assert!(line.ends_with("render=texture"), "{line}");
+        // Four eligible frames, one held 1.5 ms; one frame bypassed (None) does not count.
+        let mut s = StreamLatency::new(0);
+        let t0 = s.base + Duration::from_millis(1000);
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        for (i, g) in [Some(0), Some(1500), Some(0), None, Some(0)].into_iter().enumerate() {
+            let at = ms(i as u64 * 17);
+            s.on_frame_done(frame(at, g), at, false, false, 0);
+        }
+        let line = s.maybe_report(s.window_start + REPORT_INTERVAL).unwrap();
+        assert!(line.ends_with(" render=texture gate=0.0/1.5 gate_held=25.0"), "{line}");
+        // The next window starts clean.
+        s.frames = 1;
+        let line = s.maybe_report(s.window_start + REPORT_INTERVAL).unwrap();
+        assert!(!line.contains("gate"), "{line}");
+    }
+
+    /// b24: the frames a 50 or 100 ms playout cap would leave late.
+    #[test]
+    fn latency_b24_would_late_50_and_100() {
+        let mut late = Samples::default();
+        for ms in [0u64, 20, 49, 51, 80, 101, 300] {
+            late.push(Duration::from_millis(ms));
+        }
+        let (_, l17, l33, l50, l100) = late_report(&late);
+        assert_eq!((l17, l33, l50, l100), (6, 5, 4, 2));
     }
 }

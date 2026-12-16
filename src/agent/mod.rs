@@ -29,11 +29,24 @@ mod handler;
 mod input_stub;
 mod mcp;
 mod tools;
+// Harness Tier R: `rustdesk-agent view`, the headless measuring viewer (see view.rs).
+mod view;
+mod view_log;
+// `view --input-probe`: the end-to-end input-lag probe (harness inputlag/DESIGN.md).
+pub(crate) mod view_probe;
+pub(crate) mod view_metrics;
 
 /// Entry point called by the rustdesk-agent binary. Initializes the client core
 /// (as the interactive user, so config resolves to %APPDATA%\RustDesk) and then
 /// serves MCP over stdio until stdin closes.
 pub fn run() {
+    // `rustdesk-agent view ...`: the measuring viewer, before any logger or MCP setup (it
+    // installs its own logger; `view` is a plain first argument, so common.rs's `--` argument
+    // keys see the same process kind as MCP mode).
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("view") {
+        std::process::exit(view::main(&args[2..]));
+    }
     if !crate::common::global_init() {
         eprintln!("[rustdesk-agent] global_init() failed");
         std::process::exit(1);

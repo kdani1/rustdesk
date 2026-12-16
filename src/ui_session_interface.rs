@@ -33,7 +33,7 @@ use std::{
     ops::{Deref, DerefMut},
     str::FromStr,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, RwLock,
     },
     time::SystemTime,
@@ -76,6 +76,9 @@ pub struct Session<T: InvokeUiSession> {
     pub reconnect_count: Arc<AtomicUsize>,
     pub last_audit_note: Arc<Mutex<String>>,
     pub audit_guid: Arc<Mutex<String>>,
+    // b32: the connect-time auto-match (`try_auto_match_local_display`) ran in this session;
+    // shared by its login rounds, so reconnects do not repeat it.
+    pub auto_matched: Arc<AtomicBool>,
     // Every cursor shape as the peer sent it, compressed, by the id the UI knows it by. The
     // peer sends a shape once, and a window asks for it whenever it has to draw it again.
     #[cfg(feature = "flutter")]
@@ -1586,6 +1589,99 @@ impl<T: InvokeUiSession> Session<T> {
         self.change_resolution(display, w, h);
     }
 
+    /// b32 (R3): once per session, toward a host that advertises "vdisplay_follow", sets this
+    /// viewer's own screen: the session's custom fps becomes the refresh rate of the local
+    /// monitor (the one of the session window, else the primary one) as the user's own setting
+    /// (saved for the peer, as the toolbar saves it, so the quality dialog shows the fps in
+    /// effect and does not send an older one back on Close), and when the host's current display
+    /// is one of its RustDesk IDD displays (platform_additions), one auto-match request with the
+    /// local size and that rate goes out for it. Returns true when the host's current display is
+    /// such an IDD display: the display's saved custom resolution is then not replayed (on the
+    /// first round the auto-match takes its place; on a reconnect round the host kept the latest
+    /// explicit setting, which a replay without a user action would override). False elsewhere
+    /// (a physical or Amyuni display keeps today's replay).
+    /// Off with the local option "auto-match-local-display" = "N", and off Windows (no local
+    /// mode is read there).
+    fn try_auto_match_local_display(&self, pi: &PeerInfo) -> bool {
+        if LocalConfig::get_option(base::config::keys::OPTION_AUTO_MATCH_LOCAL_DISPLAY) == "N"
+            || !crate::client::host_vdisplay_follow(&pi.platform_additions)
+            || !crate::common::is_support_multi_ui_session_num(get_version_number(&pi.version))
+        {
+            return false;
+        }
+        let display = pi.current_display;
+        let is_idd = pi.displays.get(display as usize).map_or(false, |d| {
+            crate::client::host_idd_display(&pi.platform_additions, &d.name)
+        });
+        let Some((monitor, source, width, height, hz)) = crate::client::local_screen_mode() else {
+            log::info!("LATENCY vdisplay follow viewer: no local screen mode, no auto-match");
+            return false;
+        };
+        // Reconnect rounds (silent or manual) send nothing: only the first round is "the
+        // connection"; a repeat would override another viewer's later explicit setting.
+        if self.auto_matched.swap(true, Ordering::SeqCst) {
+            log::info!(
+                "LATENCY vdisplay follow viewer: reconnect round, no auto-match (display {} idd {})",
+                display,
+                is_idd
+            );
+            return is_idd;
+        }
+        // 0 and 1 mean "the hardware's default rate": the size alone then, at the host's rate.
+        let mut fps = crate::client::auto_match_fps(hz);
+        if fps > 0 {
+            // The same cap the login options apply on the public server without a direct link;
+            // the auto-match asks the same rate, so the display is set once, at the stream's rate.
+            let allow_more =
+                !crate::using_public_server() || self.lc.read().unwrap().direct == Some(true);
+            if !allow_more {
+                fps = fps.min(30);
+            }
+        }
+        if is_idd {
+            // Neither saves nor clears the saved custom resolution when the host's SwitchDisplay
+            // for the new size comes (`set_custom_resolution`): no display has index -1.
+            *self.last_change_display.lock().unwrap() = ChangeDisplayRecord::new(-1, 0, 0);
+            let mut misc = Misc::new();
+            misc.set_change_display_resolution(DisplayResolution {
+                display,
+                resolution: Some(Resolution {
+                    width: width as _,
+                    height: height as _,
+                    refresh_hz: fps,
+                    auto_match: true,
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            });
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            self.send(Data::Message(msg));
+        }
+        if fps > 0 {
+            let msg = self.lc.write().unwrap().set_custom_fps(fps, true);
+            self.send(Data::Message(msg));
+        }
+        log::info!(
+            "LATENCY vdisplay follow viewer: display {} idd {}: {} (local {} {} {}x{} at {} Hz), custom fps {}",
+            display,
+            is_idd,
+            if is_idd {
+                format!("auto-match {}x{}@{}", width, height, fps)
+            } else {
+                "no auto-match (not a RustDesk IDD display)".to_owned()
+            },
+            source,
+            monitor,
+            width,
+            height,
+            hz,
+            if fps > 0 { fps.to_string() } else { "unchanged".to_owned() }
+        );
+        is_idd
+    }
+
     fn do_change_resolution(&self, display: i32, width: i32, height: i32) {
         let mut misc = Misc::new();
         let resolution = Resolution {
@@ -1776,6 +1872,25 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     }
     #[cfg(all(feature = "vram", feature = "flutter"))]
     fn on_texture(&self, display: usize, texture: *mut c_void);
+    /// DComp video overlay (`platform::windows_video_overlay`): whether this UI may show
+    /// `display` through the overlay (exactly one view in the process, showing only this
+    /// display, with texture rendering). `Err(reason)` keeps the Flutter path.
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+    fn video_overlay_check(&self, _display: usize) -> Result<(), &'static str> {
+        Err("no_ui")
+    }
+    /// The view shows exactly `display` (the overlay may re-feed it the last texture).
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+    fn video_overlay_shows(&self, _display: usize) -> bool {
+        false
+    }
+    /// The session's dialog events (the overlay stays off while a dialog may be up).
+    #[cfg(all(windows, feature = "vram", feature = "flutter"))]
+    fn video_overlay_dialogs(
+        &self,
+    ) -> Option<std::sync::Arc<crate::client::video_overlay::DialogState>> {
+        None
+    }
     fn set_multiple_windows_session(&self, sessions: Vec<WindowsSession>);
     fn set_current_display(&self, disp_idx: i32);
     #[cfg(feature = "flutter")]
@@ -1864,7 +1979,11 @@ impl<T: InvokeUiSession> Interface for Session<T> {
                 return;
             }
             if !self.is_view_camera() {
-                self.try_change_init_resolution(pi.current_display);
+                // b32: the viewer's own screen on a host's RustDesk IDD display (once per
+                // session), else the saved one.
+                if !self.try_auto_match_local_display(&pi) {
+                    self.try_change_init_resolution(pi.current_display);
+                }
                 let p = self.lc.read().unwrap().should_auto_login();
                 if !p.is_empty() {
                     input_os_password(p, true, self.clone());

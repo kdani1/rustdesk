@@ -303,7 +303,13 @@ pub fn session_close(session_id: SessionID) {
     // The raw-input thread holds a clone of the session; end it with the session.
     #[cfg(windows)]
     crate::platform::windows_raw_mouse::stop(&session_id.to_string());
-    if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
+    let removed = sessions::remove_session_by_session_id(&session_id);
+    // The DComp video overlay takes its visuals down (no-op unless it ran in this process).
+    // After the removal: the closed session's visuals go at once (no view to re-feed), those
+    // of a session still alive after a re-feed.
+    #[cfg(all(windows, target_arch = "x86_64", feature = "vram"))]
+    crate::platform::windows_video_overlay::session_closed();
+    if let Some(session) = removed {
         // `release_remote_keys` is not required for mobile platforms in common cases.
         // But we still call it to make the code more stable.
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -1406,9 +1412,11 @@ pub fn session_set_raw_relative_mouse(session_id: SessionID, enable: bool) -> Sy
         let owner = session_id.to_string();
         if !enable {
             crate::platform::windows_raw_mouse::stop(&owner);
+            crate::platform::windows_raw_mouse::log_request(&owner, false, 1);
             return SyncReturn(1);
         }
         let Some(session) = sessions::get_session_by_session_id(&session_id) else {
+            crate::platform::windows_raw_mouse::log_request(&owner, true, -1);
             return SyncReturn(-1);
         };
         use crate::platform::windows_raw_mouse::{RawButton, RawMouseEvent};
@@ -1428,7 +1436,9 @@ pub fn session_set_raw_relative_mouse(session_id: SessionID, enable: bool) -> Sy
                 session.send_mouse(kind | (button << 3), 0, 0, false, false, false, false);
             }
         });
-        SyncReturn(crate::platform::windows_raw_mouse::start(owner, sink))
+        let r = crate::platform::windows_raw_mouse::start(owner.clone(), sink);
+        crate::platform::windows_raw_mouse::log_request(&owner, true, r);
+        SyncReturn(r)
     }
     #[cfg(not(windows))]
     {

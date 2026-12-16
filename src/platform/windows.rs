@@ -441,10 +441,12 @@ pub fn viewer_process_boost() -> Option<ViewerProcessBoost> {
             size,
         )
     };
+    // b25h: only the EXECUTION_SPEED bit; other bits (the server's timer-resolution opt-out
+    // when it runs in this process) stay as they are.
     let opt_out = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: 0,
+        ControlMask: previous.ControlMask | PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: previous.StateMask & !PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     };
     let ecoqos_result = match unsafe {
         SetProcessInformation(
@@ -467,8 +469,9 @@ pub fn viewer_process_boost() -> Option<ViewerProcessBoost> {
 impl Drop for ViewerProcessBoost {
     fn drop(&mut self) {
         use windows::Win32::System::Threading::{
-            GetCurrentProcess, GetPriorityClass, ProcessPowerThrottling, SetPriorityClass,
-            SetProcessInformation, ABOVE_NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
+            GetCurrentProcess, GetPriorityClass, GetProcessInformation, ProcessPowerThrottling,
+            SetPriorityClass, SetProcessInformation, ABOVE_NORMAL_PRIORITY_CLASS,
+            PROCESS_CREATION_FLAGS, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
             PROCESS_POWER_THROTTLING_STATE,
         };
         let mut state = VIEWER_PROCESS_STATE.lock().unwrap();
@@ -488,12 +491,27 @@ impl Drop for ViewerProcessBoost {
             }
         }
         if let Some(previous) = state.throttling.take() {
+            // b25h: restore only the EXECUTION_SPEED bit; bits set since (the timer-resolution
+            // opt-out) stay.
+            let size = std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32;
+            let mut now = previous;
+            let _ = unsafe {
+                GetProcessInformation(
+                    process,
+                    ProcessPowerThrottling,
+                    &mut now as *mut _ as *mut _,
+                    size,
+                )
+            };
+            let bit = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+            now.ControlMask = (now.ControlMask & !bit) | (previous.ControlMask & bit);
+            now.StateMask = (now.StateMask & !bit) | (previous.StateMask & bit);
             let _ = unsafe {
                 SetProcessInformation(
                     process,
                     ProcessPowerThrottling,
-                    &previous as *const _ as *const _,
-                    std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                    &now as *const _ as *const _,
+                    size,
                 )
             };
         }
@@ -524,7 +542,94 @@ pub fn is_pointer_captured() -> bool {
         }
         let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        (clip.right - clip.left) < width - TOLERANCE || (clip.bottom - clip.top) < height - TOLERANCE
+        (clip.right - clip.left) < width - TOLERANCE
+            || (clip.bottom - clip.top) < height - TOLERANCE
+            || foreground_listed_game()
+    }
+}
+
+/// b31: games that hide the cursor and read raw mouse input but never confine it (no
+/// ClipCursor), so the clip rule above never sees them. GTA V (legacy and Enhanced) is one:
+/// measured 2026-12-03, its clip stayed the whole screen and the cursor wandered to the edges.
+/// Matched case-insensitively against the foreground process's file name; the host option
+/// `pointer-capture-apps` (comma separated file names) adds to the list.
+const POINTER_CAPTURE_APPS: &[&str] = &["gta5.exe", "gta5_enhanced.exe"];
+/// Host option: more executable file names that count as pointer-capturing games.
+pub const OPTION_POINTER_CAPTURE_APPS: &str = "pointer-capture-apps";
+
+fn is_pointer_capture_app(file_name: &str, extra: &str) -> bool {
+    let name = file_name.trim().to_ascii_lowercase();
+    !name.is_empty()
+        && (POINTER_CAPTURE_APPS.contains(&name.as_str())
+            || extra
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .any(|s| !s.is_empty() && s == name))
+}
+
+/// b31: the foreground window belongs to a listed game (`POINTER_CAPTURE_APPS`) and fills its
+/// monitor (exclusive or borderless full screen), so a windowed game on the desktop does not
+/// take the viewer's mouse. The process name (and the option) are looked up once per
+/// foreground process, not at every cursor poll.
+fn foreground_listed_game() -> bool {
+    static CACHE: std::sync::Mutex<(DWORD, bool)> = std::sync::Mutex::new((0, false));
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid: DWORD = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return false;
+        }
+        let listed = {
+            let Ok(mut cache) = CACHE.lock() else {
+                return false;
+            };
+            if cache.0 != pid {
+                let name = get_process_executable_path(pid)
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_default();
+                let extra = hbb_common::config::Config::get_option(OPTION_POINTER_CAPTURE_APPS);
+                *cache = (pid, is_pointer_capture_app(&name, &extra));
+                if cache.1 {
+                    log::info!("pointer capture: listed game in the foreground: {name}");
+                }
+            }
+            cache.1
+        };
+        if !listed {
+            return false;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        if monitor.is_null() {
+            return false;
+        }
+        let mut mi: MONITORINFO = mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as _;
+        let mut wr: RECT = mem::zeroed();
+        if GetMonitorInfoW(monitor, &mut mi) == FALSE || GetWindowRect(hwnd, &mut wr) == FALSE {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        wr.left <= m.left && wr.top <= m.top && wr.right >= m.right && wr.bottom >= m.bottom
+    }
+}
+
+#[cfg(test)]
+mod b31_pointer_capture_tests {
+    use super::is_pointer_capture_app;
+
+    #[test]
+    fn b31_pointer_capture_app_list() {
+        assert!(is_pointer_capture_app("GTA5_Enhanced.exe", ""));
+        assert!(is_pointer_capture_app("gta5.exe", ""));
+        assert!(!is_pointer_capture_app("chrome.exe", ""));
+        assert!(!is_pointer_capture_app("", ""));
+        assert!(is_pointer_capture_app("RDR2.exe", " rdr2.exe , foo.exe"));
+        assert!(!is_pointer_capture_app("rdr2.exe", ",,"));
     }
 }
 
@@ -534,6 +639,11 @@ pub fn is_pointer_captured() -> bool {
 /// A virtual display or a dummy plug counts as a monitor. On an API failure this says 1, so a
 /// caller that asks "is there none?" keeps its normal behaviour.
 pub fn present_monitor_count() -> usize {
+    present_monitor_count_checked().unwrap_or(1)
+}
+
+/// b25: `present_monitor_count`, None when the monitor class cannot be enumerated.
+pub fn present_monitor_count_checked() -> Option<usize> {
     use winapi::{
         shared::devguid::GUID_DEVCLASS_MONITOR,
         um::setupapi::{
@@ -549,7 +659,7 @@ pub fn present_monitor_count() -> usize {
             DIGCF_PRESENT,
         );
         if set.is_null() || set as isize == -1 {
-            return 1;
+            return None;
         }
         let mut data: SP_DEVINFO_DATA = mem::zeroed();
         data.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as _;
@@ -558,7 +668,119 @@ pub fn present_monitor_count() -> usize {
             count += 1;
         }
         SetupDiDestroyDeviceInfoList(set);
-        count as usize
+        Some(count as usize)
+    }
+}
+
+/// b25: whether the display output `name` (`\.\DISPLAYn`) has an active monitor behind it. An
+/// output Windows keeps on the desktop after its monitor left (a DisplayPort monitor in deep
+/// sleep, or our virtual display after its plug-out: the "ghost" Windows keeps so the desktop is
+/// never without a display) has none, and DXGI duplication never delivers an image from it.
+/// None when no output of that name is listed (or `name` is empty).
+pub fn output_has_monitor(name: &str) -> Option<bool> {
+    let want = name.trim().trim_end_matches('\0');
+    if want.is_empty() {
+        return None;
+    }
+    let wide_to_string = |w: &[u16]| {
+        let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+        String::from_utf16_lossy(&w[..end])
+    };
+    unsafe {
+        let mut i = 0;
+        loop {
+            let mut dd: DISPLAY_DEVICEW = mem::zeroed();
+            dd.cb = mem::size_of::<DISPLAY_DEVICEW>() as _;
+            if EnumDisplayDevicesW(std::ptr::null(), i, &mut dd, 0) == FALSE {
+                return None;
+            }
+            i += 1;
+            if !wide_to_string(&dd.DeviceName).eq_ignore_ascii_case(want) {
+                continue;
+            }
+            let mut mon: DISPLAY_DEVICEW = mem::zeroed();
+            mon.cb = mem::size_of::<DISPLAY_DEVICEW>() as _;
+            let mut j = 0;
+            while EnumDisplayDevicesW(dd.DeviceName.as_ptr(), j, &mut mon, 0) != FALSE {
+                if mon.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 {
+                    return Some(true);
+                }
+                j += 1;
+                mon = mem::zeroed();
+                mon.cb = mem::size_of::<DISPLAY_DEVICEW>() as _;
+            }
+            return Some(false);
+        }
+    }
+}
+
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+    fn timeEndPeriod(period: u32) -> u32;
+}
+
+/// b25h: holds the system timer at 1 ms while a capture loop runs. At the default 15.6 ms tick
+/// the capture loop's 19 ms DXGI wait lasted about 31 ms, and its sleeps and refresh deadlines
+/// were rounded the same way.
+pub struct TimerResolution1ms(bool);
+
+/// b25h: see `TimerResolution1ms`. The service process has no visible window, so Windows 11 would
+/// ignore the request without the process opting out of timer-resolution throttling (done once).
+pub fn timer_resolution_1ms() -> TimerResolution1ms {
+    static OPT_OUT: std::sync::Once = std::sync::Once::new();
+    OPT_OUT.call_once(|| {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessInformation, ProcessPowerThrottling,
+            SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        };
+        // Read-modify-write: only this bit, so a viewer boost in the same process keeps its own.
+        // The viewer boost's lock serialises the two writers.
+        let _guard = VIEWER_PROCESS_STATE.lock().unwrap();
+        let mut state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ..Default::default()
+        };
+        let _ = unsafe {
+            GetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                &mut state as *mut _ as *mut _,
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        };
+        state.ControlMask |= PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        state.StateMask &= !PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        let res = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                &state as *const _ as *const _,
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        };
+        log::info!("LATENCY server timer resolution throttling opt-out: {:?}", res.is_ok());
+    });
+    let ok = unsafe { timeBeginPeriod(1) } == 0;
+    if !ok {
+        log::warn!("LATENCY server timeBeginPeriod(1) failed");
+    }
+    TimerResolution1ms(ok)
+}
+
+impl TimerResolution1ms {
+    /// b30: whether `timeBeginPeriod(1)` succeeded (the `tmr` part of `netprio=`).
+    pub fn is_held(&self) -> bool {
+        self.0
+    }
+}
+
+impl Drop for TimerResolution1ms {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { timeEndPeriod(1) };
+        }
     }
 }
 
@@ -3452,6 +3674,56 @@ pub fn current_display_mode(name: &str) -> ResultType<(u32, u32, u32)> {
             dm.dmPelsHeight as _,
             dm.dmDisplayFrequency as _,
         ))
+    }
+}
+
+/// b32 viewer: the local screen a session window is on: the monitor of this process's
+/// foreground window (the session window right after it connected; "window"), else the primary
+/// monitor ("primary"). Its device name, the source, and its current mode in physical pixels
+/// (width, height, refresh rate).
+pub fn local_session_monitor_mode() -> Option<(String, &'static str, u32, u32, u32)> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut pid: DWORD = 0;
+        if !hwnd.is_null() {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        let (monitor, source) = if !hwnd.is_null() && pid == GetCurrentProcessId() {
+            (MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), "window")
+        } else {
+            (
+                MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+                "primary",
+            )
+        };
+        if monitor.is_null() {
+            return None;
+        }
+        let mut mi: MONITORINFOEXW = mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFOEXW>() as _;
+        if GetMonitorInfoW(monitor, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO) == FALSE {
+            return None;
+        }
+        let mut dm: DEVMODEW = mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as _;
+        if EnumDisplaySettingsW(mi.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) == 0 {
+            return None;
+        }
+        let len = mi
+            .szDevice
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(mi.szDevice.len());
+        let name = String::from_utf16_lossy(&mi.szDevice[..len]);
+        let (w, h, hz) = (
+            dm.dmPelsWidth as u32,
+            dm.dmPelsHeight as u32,
+            dm.dmDisplayFrequency as u32,
+        );
+        if w == 0 || h == 0 {
+            return None;
+        }
+        Some((name, source, w, h, hz))
     }
 }
 

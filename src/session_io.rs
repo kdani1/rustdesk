@@ -32,23 +32,25 @@ use hbb_common::{
     tcp::{DynTcpStream, Encrypt, FramedStream},
     tokio::{
         self,
-        io::{ReadHalf, WriteHalf},
+        io::{AsyncWriteExt, ReadHalf, WriteHalf},
         sync::{mpsc, Notify},
         task::JoinHandle,
         time::Instant,
     },
-    tokio_util::codec::{Decoder, FramedRead, FramedWrite},
+    tokio_util::codec::{Decoder, Encoder, FramedRead, FramedWrite},
     ResultType, Stream,
 };
 use std::{
     collections::VecDeque,
     io,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
 };
+
+mod pace;
 
 /// Bulk gets a write at least after this many video writes in a row.
 pub const BULK_EVERY: usize = 4;
@@ -92,6 +94,15 @@ pub trait WriterHooks: Send + 'static {
     ) -> crate::udp_video::host::Route;
     /// The write of a video item completed.
     fn video_sent(&mut self, msg: &Message, send: Duration);
+    /// b23 (`tcp-video-pace`): the encoder's bitrate, kbps, the floor of the pacing reference.
+    fn pace_ref_kbps(&self) -> u32 {
+        0
+    }
+    /// b23: the frame just dequeued is written paced; its write is expected to take `expected`.
+    fn video_pace(&mut self, _expected: Duration) {}
+    /// b23: the paced frame's last chunk went to the socket at `last_chunk_at`, after `waited`
+    /// for the pacer in all. Comes before `video_sent`.
+    fn video_paced(&mut self, _msg: &Message, _waited: Duration, _last: std::time::Instant) {}
     /// The writer ended, however: return, error, panic or abort.
     fn writer_exited(&mut self);
 }
@@ -169,6 +180,8 @@ pub struct Shared {
     // Since `epoch`: the last dequeue or write completion.
     progress_us: AtomicU64,
     in_write: AtomicBool,
+    // b23: the connection id while its video frames may be paced (`tcp-video-pace`), else -1.
+    video_pace: AtomicI64,
     // The loop waits on this while file reads or the reader are paused.
     room: Notify,
     ctrl_progress: Notify,
@@ -188,10 +201,16 @@ impl Shared {
             ctrl_done: AtomicU64::new(0),
             progress_us: AtomicU64::new(0),
             in_write: AtomicBool::new(false),
+            video_pace: AtomicI64::new(-1),
             room: Notify::new(),
             ctrl_progress: Notify::new(),
             window: Mutex::new(Default::default()),
         }
+    }
+
+    fn video_pace_conn(&self) -> Option<i32> {
+        let id = self.video_pace.load(Ordering::Relaxed);
+        (id >= 0).then_some(id as i32)
     }
 
     fn mark_progress(&self) {
@@ -300,6 +319,69 @@ impl Writer {
         self.shared.mark_progress();
         res
     }
+
+    // b23 (`tcp-video-pace`): as `write`, but the encrypted message goes to the socket in chunks
+    // at the plan's rate, each under the send timeout and marked as progress. Every `send`
+    // flushes the framed sink, so its buffer is empty and the framing header and ciphertext can
+    // go to the socket directly; the wire bytes are the same.
+    async fn write_paced(
+        &mut self,
+        bytes: Vec<u8>,
+        plan: &pace::Plan,
+        pace: &mut pace::VideoPace,
+    ) -> ResultType<pace::Paced> {
+        let bytes = match self.enc.as_mut() {
+            Some(key) => key.enc(&bytes),
+            None => bytes,
+        };
+        let mut buf = BytesMut::with_capacity(bytes.len() + 4);
+        self.sink.encoder_mut().encode(Bytes::from(bytes), &mut buf)?;
+        let ms = self.shared.send_timeout_ms.load(Ordering::Relaxed);
+        self.shared.in_write.store(true, Ordering::Relaxed);
+        let res = self.write_chunks(&buf, plan.chunk, ms, pace).await;
+        self.shared.in_write.store(false, Ordering::Relaxed);
+        self.shared.mark_progress();
+        res
+    }
+
+    async fn write_chunks(
+        &mut self,
+        buf: &[u8],
+        chunk: usize,
+        ms: u64,
+        pace: &mut pace::VideoPace,
+    ) -> ResultType<pace::Paced> {
+        let mut paced = pace::Paced {
+            waited: Duration::ZERO,
+            last_chunk_at: std::time::Instant::now(),
+            chunks: 0,
+        };
+        for part in buf.chunks(chunk.max(1)) {
+            let now = std::time::Instant::now();
+            let delay = pace.schedule(part.len(), now);
+            // A shorter wait is not waited: the bucket carries it into the next one.
+            if delay >= crate::udp_video::pacing::MIN_WAIT {
+                pace.wait_until(now + delay).await;
+                paced.waited += now.elapsed();
+            }
+            paced.last_chunk_at = std::time::Instant::now();
+            let io = self.sink.get_mut();
+            if ms > 0 {
+                hbb_common::timeout(ms, io.write_all(part)).await??;
+            } else {
+                io.write_all(part).await?;
+            }
+            paced.chunks += 1;
+            self.shared.mark_progress();
+        }
+        let io = self.sink.get_mut();
+        if ms > 0 {
+            hbb_common::timeout(ms, io.flush()).await??;
+        } else {
+            io.flush().await?;
+        }
+        Ok(paced)
+    }
 }
 
 // A bulk item: stale audio (rx order sent it here) is dropped as in control.
@@ -324,6 +406,7 @@ async fn run_writer(
     let mut hooks = ExitGuard(hooks);
     let shared = w.shared.clone();
     let mut video_run = 0usize;
+    let mut pace = pace::VideoPace::new();
     loop {
         // Bulk's guaranteed slot: a file block or cliprdr reply is not starved by a frame
         // that is always ready when the link is slower than the encoder.
@@ -368,7 +451,23 @@ async fn run_writer(
                 if route.tcp {
                     let begin = std::time::Instant::now();
                     let bytes = msg.write_to_bytes().map_err(|e| e.to_string())?;
-                    w.write(bytes).await.map_err(|e| e.to_string())?;
+                    let conn = shared.video_pace_conn();
+                    let plan = match conn {
+                        Some(_) if matches!(msg.union, Some(message::Union::VideoFrame(_))) => pace
+                            .plan(at.into_std(), bytes.len(), hooks.0.pace_ref_kbps(), begin),
+                        _ => None,
+                    };
+                    if let (Some(plan), Some(conn)) = (plan, conn) {
+                        hooks.0.video_pace(plan.expected);
+                        let paced = w
+                            .write_paced(bytes, &plan, &mut pace)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        hooks.0.video_paced(&msg, paced.waited, paced.last_chunk_at);
+                        pace.on_written(conn, &plan, &paced, begin.elapsed());
+                    } else {
+                        w.write(bytes).await.map_err(|e| e.to_string())?;
+                    }
                     hooks.0.video_sent(&msg, begin.elapsed());
                     video_run += 1;
                 }
@@ -426,6 +525,15 @@ impl SessionIo {
         match self {
             Self::Whole(_) => None,
             Self::Split(s) => Some(s.shared.clone()),
+        }
+    }
+
+    /// b25: rx messages still queued in bulk (0 when whole): a control message sent now could
+    /// overtake them.
+    pub fn rx_in_bulk(&self) -> usize {
+        match self {
+            Self::Whole(_) => 0,
+            Self::Split(s) => s.shared.rx_in_bulk.load(Ordering::Relaxed),
         }
     }
 
@@ -610,6 +718,14 @@ impl SessionIo {
         let limit =
             Duration::from_millis(sh.send_timeout_ms.load(Ordering::Relaxed)) + WATCHDOG_GRACE;
         (idle > limit).then_some(idle)
+    }
+
+    /// b23 (`tcp-video-pace`): connection `conn`'s video frames may be paced from now on (split
+    /// TCP sessions only, never KCP: the caller knows the transport).
+    pub fn allow_video_pace(&self, conn: i32) {
+        if let Self::Split(s) = self {
+            s.shared.video_pace.store(conn.max(0) as i64, Ordering::Relaxed);
+        }
     }
 
     /// Splits a whole TCP or KCP stream; the writer task starts at once and owns `video`. On
@@ -1133,6 +1249,112 @@ mod tests {
             .expect("reader in time")
             .unwrap();
         host.finish(Some(writer), FINISH_TIMEOUT).await.unwrap();
+    }
+
+    #[derive(Default)]
+    struct PaceLog {
+        expected: Vec<Duration>,
+        waited: Vec<Duration>,
+        sent: usize,
+    }
+
+    struct PaceHooks(Arc<Mutex<PaceLog>>);
+
+    impl WriterHooks for PaceHooks {
+        fn video_dequeued(
+            &mut self,
+            _: &Arc<Message>,
+            _: Instant,
+        ) -> crate::udp_video::host::Route {
+            crate::udp_video::host::Route::TCP
+        }
+        fn video_sent(&mut self, _: &Message, _: Duration) {
+            self.0.lock().unwrap().sent += 1;
+        }
+        fn pace_ref_kbps(&self) -> u32 {
+            4_000
+        }
+        fn video_pace(&mut self, expected: Duration) {
+            self.0.lock().unwrap().expected.push(expected);
+        }
+        fn video_paced(&mut self, _: &Message, waited: Duration, _: std::time::Instant) {
+            self.0.lock().unwrap().waited.push(waited);
+        }
+        fn writer_exited(&mut self) {}
+    }
+
+    fn big_video(display: i32, bytes: usize) -> Arc<Message> {
+        let mut vf = VideoFrame::new();
+        vf.display = display;
+        vf.set_vp9s(base::message_proto::EncodedVideoFrames {
+            frames: vec![base::message_proto::EncodedVideoFrame {
+                data: vec![7u8; bytes].into(),
+                key: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut m = Message::new();
+        m.set_video_frame(vf);
+        Arc::new(m)
+    }
+
+    // b23 `tcp-video-pace`: a 100 KB frame at a 4 Mbps reference goes at 2.5 x ref (1.25 MB/s),
+    // so it takes about 74 ms and arrives intact and decrypted; the hooks see the expected time
+    // and the pacer's waits. Without `allow_video_pace` (KCP, a LAN viewer) it is one write.
+    async fn pace_round(allow: bool) -> (Duration, PaceLog) {
+        pace::FORCED_K.with(|k| k.set(Some(1.25)));
+        let (mut host, mut peer) = tcp_pair().await;
+        set_keys(&mut host, &mut peer, 1);
+        let mut host = SessionIo::new(host);
+        let (video_tx, video_rx) = mpsc::unbounded_channel();
+        let log = Arc::new(Mutex::new(PaceLog::default()));
+        let writer = host
+            .split(video_rx, Box::new(PaceHooks(log.clone())))
+            .map_err(|(_, why)| why)
+            .unwrap();
+        if allow {
+            host.allow_video_pace(3);
+        }
+        let start = Instant::now();
+        video_tx.send((start, big_video(2, 100_000))).unwrap();
+        host.send_msg(msg(5)).await.unwrap();
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            let bytes = peer.next_timeout(5000).await.expect("in time").unwrap();
+            let m = Message::parse_from_bytes(&bytes).unwrap();
+            if let Some(message::Union::VideoFrame(vf)) = &m.union {
+                let n: usize = vf.vp9s().frames.iter().map(|f| f.data.len()).sum();
+                assert_eq!((vf.display, n), (2, 100_000));
+                got.push(start.elapsed());
+            } else {
+                assert_eq!(time_of(&bytes), 5);
+                got.push(Duration::ZERO);
+            }
+        }
+        let video_at = got.into_iter().max().unwrap();
+        host.finish(Some(writer), FINISH_TIMEOUT).await.unwrap();
+        pace::FORCED_K.with(|k| k.set(None));
+        let log = std::mem::take(&mut *log.lock().unwrap());
+        (video_at, log)
+    }
+
+    #[tokio::test]
+    async fn latency_tcp_pace_split_writer() {
+        let (took, log) = pace_round(true).await;
+        assert_eq!(log.sent, 1);
+        assert_eq!(log.expected.len(), 1);
+        let expected = log.expected[0];
+        assert!(
+            (expected.as_secs_f64() - 0.08).abs() < 0.005,
+            "{expected:?}"
+        );
+        assert!(log.waited[0] > Duration::from_millis(50), "{:?}", log.waited);
+        assert!(took >= Duration::from_millis(60), "{took:?}");
+        let (took, log) = pace_round(false).await;
+        assert_eq!(log.sent, 1);
+        assert!(log.expected.is_empty() && log.waited.is_empty());
+        assert!(took < Duration::from_millis(60), "{took:?}");
     }
 
     #[test]

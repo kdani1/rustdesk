@@ -10,7 +10,8 @@
 //!   schedule being the earliest arrival seen so far plus the audio received since, re-based
 //!   every second so clock drift does not add up.
 //! - Each output underrun during a stall (audio resumed within `PAUSE`) raises the boost by
-//!   `UNDERRUN_BOOST`; it decays by `BOOST_DECAY` per `BOOST_DECAY_EVERY` without one.
+//!   `UNDERRUN_BOOST`, up to `BOOST_MAX`; it decays by `BOOST_DECAY` per `BOOST_DECAY_EVERY`
+//!   without one.
 //! - The buffer level is sampled just before each push. When the lowest level of a 1 s slot is
 //!   above target + `TRIM_MARGIN` for `TRIM_AFTER_SLOTS` slots in a row, the excess is trimmed
 //!   down to the target (not to half of it), with the playback crossfade.
@@ -41,8 +42,11 @@ const LATE_BINS: usize = 31;
 /// ended the old audio does not raise the target.
 pub(super) const PAUSE: Duration = Duration::from_secs(1);
 const UNDERRUN_BOOST: Duration = Duration::from_millis(20);
+// A hotspot's stalls pinned the target at the ceiling with a 15 s decay and no boost cap,
+// leaving audio 100-150 ms behind the video.
+const BOOST_MAX: Duration = Duration::from_millis(120);
 const BOOST_DECAY: Duration = Duration::from_millis(10);
-const BOOST_DECAY_EVERY: Duration = Duration::from_secs(15);
+const BOOST_DECAY_EVERY: Duration = Duration::from_secs(3);
 
 /// What the policy is doing, for the `LATENCY client audio` line.
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -127,8 +131,9 @@ impl AudioTarget {
         if paused {
             self.next_due = None;
         } else if underruns > 0 {
-            self.state.boost =
-                (self.state.boost + UNDERRUN_BOOST * underruns.min(15) as u32).min(self.ceiling);
+            self.state.boost = (self.state.boost + UNDERRUN_BOOST * underruns.min(15) as u32)
+                .min(self.ceiling)
+                .min(BOOST_MAX);
             self.last_boost_change = Some(now);
             self.update_target();
         }
@@ -289,7 +294,8 @@ mod audio_target_latency_tests {
         t.on_packet(now, Duration::ZERO, PACKET, 1);
         assert_eq!(t.state().boost, UNDERRUN_BOOST);
         assert_eq!(t.state().target, DEFAULT_FLOOR + UNDERRUN_BOOST);
-        now += ms(3000);
+        // A pause (over `PAUSE`), shorter than `BOOST_DECAY_EVERY` so the boost has not decayed.
+        now += ms(2000);
         t.on_packet(now, Duration::ZERO, PACKET, 1);
         assert_eq!(t.state().boost, UNDERRUN_BOOST);
     }
@@ -324,10 +330,24 @@ mod audio_target_latency_tests {
         now += ms(100);
         t.on_packet(now, Duration::ZERO, PACKET, 2);
         assert_eq!(t.state().boost, UNDERRUN_BOOST * 2);
-        for _ in 0..(16 * 100) {
+        // 10 ms per 3 s: one step after 4 s.
+        for _ in 0..(4 * 100) {
             now += PACKET;
             t.on_packet(now, ms(40), PACKET, 0);
         }
         assert_eq!(t.state().boost, UNDERRUN_BOOST * 2 - BOOST_DECAY);
+    }
+
+    #[test]
+    fn boost_is_capped() {
+        let mut t = AudioTarget::new(DEFAULT_FLOOR);
+        let mut now = Instant::now();
+        t.on_packet(now, ms(40), PACKET, 0);
+        for _ in 0..5 {
+            now += ms(100);
+            t.on_packet(now, Duration::ZERO, PACKET, 15);
+        }
+        assert_eq!(t.state().boost, BOOST_MAX);
+        assert_eq!(t.state().target, DEFAULT_FLOOR + BOOST_MAX);
     }
 }

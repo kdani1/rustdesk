@@ -1147,3 +1147,467 @@ fn latency_fast_lane_without_feedback_is_not_eligible() {
     assert_eq!(est.ineligible(), Some("udp"));
     assert!(est.report(None).set_kbps.is_none());
 }
+
+// b23: one lane frame and one feedback batch at `t`, with the lane's ACK excess if any.
+fn lane_step(est: &mut FastEstimator, t: u64, rtt_ms: Option<f64>) {
+    est.on_lane_frame(t, 30_000, 0);
+    if let Some(q) = rtt_ms {
+        est.on_lane_rtt(t, q);
+    }
+    let mut s = calm(t);
+    s.at_us = t;
+    let _ = est.on_feedback(s);
+}
+
+#[test]
+fn latency_fast_lane_ack_excess_raises_q_until_stale() {
+    let mut est = FastEstimator::new(false);
+    let mut t = 0u64;
+    let _ = lane_run(&mut est, &mut t, 4.0, Some(&calm));
+    assert_eq!(est.ineligible(), None);
+    t += 50_000;
+    lane_step(&mut est, t, Some(120.0));
+    assert!(est.last_q() >= 120.0, "{}", est.last_q());
+    // 400 ms later, with no newer ACK, the excess is stale: the feedback's queue alone.
+    t += 400_000;
+    lane_step(&mut est, t, None);
+    assert!(est.last_q() < 10.0, "{}", est.last_q());
+    // A sustained excess cuts, as a feedback queue would.
+    let mut cuts = Vec::new();
+    for _ in 0..20 {
+        t += 50_000;
+        est.on_lane_frame(t, 30_000, 0);
+        est.on_lane_rtt(t, 150.0);
+        let mut s = calm(t);
+        s.at_us = t;
+        cuts.extend(est.on_feedback(s));
+    }
+    assert!(cuts.iter().any(|d| d.kind == Kind::Cut), "{:?}", cuts);
+}
+
+#[test]
+fn latency_fast_lane_silence_holds_then_ineligible() {
+    let mut est = FastEstimator::new(false);
+    let mut t = 0u64;
+    let _ = lane_run(&mut est, &mut t, 4.0, Some(&calm));
+    assert_eq!(est.ineligible(), None);
+    // Feedback stops (stuck behind the session stream); lane frames go on, no ACK excess.
+    let last_fb = t;
+    let mut d = Vec::new();
+    for _ in 0..18 {
+        t += 50_000;
+        est.on_lane_frame(t, 30_000, 0);
+        d.extend(est.on_lane_tick(t));
+    }
+    assert!(
+        d.iter().all(|d| d.at_us <= last_fb + 300_000),
+        "{:?}",
+        d
+    );
+    assert_eq!(est.state(), State::Hold);
+    assert!(est.counters.silence_holds > 0);
+    // At the second: not eligible, as before b23.
+    t += 50_000;
+    est.on_lane_frame(t, 30_000, 0);
+    let kbps = est.report(None).set_kbps.unwrap_or(8000.0);
+    let _ = est.on_second(t, live_ctx(kbps, kbps));
+    assert_eq!(est.ineligible(), Some("udp"));
+}
+
+// b23 TCP pacing (`tcp-video-pace`): 3 s of 60 fps frames written in 2 ms, then a 300 ms paced
+// IDR at `t`. Returns the estimator and its decisions until the IDR's write ends at `end`.
+fn paced_idr(paced: bool, end_after_us: u64) -> (FastEstimator, Vec<Decision>, u64) {
+    let mut est = FastEstimator::new(false);
+    let _ = est.on_second(0, ctx(6600.0, 60));
+    let mut t = 0u64;
+    let mut out = Vec::new();
+    while t < 3_000_000 {
+        est.on_write_begin(t, t, 13_750);
+        out.extend(est.on_write_end(t + 2_000, 0));
+        if t % 1_000_000 < 16_667 && t > 0 {
+            out.extend(est.on_second(t, ctx(6600.0, 60)));
+        }
+        t += 16_667;
+    }
+    assert!(est.target().is_some());
+    out.clear();
+    est.on_write_begin(t, t, 250_000);
+    if paced {
+        est.on_pace(300_000);
+    }
+    // The next frame is queued 16.7 ms later and waits; reported from 50 ms on, every 33 ms.
+    let next = t + 16_667;
+    let mut s = next + 50_000;
+    while s < t + end_after_us {
+        out.extend(est.on_stall(s, s - next));
+        out.extend(est.tick(s));
+        s += 33_000;
+    }
+    if paced {
+        est.on_paced(end_after_us.min(300_000) - 4_000);
+    }
+    out.extend(est.on_write_end(t + end_after_us, 0));
+    (est, out, t)
+}
+
+#[test]
+fn latency_tcp_pace_wait_is_neither_stall_nor_queue() {
+    // Unpaced, the same 300 ms write is a SEVERE (the old behaviour, unchanged).
+    let (_, d, _) = paced_idr(false, 300_000);
+    assert!(d.iter().any(|d| d.kind == Kind::Severe), "{d:?}");
+    // Paced within its expected time: no cut, no stall counted, and the frame's queue value
+    // is what is left after the pacer's waits.
+    let (est, d, _) = paced_idr(true, 300_000);
+    assert!(d.iter().all(|d| d.kind == Kind::Increase), "{d:?}");
+    assert_eq!(est.counters.stalls, 0);
+    assert!(est.counters.pace_stalls > 5, "{:?}", est.counters);
+    let f = est.frames.back().unwrap();
+    assert!(f.q_ms < 10.0, "q {}", f.q_ms);
+    // The writer was not busy while it waited.
+    assert!(f.end - f.begin <= 4_000, "{} {}", f.begin, f.end);
+}
+
+#[test]
+fn latency_tcp_pace_overrun_still_stalls() {
+    // The socket holds the paced write 300 ms past its expected time: only the overrun counts,
+    // and that is a SEVERE.
+    let (est, d, _) = paced_idr(true, 650_000);
+    assert!(d.iter().any(|d| d.kind == Kind::Severe), "{d:?}");
+    assert!(est.counters.stalls > 0);
+    assert!(est.counters.pace_stalls > 0);
+}
+
+// b23 TCP pacing: the frame queued behind a paced IDR waits for the pacer until the IDR's
+// expected end. That wait is not queue; a wait past it (the socket held the IDR) still is.
+#[test]
+fn latency_tcp_pace_wait_behind_paced_write_is_not_queue() {
+    let (mut est, _, t) = paced_idr(true, 296_000);
+    // The next frame was queued 16.7 ms after the IDR and is dequeued when the IDR's write ends.
+    let next = t + 16_667;
+    est.on_write_begin(next, t + 296_000, 13_750);
+    assert!(est.q_min(t + 296_000, 1) < 10.0);
+    let d = est.on_write_end(t + 298_000, 0);
+    assert!(d.iter().all(|d| d.kind == Kind::Increase), "{d:?}");
+    let f = est.frames.back().unwrap();
+    assert!(f.q_ms < 10.0, "q {}", f.q_ms);
+    // Unpaced, the same wait is queue (the old behaviour, unchanged).
+    let (mut est, _, t) = paced_idr(false, 296_000);
+    est.on_write_begin(t + 16_667, t + 296_000, 13_750);
+    let _ = est.on_write_end(t + 298_000, 0);
+    assert!(est.frames.back().unwrap().q_ms > 200.0);
+    // The IDR overran its expected 300 ms by 350 ms: the next frame's wait past it counts.
+    let (mut est, _, t) = paced_idr(true, 650_000);
+    est.on_write_begin(t + 16_667, t + 650_000, 13_750);
+    let _ = est.on_write_end(t + 652_000, 0);
+    let q = est.frames.back().unwrap().q_ms;
+    assert!(q > 300.0 && q < 400.0, "q {q}");
+}
+
+// b26: an internet viewer on a live lane. The stream moves only on a decision, as
+// `VideoQoS::on_fast` moves it (a cut down to the target, an increase by its factor up to the
+// target); `sent(stream)` is what the content puts on the wire, in `fps` frames a second.
+const B26_CEIL: f64 = 4804.0;
+
+fn b26_est(internet: bool) -> FastEstimator {
+    let mut est = FastEstimator::new(false);
+    est.set_internet(internet);
+    est
+}
+
+fn b26_run(
+    est: &mut FastEstimator,
+    t: &mut u64,
+    stream: &mut f64,
+    secs: f64,
+    fps: u64,
+    sent: &dyn Fn(f64) -> f64,
+    fb: &dyn Fn(u64) -> FeedbackSample,
+) -> Vec<Decision> {
+    let mut out = Vec::new();
+    let end = *t + (secs * 1e6) as u64;
+    while *t < end {
+        *t += 50_000;
+        let tick = *t / 50_000;
+        let n = tick * fps / 20 - (tick - 1) * fps / 20;
+        let bytes = (sent(*stream) * 1000.0 / 8.0 / fps as f64) as u32;
+        for i in 0..n {
+            est.on_lane_frame(*t - 20_000 * i, bytes, 0);
+        }
+        let mut s = fb(*t);
+        s.at_us = *t;
+        let mut ds: Vec<Decision> = est.on_feedback(s).into_iter().collect();
+        if *t % 1_000_000 == 0 {
+            let mut c = live_ctx(*stream, *stream);
+            c.ceil_kbps = B26_CEIL as u32;
+            ds.extend(est.on_second(*t, c));
+        }
+        for d in ds {
+            *stream = match d.kind {
+                Kind::Increase => (*stream * d.to_kbps / d.from_kbps)
+                    .min(d.set_kbps)
+                    .max(*stream),
+                _ => d.set_kbps.min(*stream),
+            }
+            .min(B26_CEIL);
+            out.push(d);
+        }
+    }
+    out
+}
+
+// The viewer's link holds a 150 ms queue (GCC overuse), `recv` kbps arriving.
+fn b26_congested(recv: f64) -> impl Fn(u64) -> FeedbackSample {
+    b26_queue(150.0, recv)
+}
+
+// b26c: a standing queue of `q` ms (50: above T_hi's 30 ms floor, under the 60 ms guard).
+fn b26_queue(q: f64, recv: f64) -> impl Fn(u64) -> FeedbackSample {
+    move |_| FeedbackSample {
+        q_owd_ms: Some(q),
+        overuse: true,
+        recv_kbps: Some(recv),
+        viewer_ms: Some(20.0),
+        loss: Some(0.0),
+        ..Default::default()
+    }
+}
+
+// A cellular path's scheduling jitter: queueing delay spread over 15..45 ms, every 50 ms.
+fn b26_jitter(at: u64) -> FeedbackSample {
+    FeedbackSample {
+        q_owd_ms: Some(15.0 + 30.0 * ((at / 50_000 * 7) % 20) as f64 / 19.0),
+        recv_kbps: Some(B26_CEIL),
+        viewer_ms: Some(20.0),
+        loss: Some(0.0),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn latency_fast_b26_internet_cut_steps_from_applied_rate() {
+    // conn=1188: the target was set in the idle first second (k = 0.5) while 4804 kbps stayed
+    // applied; a cut from that stale target was -48 % at the encoder.
+    let run = |internet: bool| {
+        let mut est = b26_est(internet);
+        let (mut t, mut stream) = (0u64, B26_CEIL);
+        let _ = b26_run(&mut est, &mut t, &mut stream, 1.0, 30, &|_: f64| 2400.0, &calm);
+        let _ = b26_run(&mut est, &mut t, &mut stream, 5.0, 30, &|s: f64| s, &calm);
+        assert_eq!(stream, B26_CEIL);
+        // b26c: a 50 ms queue, under the latency guard: the b26 overuse rule alone.
+        let busy = b26_queue(50.0, 4000.0);
+        let d = b26_run(&mut est, &mut t, &mut stream, 3.5, 30, &|s: f64| s, &busy);
+        d.into_iter().filter(|d| d.kind == Kind::Cut).collect::<Vec<_>>()
+    };
+    let cuts = run(true);
+    assert_eq!(cuts.len(), 2, "{:?}", cuts);
+    // -15 % of the applied rate, not of the stale target.
+    assert!(cuts[0].set_kbps >= 0.85 * B26_CEIL - 1.0, "{:?}", cuts[0]);
+    assert!(cuts[0].set_kbps <= 0.9 * B26_CEIL, "{:?}", cuts[0]);
+    // At least 3 s apart, again -15 % of what was applied then.
+    assert!(cuts[1].at_us - cuts[0].at_us >= 3_000_000, "{:?}", cuts);
+    assert!(cuts[1].set_kbps >= 0.85 * cuts[0].set_kbps - 2.0, "{:?}", cuts);
+    // LAN keeps its rule: the cut still comes from the target.
+    let lan = run(false);
+    assert!(lan[0].set_kbps < 0.8 * B26_CEIL, "{:?}", lan);
+}
+
+#[test]
+fn latency_fast_b26_internet_no_cut_while_app_limited() {
+    // conn=1188 20:18:48: the game gave 31 fps, 1.8 Mbps on the wire under 4804 applied, when
+    // the cellular delay spiked. A cut would change nothing on the wire: hold, learn no C.
+    let run = |internet: bool| {
+        let mut est = b26_est(internet);
+        let (mut t, mut stream) = (0u64, B26_CEIL);
+        let _ = b26_run(&mut est, &mut t, &mut stream, 5.0, 30, &|s: f64| s, &calm);
+        let _ = b26_run(&mut est, &mut t, &mut stream, 1.0, 15, &|_: f64| 1800.0, &calm);
+        // b26c: 50 ms, under the latency guard (which cuts a standing 60+ ms queue anyway).
+        let busy = b26_queue(50.0, 1800.0);
+        let d = b26_run(&mut est, &mut t, &mut stream, 6.0, 15, &|_: f64| 1800.0, &busy);
+        (est, stream, d)
+    };
+    let (est, stream, d) = run(true);
+    assert!(est.app_limited());
+    assert!(d.iter().all(|d| d.kind != Kind::Cut), "{:?}", d);
+    assert_eq!(stream, B26_CEIL);
+    assert!(est.ceiling().is_none());
+    assert_eq!(est.counters.cut_reason, "app_lim");
+    // LAN unchanged: it cuts.
+    let (_, _, d) = run(false);
+    assert!(d.iter().any(|d| d.kind == Kind::Cut), "{:?}", d);
+}
+
+/// b26 review: the same low send rate while the lane's send window holds the capture loop is
+/// the network limiting the sender, not light content: an internet viewer still cuts.
+#[test]
+fn latency_fast_b26_internet_window_hold_is_not_app_limited() {
+    let mut est = b26_est(true);
+    let (mut t, mut stream) = (0u64, B26_CEIL);
+    let _ = b26_run(&mut est, &mut t, &mut stream, 5.0, 30, &|s: f64| s, &calm);
+    let _ = b26_run(&mut est, &mut t, &mut stream, 1.0, 15, &|_: f64| 1800.0, &calm);
+    let busy = b26_queue(50.0, 1800.0);
+    let mut d = Vec::new();
+    for _ in 0..12 {
+        est.on_lane_hold(t);
+        d.extend(b26_run(&mut est, &mut t, &mut stream, 0.5, 15, &|_: f64| 1800.0, &busy));
+    }
+    assert!(d.iter().any(|d| d.kind == Kind::Cut), "{:?}", d);
+    assert_ne!(est.counters.cut_reason, "app_lim");
+}
+
+#[test]
+fn latency_fast_b26_internet_jitter_path_is_not_stuck_in_hold() {
+    // q 15..45 ms all the time. LAN learns T_hi from NORMAL samples only and NORMAL needs the
+    // p90 under T_hi / 3: never, so T_hi never re-learns (st=0/97/0/0/0 in conn=1188).
+    let run = |internet: bool| {
+        let mut est = b26_est(internet);
+        let (mut t, mut stream) = (0u64, B26_CEIL);
+        let d = b26_run(&mut est, &mut t, &mut stream, 30.0, 30, &|s: f64| s, &b26_jitter);
+        assert!(d.iter().all(|d| d.kind == Kind::Increase), "{:?}", d);
+        est.counters = Counters::default();
+        let d = b26_run(&mut est, &mut t, &mut stream, 10.0, 30, &|s: f64| s, &b26_jitter);
+        assert!(d.iter().all(|d| d.kind == Kind::Increase), "{:?}", d);
+        assert_eq!(stream, B26_CEIL);
+        est
+    };
+    let est = run(true);
+    // b27: internet learns from NORMAL samples again (b26 "all" followed the queue to 120 ms).
+    // NORMAL is no longer required: the internet increase also runs in HOLD, so the premise is
+    // now no cut, no OVERUSE and T_hi at its 60 ms cap, whether learned or the initial value.
+    assert!(matches!(est.t_hi_src(), "init" | "normal"), "{}", est.t_hi_src());
+    assert!((est.t_hi() - 60.0).abs() < 1e-6, "{}", est.t_hi());
+    assert_eq!(est.counters.states[2], 0, "{:?}", est.counters.states);
+    // LAN keeps its thresholds (and its HOLD on this path).
+    let lan = run(false);
+    assert_eq!(lan.t_hi_src(), "init");
+    assert_eq!(lan.counters.states[0], 0, "{:?}", lan.counters.states);
+}
+
+#[test]
+fn latency_fast_b26_internet_recovers_to_ceiling_while_app_limited() {
+    // Two cuts on a real queue, then the link is back to its jitter and the content is light:
+    // the stream is back at the ceiling within 15 s of the last cut, and C is forgotten.
+    let mut est = b26_est(true);
+    let (mut t, mut stream) = (0u64, B26_CEIL);
+    let _ = b26_run(&mut est, &mut t, &mut stream, 5.0, 30, &|s: f64| s, &calm);
+    let d = b26_run(&mut est, &mut t, &mut stream, 4.0, 30, &|s: f64| s, &b26_queue(50.0, 3000.0));
+    let cuts: Vec<_> = d.iter().filter(|d| d.kind == Kind::Cut).collect();
+    assert_eq!(cuts.len(), 2, "{:?}", cuts);
+    assert!(stream < 0.75 * B26_CEIL, "{stream}");
+    assert!(est.ceiling().is_some());
+    let last_cut = cuts[1].at_us;
+    est.counters = Counters::default();
+    let secs = (last_cut + 15_000_000 - t) as f64 / 1e6;
+    let d = b26_run(&mut est, &mut t, &mut stream, secs, 15, &|_: f64| 1800.0, &b26_jitter);
+    assert!(d.iter().all(|d| d.kind == Kind::Increase), "{:?}", d);
+    assert!(est.app_limited());
+    assert!(est.counters.app_incs > 0, "{:?}", est.counters);
+    assert!(stream >= 0.97 * B26_CEIL, "{stream}");
+    assert!(est.ceiling().is_none());
+}
+
+/// b26c: a standing 150 ms queue under a full stream (conn=1241 21:22, 60 fps at 4.7 Mbps,
+/// felt as lag) is cut by the latency guard, -22 % of the applied rate at most once a second
+/// (inside the b26 rule's 3 s spacing), and at most INTERNET_GUARD_MAX_CUTS times while the
+/// queue does not come down.
+#[test]
+fn latency_fast_b26c_guard_cuts_a_standing_queue() {
+    let mut est = b26_est(true);
+    let (mut t, mut stream) = (0u64, B26_CEIL);
+    let _ = b26_run(&mut est, &mut t, &mut stream, 5.0, 30, &|s: f64| s, &calm);
+    // The viewer keeps reporting 150 ms of queue whatever we send (a queue the cuts do not
+    // reach): the guard cuts at most INTERNET_GUARD_MAX_CUTS times, 1 s apart, -22 % each.
+    let busy = b26_queue(150.0, 0.5 * B26_CEIL);
+    let mut guard_cuts = Vec::new();
+    for _ in 0..24 {
+        let before = est.counters.cut_reason;
+        let d = b26_run(&mut est, &mut t, &mut stream, 0.25, 60, &|s: f64| s, &busy);
+        for c in d.iter().filter(|d| d.kind == Kind::Cut) {
+            if est.counters.cut_reason == "guard" && before != "x" {
+                guard_cuts.push(c.at_us);
+            }
+        }
+    }
+    assert!(!guard_cuts.is_empty(), "no guard cut");
+    assert!(guard_cuts.len() <= INTERNET_GUARD_MAX_CUTS as usize, "{:?}", guard_cuts);
+    for w in guard_cuts.windows(2) {
+        assert!(w[1] - w[0] >= 1_000_000, "{:?}", guard_cuts);
+    }
+    // No storm to the floor in 6 s.
+    assert!(stream >= 0.3 * B26_CEIL, "{stream}");
+    // LAN has no guard: it cuts by its own rule.
+    let mut lan = b26_est(false);
+    let (mut t, mut stream) = (0u64, B26_CEIL);
+    let _ = b26_run(&mut lan, &mut t, &mut stream, 5.0, 30, &|s: f64| s, &calm);
+    let d = b26_run(&mut lan, &mut t, &mut stream, 3.5, 30, &|s: f64| s, &b26_congested(3000.0));
+    assert!(d.iter().any(|d| d.kind == Kind::Cut), "{:?}", d);
+    assert_ne!(lan.counters.cut_reason, "guard");
+}
+
+/// b26c review: while the content leaves the rate unused, a standing queue is not ours: no
+/// guard cut (the b26 app_lim hold applies).
+#[test]
+fn latency_fast_b26c_no_guard_while_content_limited() {
+    let mut est = b26_est(true);
+    let (mut t, mut stream) = (0u64, B26_CEIL);
+    let _ = b26_run(&mut est, &mut t, &mut stream, 5.0, 30, &|s: f64| s, &calm);
+    let _ = b26_run(&mut est, &mut t, &mut stream, 1.0, 15, &|_: f64| 1800.0, &calm);
+    let d = b26_run(&mut est, &mut t, &mut stream, 3.0, 15, &|_: f64| 1800.0, &b26_congested(1800.0));
+    assert!(d.iter().all(|d| d.kind != Kind::Cut), "{:?}", d);
+    assert_ne!(est.counters.cut_reason, "guard");
+}
+
+/// b27 (C7): an internet viewer with feedback goes live on a live UDP lane without pointer
+/// capture; LAN, no feedback or no lane and no game stay shadow.
+#[test]
+fn latency_fast_b27_gate_opens_on_live_lane_without_capture() {
+    assert!(auto_gate_lane(true, true, false, true));
+    assert!(auto_gate_lane(true, true, true, false));
+    assert!(!auto_gate_lane(true, true, false, false));
+    assert!(!auto_gate_lane(true, false, false, true));
+    assert!(!auto_gate_lane(false, true, true, true));
+}
+
+// b27: queueing delay spread over `lo..lo + span` ms, every 50 ms.
+fn b27_spread(lo: f64, span: f64) -> impl Fn(u64) -> FeedbackSample {
+    move |at| FeedbackSample {
+        q_owd_ms: Some(lo + span * ((at / 50_000 * 7) % 20) as f64 / 19.0),
+        recv_kbps: Some(B26_CEIL),
+        viewer_ms: Some(20.0),
+        loss: Some(0.0),
+        ..Default::default()
+    }
+}
+
+/// b27 (C8): internet `T_hi` is learned from NORMAL samples as on LAN, within 30..60 ms.
+#[test]
+fn latency_fast_b27_internet_t_hi_learns_from_normal_only() {
+    // A quiet path: 2.5 x p95 (5 ms) is raised to the 30 ms floor.
+    let mut est = b26_est(true);
+    let (mut t, mut stream) = (0u64, B26_CEIL);
+    let _ = b26_run(&mut est, &mut t, &mut stream, 12.0, 30, &|s: f64| s, &calm);
+    assert_eq!(est.t_hi_src(), "normal");
+    assert!((est.t_hi() - INTERNET_T_HI_MIN_MS).abs() < 1e-6, "{}", est.t_hi());
+    // b27 review: a queue above T_hi (OVERUSE/HOLD samples) does not raise the learned T_hi;
+    // learning from all samples would give 2.5 x 50, clamped to 60.
+    let _ = b26_run(&mut est, &mut t, &mut stream, 3.0, 30, &|s: f64| s, &b26_queue(50.0, B26_CEIL));
+    assert!((est.t_hi() - INTERNET_T_HI_MIN_MS).abs() < 1e-6, "{}", est.t_hi());
+    // A NORMAL but jittery path: 2.5 x p95 (about 75) is capped at 60, not LAN's 150.
+    let mut est = b26_est(true);
+    let (mut t, mut stream) = (0u64, B26_CEIL);
+    let _ = b26_run(&mut est, &mut t, &mut stream, 12.0, 30, &|s: f64| s, &b27_spread(10.0, 20.0));
+    assert_eq!(est.t_hi_src(), "normal");
+    assert!((est.t_hi() - INTERNET_T_HI_MAX_MS).abs() < 1e-6, "{}", est.t_hi());
+}
+
+/// b27 (C9): a live lane after a TCP fallback restarts at the fast ABR's last live rate, within
+/// the floor and the WAN cap, whichever way the TestDelay loop moved the stream on TCP.
+#[test]
+fn latency_fast_b27_lane_restart_ratio() {
+    assert_eq!(lane_restart_ratio(0.8, 0.3, 0.2, 1.0), Some(0.8));
+    assert_eq!(lane_restart_ratio(0.5, 0.9, 0.2, 1.0), Some(0.5));
+    // The WAN cap and the floor win.
+    assert_eq!(lane_restart_ratio(1.5, 0.3, 0.2, 1.0), Some(1.0));
+    assert_eq!(lane_restart_ratio(0.1, 0.5, 0.2, 1.0), Some(0.2));
+    // Already there (within MIN_CHANGE): no change.
+    assert_eq!(lane_restart_ratio(0.8, 0.79, 0.2, 1.0), None);
+}

@@ -45,6 +45,22 @@ pub(crate) const APP_TYPE_CM: &str = "main";
 
 pub type FlutterSession = Arc<Session<FlutterHandler>>;
 
+/// Set once any display registered a GPU texture output (`register_gpu_output` with a non-zero
+/// pointer); never cleared. It only means "this process is a Flutter viewer with the GPU texture
+/// plugin": the viewer release gate (`client::release_gate`) acts on GPU-texture frames only
+/// then. The per-frame path (`pixelbuffer`) still decides per release.
+#[cfg(feature = "vram")]
+pub static GPU_OUTPUT_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "vram")]
+thread_local! {
+    /// Whether `VideoRenderer::on_texture` hands the texture to the GPU texture plugin on this
+    /// thread (true everywhere but on a display's video thread while the DComp video overlay
+    /// shows a `feed=0` arm, `platform::windows_video_overlay`). The first-image event and the
+    /// render-type bookkeeping run either way.
+    pub static TEXTURE_FEED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 lazy_static::lazy_static! {
     pub(crate) static ref CUR_SESSION_ID: RwLock<SessionID> = Default::default(); // For desktop only
     static ref GLOBAL_EVENT_STREAM: RwLock<HashMap<String, StreamSink<String>>> = Default::default(); // rust to dart event channel
@@ -237,6 +253,10 @@ pub struct FlutterHandler {
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
     peer_info: Arc<RwLock<PeerInfo>>,
     use_texture_render: Arc<AtomicBool>,
+    // Dialog-type events of this session, for the DComp video overlay (it must not cover a
+    // dialog Flutter draws inside the view). Bookkeeping only; the UI is unchanged.
+    #[cfg(windows)]
+    overlay_dialogs: Arc<crate::client::video_overlay::DialogState>,
 }
 
 impl Default for FlutterHandler {
@@ -248,6 +268,8 @@ impl Default for FlutterHandler {
             use_texture_render: Arc::new(
                 AtomicBool::new(crate::ui_interface::use_texture_render()),
             ),
+            #[cfg(windows)]
+            overlay_dialogs: Default::default(),
         }
     }
 }
@@ -434,6 +456,8 @@ impl VideoRenderer {
             }
             sessions_lock.remove(&display);
         } else {
+            // Both branches below store the pointer (update or insert).
+            GPU_OUTPUT_REGISTERED.store(true, Ordering::Relaxed);
             if let Some(info) = sessions_lock.get_mut(&display) {
                 if info.gpu_output_ptr != usize::default() && info.gpu_output_ptr != ptr {
                     log::error!(
@@ -524,7 +548,9 @@ impl VideoRenderer {
             return false;
         }
         if let Some(func) = &self.on_texture_func {
-            unsafe { func(info.gpu_output_ptr as _, texture) };
+            if TEXTURE_FEED.with(|f| f.get()) {
+                unsafe { func(info.gpu_output_ptr as _, texture) };
+            }
         }
         if info.notify_render_type != Some(RenderType::Texture) {
             info.notify_render_type = Some(RenderType::Texture);
@@ -585,6 +611,8 @@ impl FlutterHandler {
             event.iter().map(|(k, v)| (*k, json!(*v))).collect();
         debug_assert!(h.get("name").is_none());
         h.insert("name", json!(name));
+        #[cfg(windows)]
+        self.overlay_dialogs.ui_event(name);
         let out = serde_json::ser::to_string(&h).unwrap_or("".to_owned());
         for (sid, session) in self.session_handlers.read().unwrap().iter() {
             let mut push = false;
@@ -889,6 +917,52 @@ impl InvokeUiSession for FlutterHandler {
         }
     }
 
+    // The video_surface rule (one view, showing only this display), plus: one UI session in the
+    // whole process (M1 finds the window by foreground, which must not be ambiguous).
+    #[cfg(all(windows, feature = "vram"))]
+    fn video_overlay_check(&self, display: usize) -> Result<(), &'static str> {
+        if !self.use_texture_render.load(Ordering::Relaxed) {
+            return Err("no_texture_render");
+        }
+        {
+            let handlers = self.session_handlers.read().unwrap();
+            let mut views = handlers.values();
+            let Some(h) = views.next() else {
+                return Err("no_view");
+            };
+            if views.next().is_some() {
+                return Err("multi_view");
+            }
+            if h.displays.len() != 1 || h.displays[0] != display {
+                return Err("multi_display");
+            }
+        }
+        // Not nested in the read above (sessions::ui_session_count takes it again).
+        if sessions::ui_session_count() != 1 {
+            return Err("multi_session");
+        }
+        Ok(())
+    }
+
+    // Every view of this session shows only `display`: a re-feed through `on_texture` lands on
+    // that display's output (after a display switch it would land on the other one).
+    #[cfg(all(windows, feature = "vram"))]
+    fn video_overlay_dialogs(&self) -> Option<Arc<crate::client::video_overlay::DialogState>> {
+        Some(self.overlay_dialogs.clone())
+    }
+
+    #[cfg(all(windows, feature = "vram"))]
+    fn video_overlay_shows(&self, display: usize) -> bool {
+        if !self.use_texture_render.load(Ordering::Relaxed) {
+            return false;
+        }
+        let handlers = self.session_handlers.read().unwrap();
+        !handlers.is_empty()
+            && handlers
+                .values()
+                .all(|h| h.displays.len() == 1 && h.displays[0] == display)
+    }
+
     fn set_peer_info(&self, pi: &PeerInfo) {
         let displays = Self::make_displays_msg(&pi.displays);
         let mut features: HashMap<&str, bool> = Default::default();
@@ -985,6 +1059,8 @@ impl InvokeUiSession for FlutterHandler {
     fn on_connected(&self, _conn_type: ConnType) {}
 
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool) {
+        #[cfg(windows)]
+        self.overlay_dialogs.msgbox(msgtype, title, text, link);
         let has_retry = if retry { "true" } else { "" };
         self.push_event(
             "msgbox",
@@ -1000,6 +1076,9 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn cancel_msgbox(&self, tag: &str) {
+        // DComp video overlay: a msgbox counts as closed only for its own tag (as Flutter).
+        #[cfg(windows)]
+        self.overlay_dialogs.cancel_msgbox(tag);
         self.push_event("cancel_msgbox", &[("tag", tag)], &[]);
     }
 
@@ -2145,6 +2224,17 @@ pub mod sessions {
     lazy_static::lazy_static! {
         // peer -> peer session, peer session -> ui sessions
         static ref SESSIONS: RwLock<HashMap<(String, ConnType), FlutterSession>> = Default::default();
+    }
+
+    /// UI sessions (views) of every peer session of this process (all connection types).
+    #[cfg(all(windows, feature = "vram"))]
+    pub fn ui_session_count() -> usize {
+        SESSIONS
+            .read()
+            .unwrap()
+            .values()
+            .map(|s| s.ui_handler.session_handlers.read().unwrap().len())
+            .sum()
     }
 
     #[inline]

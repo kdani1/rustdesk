@@ -789,5 +789,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Cancel microphone forwarding", "Mikrofontovábbítás megszakítása"),
         ("Microphone permission denied", "Nincs mikrofonengedély"),
         ("Auto game mode", "Automatikus játék mód"),
+        ("Playback", "Lejátszás"),
+        ("Smooth", "Egyenletes"),
+        ("Low latency", "Alacsony késleltetés"),
+        ("Native stream resolution", "Natív stream-felbontás"),
     ].iter().cloned().collect();
 }

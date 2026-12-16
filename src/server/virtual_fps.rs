@@ -15,6 +15,10 @@
 
 // A lower measured frame rate is applied only after this many windows in a row.
 const FALL_WINDOWS: u8 = 2;
+/// b30 `v`: on internet lanes the bitrate scale (cap / applied frame rate) stays at or under
+/// this, i.e. the applied frame rate at or above cap / 1.2.
+#[cfg_attr(not(test), allow(dead_code))] // the floor uses it as cap * 5 / 6
+pub(super) const SCALE_CAP: f64 = 1.2;
 
 pub(super) struct VirtualFps {
     from_send_rate: bool,
@@ -22,6 +26,8 @@ pub(super) struct VirtualFps {
     applied: u32,
     // Consecutive windows whose target was below `applied`.
     falling: u8,
+    // b30 `v`: the scale cap is in effect (an internet viewer with the flag).
+    scale_cap: bool,
 }
 
 impl VirtualFps {
@@ -30,6 +36,24 @@ impl VirtualFps {
             from_send_rate,
             applied: 0,
             falling: 0,
+            scale_cap: false,
+        }
+    }
+
+    /// b30 `v`: cap the scale at `SCALE_CAP` (true while an internet viewer has the flag); read
+    /// at the next `next`. Returns whether it changed.
+    pub(super) fn set_scale_cap(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.scale_cap, on) != on
+    }
+
+    // The lowest frame rate applied for `cap`: half of it; b30 `v`: cap / 1.2, rounded up.
+    fn floor(&self, cap: u32) -> u32 {
+        let half = ((cap + 1) / 2).max(1);
+        if self.scale_cap {
+            // cap / 1.2 = cap * 5 / 6, rounded up (integers: no float rounding at 60 / 1.2).
+            half.max(((cap * 5 + 5) / 6).min(cap))
+        } else {
+            half
         }
     }
 
@@ -47,7 +71,7 @@ impl VirtualFps {
         if !self.from_send_rate {
             return (self.applied != cap).then_some(cap);
         }
-        let floor = ((cap + 1) / 2).max(1);
+        let floor = self.floor(cap);
         if self.applied == 0 {
             // Until the first window: the cap, as without the send rate.
             return Some(cap);
@@ -147,5 +171,48 @@ mod tests {
         assert_eq!(apply(&mut v, 60, None), Some(30));
         assert_eq!(apply(&mut v, 60, Some(60.0)), Some(60));
         assert_eq!(apply(&mut v, 1, None), Some(1));
+    }
+
+    #[test]
+    fn b30_vfps_scale_capped_at_1_2() {
+        assert!((SCALE_CAP - 1.2).abs() < 1e-9);
+        let mut v = VirtualFps::new(true);
+        v.set_scale_cap(true);
+        assert_eq!(apply(&mut v, 60, None), Some(60));
+        // A sparse desktop: 50 fps at least (scale 60 / 50 = 1.2), not 30.
+        assert_eq!(apply(&mut v, 60, Some(5.0)), None);
+        assert_eq!(apply(&mut v, 60, Some(4.0)), Some(50));
+        assert_eq!(apply(&mut v, 60, Some(4.0)), None);
+        assert!(60.0 / v.applied() as f64 <= SCALE_CAP + 1e-9);
+        // Other caps round up: 30 -> 25, 59 -> 50, 1 -> 1.
+        for (cap, floor) in [(30, 25), (59, 50), (1, 1), (2, 2)] {
+            let mut v = VirtualFps::new(true);
+            v.set_scale_cap(true);
+            apply(&mut v, cap, None);
+            apply(&mut v, cap, Some(0.0));
+            apply(&mut v, cap, Some(0.0));
+            assert_eq!(v.applied(), floor, "cap {cap}");
+            assert!(cap as f64 / v.applied() as f64 <= SCALE_CAP + 1e-9);
+        }
+        // Turned on while below the capped floor: back inside at once; off: half the cap.
+        let mut v = VirtualFps::new(true);
+        apply(&mut v, 60, None);
+        apply(&mut v, 60, Some(4.0));
+        assert_eq!(apply(&mut v, 60, Some(4.0)), Some(30));
+        v.set_scale_cap(true);
+        assert_eq!(apply(&mut v, 60, None), Some(50));
+        v.set_scale_cap(false);
+        assert_eq!(apply(&mut v, 60, Some(4.0)), None);
+        assert_eq!(apply(&mut v, 60, Some(4.0)), Some(30));
+    }
+
+    #[test]
+    fn b30_vfps_cap_mode_unchanged() {
+        // Without the send rate the encoder runs at the cap: scale 1, nothing to cap.
+        let mut v = VirtualFps::new(false);
+        v.set_scale_cap(true);
+        assert_eq!(apply(&mut v, 60, None), Some(60));
+        assert_eq!(apply(&mut v, 60, Some(5.0)), None);
+        assert_eq!(v.applied(), 60);
     }
 }

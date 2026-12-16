@@ -105,9 +105,18 @@ mod audio_state_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod microphone_loopback_test;
 pub mod file_trait;
+pub mod gdr;
 pub mod helper;
 pub mod io_loop;
 pub mod latency;
+pub mod playout;
+// Viewer release gate on Flutter's tick grid (option viewer-release-gate, off by default).
+#[cfg(windows)]
+pub mod release_gate;
+// Viewer DComp video overlay, pure part (option viewer-video-overlay, off by default); the FFI
+// shell is platform::windows_video_overlay.
+#[cfg(windows)]
+pub mod video_overlay;
 pub mod screenshot;
 #[cfg(all(target_os = "android", feature = "surface-decode"))]
 mod surface;
@@ -586,6 +595,11 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
     webrtc_sdp_offer.is_empty()
 }
 
+/// b25h: timeout of a direct connect after a punch when a relay is available, both ends
+/// behind an asymmetric NAT: `punch_time_used x 6` within these bounds (was CONNECT_TIMEOUT, 18 s).
+const DIRECT_FIRST_TIMEOUT_MIN_MS: u64 = 4_000;
+const DIRECT_FIRST_TIMEOUT_MAX_MS: u64 = 6_000;
+
 /// TCP punch is a user option like the other direct transports, but it is also the backstop:
 /// with every direct transport switched off there would be nothing left to punch with, so it
 /// runs regardless. Only the switches decide that — a transport that is enabled but fails to
@@ -689,9 +703,27 @@ impl Client {
         }
         // Allow connect to {domain}:{port}
         if hbb_common::is_domain_port_str(peer) {
+            let stream = connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?;
+            // The host's address for the UDP video lane (an internet lane, M24, needs it) and the
+            // playout default: the name's one address. A name with several (the one the stream
+            // reached is not known) or a failed lookup leaves it unknown; a SOCKS proxy resolves
+            // the name itself, and the lane is not used through one.
+            if Config::get_socks().is_none() {
+                if let Ok(Ok(addrs)) =
+                    tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host(peer))
+                        .await
+                {
+                    let mut ips = addrs.map(|a| a.ip());
+                    if let Some(first) = ips.next() {
+                        if ips.all(|ip| ip == first) {
+                            interface.get_lch().write().unwrap().udp_video_host = Some(first);
+                        }
+                    }
+                }
+            }
             return Ok((
                 (
-                    connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?,
+                    stream,
                     true,
                     None,
                     None,
@@ -1752,10 +1784,13 @@ impl Client {
                         my_nat_type = crate::get_nat_type(100).await;
                     }
                     if my_nat_type == NatType::ASYMMETRIC as i32 {
-                        connect_timeout = CONNECT_TIMEOUT;
-                        if direct_failures > 0 {
-                            connect_timeout = punch_time_used * 6;
-                        }
+                        // b25h: a punched direct connect that is not up within a few seconds
+                        // will not come up (seen: 18 s spent on one before the relay, every
+                        // time a session's direct path failed); the relay is there.
+                        // Same bounds after a failure, so a slow but working direct path can win
+                        // again and clear direct_failures.
+                        connect_timeout = (punch_time_used * 6)
+                            .clamp(DIRECT_FIRST_TIMEOUT_MIN_MS, DIRECT_FIRST_TIMEOUT_MAX_MS);
                     } else if my_nat_type == NatType::SYMMETRIC as i32 {
                         connect_timeout = MIN;
                     }
@@ -3190,6 +3225,122 @@ mod decode_output_latency_tests {
     }
 }
 
+/// b32: the highest refresh rate the viewer asks a virtual display for and the highest custom fps
+/// its auto-match sets: the host's MAX_FPS (a higher custom_fps is ignored there).
+pub const AUTO_MATCH_MAX_FPS: i32 = 144;
+
+/// b32: the host's PeerInfo.platform_additions say "vdisplay_follow" (this fork's Windows host):
+/// it applies Resolution.refresh_hz / auto_match to its RustDesk IDD displays only, and takes
+/// this viewer's custom_fps as the user's setting (LoginRequest.vdisplay_follow), so the fps
+/// controllers send their limits as Misc.auto_adjust_fps there.
+pub fn host_vdisplay_follow(platform_additions: &str) -> bool {
+    serde_json::from_str::<HashMap<String, serde_json::Value>>(platform_additions)
+        .ok()
+        .and_then(|m| m.get("vdisplay_follow").and_then(|v| v.as_u64()))
+        .map_or(false, |v| v >= 1)
+}
+
+/// b32: `display_name` (DisplayInfo.name) is one of the host's RustDesk IDD displays: a peer
+/// display in "virtual_display_names" or the headless one ("rustdesk_headless_display"). The
+/// host applies an auto-match to those only.
+pub fn host_idd_display(platform_additions: &str, display_name: &str) -> bool {
+    let name = display_name.trim_end_matches('\0');
+    if name.is_empty() {
+        return false;
+    }
+    let Ok(m) = serde_json::from_str::<HashMap<String, serde_json::Value>>(platform_additions)
+    else {
+        return false;
+    };
+    let same = |v: &serde_json::Value| {
+        v.as_str()
+            .map_or(false, |n| n.trim_end_matches('\0') == name)
+    };
+    m.get("rustdesk_headless_display").map_or(false, same)
+        || m.get("virtual_display_names")
+            .and_then(|v| v.as_object())
+            .map_or(false, |names| names.values().any(same))
+}
+
+/// b32: the custom fps (and the virtual display rate asked for) for a local refresh rate `hz`:
+/// a rate 1 Hz under a standard one (59.94 Hz reads as 59) counts as that one, so the stream
+/// takes every frame of the host's 60 Hz display; capped at `AUTO_MATCH_MAX_FPS`. 0 for 0 or 1
+/// ("the hardware's default rate").
+pub fn auto_match_fps(hz: u32) -> i32 {
+    const RATES: [u32; 8] = [60, 72, 90, 120, 144, 165, 180, 240];
+    if hz <= 1 {
+        return 0;
+    }
+    let hz = if RATES.contains(&(hz + 1)) { hz + 1 } else { hz };
+    (hz.min(AUTO_MATCH_MAX_FPS as u32)) as i32
+}
+
+#[cfg(test)]
+mod b32_auto_match_tests {
+    #[test]
+    fn b32_auto_match_fps_rounds_up_near_rates_and_caps() {
+        for (hz, fps) in [
+            (0, 0),
+            (1, 0),
+            (59, 60),
+            (60, 60),
+            (75, 75),
+            (119, 120),
+            (143, 144),
+            (144, 144),
+            (165, 144),
+            (240, 144),
+        ] {
+            assert_eq!(super::auto_match_fps(hz), fps, "hz {}", hz);
+        }
+    }
+
+    #[test]
+    fn b32_host_idd_display_by_name() {
+        let pa = r#"{"vdisplay_follow":1,"virtual_display_names":{"1":"\\\\.\\DISPLAY5"},"rustdesk_headless_display":"\\\\.\\DISPLAY9"}"#;
+        assert!(super::host_idd_display(pa, r"\\.\DISPLAY5"));
+        assert!(super::host_idd_display(pa, "\\\\.\\DISPLAY9\0"));
+        assert!(!super::host_idd_display(pa, r"\\.\DISPLAY1"));
+        assert!(!super::host_idd_display(pa, ""));
+        assert!(!super::host_idd_display("", r"\\.\DISPLAY5"));
+    }
+}
+
+/// b32: the local screen of the session window (device name, "window" or "primary", width,
+/// height, refresh rate; physical pixels). Windows only for now; None elsewhere.
+pub fn local_screen_mode() -> Option<(String, &'static str, u32, u32, u32)> {
+    #[cfg(windows)]
+    return crate::platform::windows::local_session_monitor_mode();
+    #[cfg(not(windows))]
+    return None;
+}
+
+/// Host stream resolution: the largest local monitor (by area) in physical pixels, sent to the
+/// host at login. Desktop viewers only; None on Android and iOS or when it cannot be read.
+fn viewer_max_resolution() -> Option<(i32, i32)> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    return None;
+    #[cfg(target_os = "linux")]
+    if !crate::platform::linux::is_x11() {
+        let displays = scrap::wayland::display::get_displays();
+        return displays
+            .displays
+            .iter()
+            .map(|d| (d.width as i32, d.height as i32))
+            .filter(|(w, h)| *w > 0 && *h > 0)
+            .max_by_key(|(w, h)| *w as i64 * *h as i64);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let displays = scrap::Display::all().ok()?;
+        displays
+            .iter()
+            .map(|d| (d.width() as i32, d.height() as i32))
+            .filter(|(w, h)| *w > 0 && *h > 0)
+            .max_by_key(|(w, h)| *w as i64 * *h as i64)
+    }
+}
+
 /// Video handler for the [`Client`].
 pub struct VideoHandler {
     decoder: Decoder,
@@ -3277,6 +3428,19 @@ impl VideoHandler {
                     want_output,
                 );
                 let decoded = res.as_ref().is_ok_and(|x| x.decoded());
+                if self.first_frame && decoded {
+                    let (w, h) = if *pixelbuffer {
+                        (self.rgb.w, self.rgb.h)
+                    } else {
+                        (self.texture.w, self.texture.h)
+                    };
+                    log::info!(
+                        "LATENCY client decoder display={} size={}x{}",
+                        self._display,
+                        w,
+                        h
+                    );
+                }
                 if let Some(counter) =
                     next_fail_counter(self.fail_counter, self.first_frame, decoded)
                 {
@@ -3333,7 +3497,7 @@ impl VideoHandler {
     }
 
     /// Which decoder and render path a display uses (docs/LATENCY-METRICS.md). Once per
-    /// decoder creation, not tied to the latency log.
+    /// decoder creation, not tied to the latency log; its first decoded frame adds `size=`.
     fn log_decoder(decoder: &Decoder, display: usize) {
         let path = decoder.describe();
         log::info!(
@@ -3912,6 +4076,20 @@ impl LoginConfigHandler {
                 BoolOption::No
             }
             .into();
+        } else if name == keys::OPTION_NATIVE_STREAM {
+            // Host stream resolution: the host restarts its stream at the new size.
+            let native = !self.get_toggle_option(&name);
+            if native {
+                config.options.insert(name.clone(), "Y".to_owned());
+            } else {
+                config.options.remove(&name);
+            }
+            option.native_stream = (if native {
+                BoolOption::Yes
+            } else {
+                BoolOption::No
+            })
+            .into();
         } else {
             let is_set = self
                 .options
@@ -4026,6 +4204,27 @@ impl LoginConfigHandler {
             msg.disable_clipboard = BoolOption::Yes.into();
         }
         msg.supported_decoding = MessageField::some(self.get_supported_decoding());
+        // Host stream resolution (fork hosts; others ignore unknown fields): the largest local
+        // screen, or the request for the host's native size.
+        if self.conn_type.eq(&ConnType::DEFAULT_CONN) {
+            let native = self.get_toggle_option(keys::OPTION_NATIVE_STREAM);
+            if native {
+                msg.native_stream = BoolOption::Yes.into();
+            }
+            let monitor = viewer_max_resolution();
+            if let Some((w, h)) = monitor {
+                msg.viewer_max_resolution = MessageField::some(base::message_proto::Resolution {
+                    width: w,
+                    height: h,
+                    ..Default::default()
+                });
+            }
+            log::info!(
+                "LATENCY client stream_size monitor={} native={}",
+                monitor.map_or("-".to_owned(), |(w, h)| format!("{w}x{h}")),
+                native
+            );
+        }
         Some(msg)
     }
 
@@ -4490,6 +4689,11 @@ impl LoginConfigHandler {
         // Fork-only UDP video lane (docs/UDP-VIDEO.md); 0 leaves the field off the wire.
         lr.udp_video_version =
             crate::udp_video::viewer::advertised_version(self.conn_type, self.udp_video_host);
+        // b32: toward a "vdisplay_follow" host the fps controllers never send custom_fps
+        // (io_loop `send_fps_limit`), so every custom_fps after login is the user's setting.
+        if self.conn_type.eq(&ConnType::DEFAULT_CONN) {
+            lr.vdisplay_follow = 1;
+        }
 
         let mut msg_out = Message::new();
         msg_out.set_login_request(lr);
@@ -4609,6 +4813,12 @@ pub struct VideoCounters {
     /// Decode and present ends per frame for the per-frame feedback (M23); one relaxed load
     /// per frame while the host did not ask for feedback.
     pub feedback: crate::video_feedback::viewer::DoneLog,
+    /// b23 GDR: hidden while an intra-refresh wave repairs this display (one relaxed load per
+    /// frame otherwise).
+    pub gdr: gdr::GdrView,
+    /// b30: the session's `prof= flags= caps=` log fields, set by io_loop every status tick, for
+    /// the `LATENCY client playout` window line.
+    lane_field: Mutex<String>,
 }
 
 // Lower bounds of the queue-length buckets behind `VideoCountersTick::queue_p50`.
@@ -4673,6 +4883,23 @@ impl VideoCountersTick {
 }
 
 impl VideoCounters {
+    /// b30: io_loop, every status tick: the session's `prof= flags= caps=` fields.
+    pub fn set_lane_field(&self, field: &str) {
+        if let Ok(mut f) = self.lane_field.lock() {
+            if f.as_str() != field {
+                *f = field.to_owned();
+            }
+        }
+    }
+
+    /// b30: the fields `set_lane_field` stored (empty before the first tick).
+    pub fn lane_field(&self) -> String {
+        self.lane_field
+            .lock()
+            .map(|f| f.clone())
+            .unwrap_or_default()
+    }
+
     pub fn on_received(&self) {
         self.received.fetch_add(1, Ordering::Relaxed);
     }
@@ -4750,6 +4977,11 @@ pub struct PresentPacing {
     newest_pts: std::sync::atomic::AtomicI64,
     // A frame that will not be shown is decoded without output (enable-viewer-decode-no-output).
     decode_no_output: bool,
+    /// Smooth playout: io_loop's decision (`playout::DECISIONS` index, b30: maybe with
+    /// `playout::CODE_TUNE_J`).
+    pub playout: std::sync::atomic::AtomicU8,
+    // (pts, arrival) of the frames received and not taken yet, for playout's lateness.
+    arrivals: Mutex<std::collections::VecDeque<(i64, std::time::Instant)>>,
 }
 
 impl PresentPacing {
@@ -4768,11 +5000,22 @@ impl PresentPacing {
             decode_no_output: LocalConfig::get_option(
                 keys::OPTION_ENABLE_VIEWER_DECODE_NO_OUTPUT,
             ) != "N",
+            playout: std::sync::atomic::AtomicU8::new(playout::DECISION_UNSUPPORTED),
+            arrivals: Default::default(),
         }
     }
 
     /// io_loop, before the frame is sent to the video thread.
     pub fn on_received(&self, vf: &VideoFrame, key_frame: bool) {
+        if playout::SUPPORTED {
+            if let Some(pts) = latency::frame_pts(vf) {
+                let mut q = self.arrivals.lock().unwrap();
+                if q.len() >= playout::ARRIVAL_RING {
+                    q.pop_front();
+                }
+                q.push_back((pts, std::time::Instant::now()));
+            }
+        }
         if !self.enabled {
             return;
         }
@@ -4789,6 +5032,15 @@ impl PresentPacing {
         if self.enabled && self.key_frames_pending.load(Ordering::Relaxed) > 0 {
             self.key_frames_pending.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    // Frames are taken in arrival order, so everything before the match was discarded.
+    fn take_arrival(&self, pts: i64) -> Option<std::time::Instant> {
+        let mut q = self.arrivals.lock().unwrap();
+        let pos = q.iter().position(|(p, _)| *p == pts)?;
+        let at = q[pos].1;
+        q.drain(..=pos);
+        Some(at)
     }
 }
 
@@ -4825,12 +5077,12 @@ fn surface_newest_only() -> bool {
 
 /// The surface decoder's "operating-rate": the stream's expected fps, the session's custom fps
 /// (90 on the Quest), 120 when the session has none or an out-of-range one (io_loop's own range
-/// is 5..=120). `SurfaceDecoder::new` floors it at the 60 used before. Read when a decoder
+/// is 5..=144). `SurfaceDecoder::new` floors it at the 60 used before. Read when a decoder
 /// starts: a custom-fps change reaches the decoder with the next decoder start.
 #[cfg(all(target_os = "android", feature = "surface-decode"))]
 fn surface_operating_rate(custom_fps: Option<usize>) -> i32 {
     match custom_fps {
-        Some(fps) if (5..=120).contains(&fps) => fps as i32,
+        Some(fps) if (5..=144).contains(&fps) => fps as i32,
         _ => 120,
     }
 }
@@ -4933,6 +5185,20 @@ impl PresentPacer {
         self.backlog_decision(pts, queue_len, now).0
     }
 
+    /// After a release-gate hold: the stale-frame rule once more, whatever `recheck` says.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn after_hold(
+        &mut self,
+        pts: Option<i64>,
+        queue_len: usize,
+        now: std::time::Instant,
+    ) -> bool {
+        if !self.shared.enabled {
+            return true;
+        }
+        self.backlog_decision(pts, queue_len, now).0
+    }
+
     // The stale-frame rule for a frame that is not a key frame and not the first one:
     // (present, forced by PACING_MAX_BACKLOG).
     fn backlog_decision(
@@ -4965,6 +5231,63 @@ impl PresentPacer {
             newest != i64::MIN && newest >= pts && (newest - pts) as f64 >= window_ms
         });
         (!(lasting || behind), false)
+    }
+}
+
+#[cfg(test)]
+mod release_gate_pacer_tests {
+    use super::*;
+
+    fn pacer(enabled: bool) -> PresentPacer {
+        PresentPacer::new(Arc::new(PresentPacing {
+            enabled,
+            key_frames_pending: Default::default(),
+            newest_pts: std::sync::atomic::AtomicI64::new(i64::MIN),
+            decode_no_output: true,
+            playout: std::sync::atomic::AtomicU8::new(playout::DECISION_UNSUPPORTED),
+            arrivals: Default::default(),
+        }))
+    }
+
+    /// T21: after a gate hold the stale-frame rule runs again, also when `recheck` is not set.
+    #[test]
+    fn latency_release_gate_pacer_after_hold() {
+        let t0 = std::time::Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        // Pacing off: always shown.
+        let mut p = pacer(false);
+        p.shared.newest_pts.store(1000, Ordering::Relaxed);
+        assert!(p.after_hold(Some(0), 5, ms(0)));
+        // Nothing newer waiting: shown, and no backlog window starts.
+        let mut p = pacer(true);
+        p.shared.newest_pts.store(100, Ordering::Relaxed);
+        assert!(p.after_hold(Some(100), 0, ms(0)));
+        assert!(p.backlog_since.is_none());
+        // A newer frame waiting that is 1.5 intervals newer (34 ms >= 25 ms): stale.
+        p.shared.newest_pts.store(134, Ordering::Relaxed);
+        assert!(!p.after_hold(Some(100), 1, ms(10)));
+        // One interval newer (a pair): shown.
+        let mut p = pacer(true);
+        p.shared.newest_pts.store(117, Ordering::Relaxed);
+        assert!(p.after_hold(Some(100), 1, ms(10)));
+        // A key frame waiting counts as newer.
+        let mut p = pacer(true);
+        p.shared.newest_pts.store(134, Ordering::Relaxed);
+        p.shared.key_frames_pending.store(1, Ordering::Relaxed);
+        assert!(!p.after_hold(Some(100), 0, ms(10)));
+        // The backlog has lasted PACING_MAX_BACKLOG: shown anyway (forced), new window.
+        let mut p = pacer(true);
+        p.shared.newest_pts.store(1000, Ordering::Relaxed);
+        p.backlog_since = Some(ms(0));
+        assert!(p.after_hold(Some(100), 3, ms(60)));
+        assert_eq!(p.backlog_since, Some(ms(60)));
+        // `still_present` returns true when `recheck` is not set; `after_hold` still applies the
+        // rule.
+        let mut p = pacer(true);
+        p.shared.newest_pts.store(134, Ordering::Relaxed);
+        assert!(!p.recheck);
+        assert!(p.still_present(Some(100), 1, ms(10)));
+        assert!(!p.after_hold(Some(100), 1, ms(10)));
     }
 }
 
@@ -5025,6 +5348,25 @@ impl DecoderMmcss {
     }
 }
 
+/// What the video thread knows about the frame it is handing to the UI callback: set right
+/// before `video_callback` and cleared right after it, on the video thread. Only the measuring
+/// viewer (`rustdesk-agent view`, its per-frame file) reads it, from inside the callback.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ReleaseMeta {
+    /// The frame's host pts (ms, `latency::frame_pts`).
+    pub pts: Option<i64>,
+    /// When the video thread took the frame (before the decode).
+    pub taken: Option<std::time::Instant>,
+    pub decode_start: Option<std::time::Instant>,
+    pub decode_end: Option<std::time::Instant>,
+}
+
+thread_local! {
+    /// See `ReleaseMeta`.
+    pub static RELEASE_META: std::cell::Cell<ReleaseMeta> =
+        std::cell::Cell::new(ReleaseMeta::default());
+}
+
 /// Start video thread.
 ///
 /// # Arguments
@@ -5053,12 +5395,58 @@ pub fn start_video_thread<F, T>(
     std::thread::spawn(move || {
         latency::set_thread_stream(latency_key);
         let mut pacer = PresentPacer::new(pacing);
+        let mut player = playout::Playout::<VideoFrame>::new();
         PRESENT_PACING_THREAD.with(|p| p.set(pacer.enabled()));
         log::info!(
             "LATENCY client pacing display={} present_pacing={}",
             display,
             if pacer.enabled() { "on" } else { "off" }
         );
+        // Release gate on Flutter's tick grid (viewer-release-gate; per-peer value first). None
+        // when off, the default.
+        #[cfg(windows)]
+        let mut gate = {
+            let peer = session
+                .lc
+                .read()
+                .unwrap()
+                .get_option(crate::udp_video::opt::OPTION_VIEWER_RELEASE_GATE);
+            release_gate::ReleaseGate::from_option(display, &peer)
+        };
+        // DComp video overlay (viewer-video-overlay; per-peer value first). None when off, the
+        // default: the frames below pay one `Option` branch.
+        #[cfg(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter"))]
+        let mut overlay = {
+            let peer = session
+                .lc
+                .read()
+                .unwrap()
+                .get_option(crate::udp_video::opt::OPTION_VIEWER_VIDEO_OVERLAY);
+            let ui = session.ui_handler.clone();
+            let check = session.ui_handler.clone();
+            let lc = session.lc.clone();
+            crate::platform::windows_video_overlay::VideoOverlay::from_option(
+                display,
+                &peer,
+                // Re-feed only while the view shows exactly this display (after a display
+                // switch `on_texture` would land on the other display's output).
+                std::sync::Arc::new(move |texture| {
+                    if ui.video_overlay_shows(display) {
+                        ui.on_texture(display, texture);
+                        true
+                    } else {
+                        false
+                    }
+                }),
+                // Run by the compositor thread: the view style (only `adaptive` matches the
+                // overlay's aspect fit), then the UI sessions.
+                std::sync::Arc::new(move || {
+                    video_overlay::view_style_ok(&lc.read().unwrap().view_style)?;
+                    check.video_overlay_check(display)
+                }),
+                session.ui_handler.video_overlay_dialogs(),
+            )
+        };
         // ABOVE_NORMAL for this display's decoder thread (enable-viewer-priority-boost); the
         // thread is dedicated, the guard only lives as long as it.
         #[cfg(windows)]
@@ -5080,8 +5468,56 @@ pub fn start_video_thread<F, T>(
         #[cfg(all(target_os = "android", feature = "quest-xr"))]
         let mut xr_parked = false;
         loop {
+            // Smooth playout (viewer-playout): io_loop's decision. While it is active the next
+            // frame comes out of its FIFO, boxed as a `VideoFrame` with `held = Some(key_frame)`.
+            if player.sync(pacer.shared.playout.load(Ordering::Relaxed), display) {
+                pacer.reset();
+                #[cfg(windows)]
+                if let Some(g) = gate.as_mut() {
+                    g.reset();
+                }
+            }
+            // The receive blocks as it always did, except while the DComp video overlay is up
+            // or on its way (`VideoOverlay::wake`): then it waits in steps and serves the
+            // compositor's requests between them, with smooth playout or without, so a leave is
+            // answered even when no frame comes (static screen, stalled stream).
+            #[cfg(all(
+                windows,
+                target_arch = "x86_64",
+                feature = "vram",
+                feature = "flutter",
+                not(all(target_os = "android", feature = "surface-decode"))
+            ))]
+            let mut tick = || {
+                overlay.as_mut().and_then(|o| {
+                    o.service();
+                    o.wake()
+                })
+            };
+            #[cfg(all(
+                not(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter")),
+                not(all(target_os = "android", feature = "surface-decode"))
+            ))]
+            let mut tick = || None::<std::time::Duration>;
             #[cfg(not(all(target_os = "android", feature = "surface-decode")))]
-            let data = video_receiver.recv().map_err(|_| ());
+            let (data, held) = if player.is_active() {
+                player.next(
+                    &video_receiver,
+                    &video_queue,
+                    &discard_queue,
+                    &counters,
+                    &pacer.shared,
+                    &mut tick,
+                )
+            } else {
+                (playout::recv_ticked(&video_receiver, &mut tick), None)
+            };
+            // DComp video overlay: serve a leave the compositor asked for (re-feed on this
+            // thread, then answer), after every receive, shown frame or not.
+            #[cfg(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter"))]
+            if let Some(o) = overlay.as_mut() {
+                o.service();
+            }
             // Android surface decoding: while the decoder still owes a picture (it came after
             // its frame's decode stopped waiting), or a key frame request is held back by its
             // spacing, the thread wakes between frames to take and show it; and twice a
@@ -5110,11 +5546,15 @@ pub fn start_video_thread<F, T>(
                     Err(RecvTimeoutError::Disconnected) => break Err(()),
                 }
             };
+            #[cfg(all(target_os = "android", feature = "surface-decode"))]
+            let held: Option<bool> = None;
             if let Ok(data) = data {
                 match data {
                     MediaData::VideoFrame(_) | MediaData::VideoQueue => {
-                        let key_frame = matches!(data, MediaData::VideoFrame(_));
+                        let key_frame =
+                            held.unwrap_or(matches!(data, MediaData::VideoFrame(_)));
                         let vf = match data {
+                            MediaData::VideoFrame(vf) if held.is_some() => *vf,
                             MediaData::VideoFrame(vf) => {
                                 pacer.shared.on_key_frame_taken();
                                 *discard_queue.write().unwrap() = false;
@@ -5140,6 +5580,11 @@ pub fn start_video_thread<F, T>(
                         let start = std::time::Instant::now();
                         let format = CodecFormat::from(&vf);
                         let latency_pts = latency::frame_pts(&vf);
+                        // b23 GDR: a wave repairing this display is decoded but not shown.
+                        let gdr_hide = gdr_frame(&counters.gdr, &vf, key_frame, start, display, &session);
+                        if held.is_none() {
+                            player.observe(latency_pts, &pacer.shared);
+                        }
                         if video_handler.is_none() {
                             let mut handler = VideoHandler::new(format, display);
                             let record_state = session.lc.read().unwrap().record_state;
@@ -5150,6 +5595,14 @@ pub fn start_video_thread<F, T>(
                             }
                             video_handler = Some(handler);
                             pacer.reset();
+                            #[cfg(windows)]
+                            if let Some(g) = gate.as_mut() {
+                                g.reset();
+                            }
+                            #[cfg(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter"))]
+                            if let Some(o) = overlay.as_mut() {
+                                o.on_decoder_reset();
+                            }
                             warmup = 0;
                         }
                         if let Some(handler) = video_handler.as_mut() {
@@ -5231,6 +5684,15 @@ pub fn start_video_thread<F, T>(
                                     && handler.decoder.format() != format);
                             if format_changed {
                                 pacer.reset();
+                                player.reset();
+                                #[cfg(windows)]
+                                if let Some(g) = gate.as_mut() {
+                                    g.reset();
+                                }
+                                #[cfg(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter"))]
+                                if let Some(o) = overlay.as_mut() {
+                                    o.on_decoder_reset();
+                                }
                                 warmup = 0;
                             }
                             let decode_start = std::time::Instant::now();
@@ -5239,19 +5701,33 @@ pub fn start_video_thread<F, T>(
                             // the decision comes before the decode, and a frame that will not be
                             // shown is decoded without conversion.
                             let decide_before = pacer.decode_without_output();
-                            let want_output = !decide_before
-                                || pacer.should_present(
-                                    key_frame,
-                                    latency_pts,
-                                    video_queue.read().unwrap().len(),
-                                    decode_start,
-                                );
+                            // Smooth playout decided when it released the frame; it replaces
+                            // the pacer, whose stale-frame rule would reject every held frame.
+                            let play_show = held.map(|_| player.want_output());
+                            let want_output = match play_show {
+                                Some(show) => show || !decide_before,
+                                None => {
+                                    !decide_before
+                                        || pacer.should_present(
+                                            key_frame,
+                                            latency_pts,
+                                            video_queue.read().unwrap().len(),
+                                            decode_start,
+                                        )
+                                }
+                            };
+                            let want_output = want_output && !gdr_hide;
+                            let fail_before = handler.fail_counter;
                             let result = handler.handle_frame(
                                 vf,
                                 &mut pixelbuffer,
                                 &mut tmp_chroma,
                                 want_output,
                             );
+                            if gdr_hide && handler.fail_counter > fail_before {
+                                // Missing references are expected inside a wave.
+                                handler.fail_counter = fail_before;
+                            }
                             // A surface decoder that failed in the frame: its view is told,
                             // and the key frame the software decoder needs is requested.
                             #[cfg(all(target_os = "android", feature = "surface-decode"))]
@@ -5263,7 +5739,12 @@ pub fn start_video_thread<F, T>(
                             match result {
                                 Ok(output) if output.decoded() => {
                                     let decode_end = std::time::Instant::now();
-                                    let present = if !pacer.enabled() {
+                                    player.on_decoded(decode_end - decode_start);
+                                    let present = if let Some(show) = play_show {
+                                        // b24: not when the next held frame came due during
+                                        // the decode (it is shown instead).
+                                        show && player.recheck(decode_end)
+                                    } else if !pacer.enabled() {
                                         true
                                     } else if decide_before {
                                         want_output
@@ -5280,6 +5761,7 @@ pub fn start_video_thread<F, T>(
                                             decode_end,
                                         )
                                     };
+                                    let present = present && !gdr_hide;
                                     // Why a decoded frame was not shown, split three ways
                                     // (`VideoCountersTick::{rej_before, owed_lost,
                                     // recheck_rej}`); `no_output` below stays as it was.
@@ -5318,16 +5800,130 @@ pub fn start_video_thread<F, T>(
                                     if output == DecodeOutput::DecodedNoOutput {
                                         counters.no_output.fetch_add(1, Ordering::Relaxed);
                                     }
+                                    let release_wait = if present && held.is_some() {
+                                        player.wait_release()
+                                    } else {
+                                        std::time::Duration::ZERO
+                                    };
+                                    // DComp video overlay: this frame's step (arm, state
+                                    // machine). An overlay frame bypasses the release gate
+                                    // (`Bypass::Overlay`); back on Flutter the gate is reset.
+                                    #[cfg(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter"))]
+                                    let ov_step = match overlay.as_mut() {
+                                        Some(o) if present => {
+                                            let s = o.step(pixelbuffer);
+                                            #[cfg(windows)]
+                                            if s.reset_gate {
+                                                if let Some(g) = gate.as_mut() {
+                                                    g.reset();
+                                                }
+                                            }
+                                            Some(s)
+                                        }
+                                        _ => None,
+                                    };
+                                    // Release gate: may hold a GPU-texture release until the
+                                    // previous release's predicted Flutter frame has latched;
+                                    // after a hold the stale-frame rule runs once more. The
+                                    // wait joins `release_wait`, which every consumer below
+                                    // already leaves out.
+                                    #[cfg(windows)]
+                                    let (present, gate_wait, gate_us) = match gate.as_mut() {
+                                        Some(g) => {
+                                            let ctx = release_gate::FrameCtx {
+                                                present,
+                                                smooth: held.is_some(),
+                                                key_frame,
+                                                gpu_texture: !pixelbuffer,
+                                                queue_len: video_queue.read().unwrap().len(),
+                                                keys_pending: pacer
+                                                    .shared
+                                                    .key_frames_pending
+                                                    .load(Ordering::Relaxed)
+                                                    > 0,
+                                                pts: latency_pts,
+                                                // Filled by the gate.
+                                                sink: false,
+                                                #[cfg(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter"))]
+                                                overlay: ov_step.map_or(false, |s| s.bypass_gate),
+                                                #[cfg(not(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter")))]
+                                                overlay: false,
+                                            };
+                                            let shown = g.before_release(ctx, |now| {
+                                                pacer.after_hold(
+                                                    latency_pts,
+                                                    video_queue.read().unwrap().len(),
+                                                    now,
+                                                )
+                                            });
+                                            if present
+                                                && !shown.0
+                                                && output == DecodeOutput::Output
+                                            {
+                                                // Skipped after a gate hold.
+                                                counters.recheck_rej.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            shown
+                                        }
+                                        None => (present, std::time::Duration::ZERO, None),
+                                    };
+                                    #[cfg(not(windows))]
+                                    let (gate_wait, gate_us) =
+                                        (std::time::Duration::ZERO, None::<u64>);
+                                    // The overlay presents here, outside the Flutter renderer's
+                                    // lock; any `Present` time above 1 ms joins `release_wait`.
+                                    // `TEXTURE_FEED`: whether Flutter gets the texture too.
+                                    #[cfg(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter"))]
+                                    let (ov_wait, ov_feed) = match (overlay.as_mut(), ov_step) {
+                                        (Some(o), Some(_)) if present => {
+                                            let presented = o.present(handler.texture.texture);
+                                            if let Some((_, qpc)) = presented {
+                                                if let Some(g) = gate.as_mut() {
+                                                    g.note_overlay_present(qpc);
+                                                }
+                                            }
+                                            (
+                                                presented.map_or(std::time::Duration::ZERO, |p| p.0),
+                                                o.feed(),
+                                            )
+                                        }
+                                        _ => (std::time::Duration::ZERO, true),
+                                    };
+                                    #[cfg(not(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter")))]
+                                    let ov_wait = std::time::Duration::ZERO;
+                                    let release_wait = release_wait + gate_wait + ov_wait;
                                     if present {
+                                        RELEASE_META.with(|m| {
+                                            m.set(ReleaseMeta {
+                                                pts: latency_pts,
+                                                taken: Some(start),
+                                                decode_start: Some(decode_start),
+                                                decode_end: Some(decode_end),
+                                            })
+                                        });
+                                        #[cfg(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter"))]
+                                        if !ov_feed {
+                                            crate::flutter::TEXTURE_FEED.with(|f| f.set(false));
+                                        }
                                         video_callback(
                                             display,
                                             &mut handler.rgb,
                                             handler.texture.texture,
                                             pixelbuffer,
                                         );
+                                        #[cfg(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter"))]
+                                        if !ov_feed {
+                                            crate::flutter::TEXTURE_FEED.with(|f| f.set(true));
+                                        }
+                                        #[cfg(windows)]
+                                        if let Some(g) = gate.as_mut() {
+                                            g.after_release();
+                                        }
+                                        RELEASE_META.with(|m| m.set(ReleaseMeta::default()));
                                     }
                                     let present_end = std::time::Instant::now();
-                                    let queue_len = video_queue.read().unwrap().len();
+                                    let queue_len = video_queue.read().unwrap().len()
+                                        + player.overdue(present_end);
                                     counters.decoded.fetch_add(1, Ordering::Relaxed);
                                     counters.decode_us.fetch_add(
                                         duration_us(decode_end - decode_start),
@@ -5339,15 +5935,26 @@ pub fn start_video_thread<F, T>(
                                             counters.ui_lost.fetch_add(1, Ordering::Relaxed);
                                         }
                                         counters.present_us.fetch_add(
-                                            duration_us(present_end - decode_end),
+                                            duration_us(
+                                                (present_end - decode_end)
+                                                    .saturating_sub(release_wait),
+                                            ),
                                             Ordering::Relaxed,
                                         );
                                     }
                                     counters.queue_max.fetch_max(queue_len, Ordering::Relaxed);
+                                    // The host reads viewer time from these: without the
+                                    // playout hold, or it would see a receiver-limited viewer.
+                                    let hold = held
+                                        .map_or(std::time::Duration::ZERO, |_| player.hold());
                                     counters.feedback.on_frame(
                                         latency_pts,
-                                        decode_end,
-                                        present.then_some(present_end),
+                                        decode_end.checked_sub(hold).unwrap_or(decode_end),
+                                        present.then(|| {
+                                            present_end
+                                                .checked_sub(hold + release_wait)
+                                                .unwrap_or(present_end)
+                                        }),
                                     );
                                     let decoded_frame = latency::DecodedFrame {
                                         pts: latency_pts,
@@ -5362,6 +5969,9 @@ pub fn start_video_thread<F, T>(
                                         surface: false,
                                         paced: pacer.enabled(),
                                         no_output: output == DecodeOutput::DecodedNoOutput,
+                                        hold_us: duration_us(hold),
+                                        release_us: duration_us(release_wait),
+                                        gate_us,
                                     };
                                     if present {
                                         latency::on_frame_done(
@@ -5384,7 +5994,7 @@ pub fn start_video_thread<F, T>(
                                     }
 
                                     // fps calculation
-                                    let busy = start.elapsed();
+                                    let busy = start.elapsed().saturating_sub(release_wait);
                                     // Surface decoding: the time spent waiting for the
                                     // decoder's output is idle time of a pipeline, not work.
                                     // Counted as busy it would cap the frame rate at one
@@ -5408,6 +6018,17 @@ pub fn start_video_thread<F, T>(
                                         &mut count,
                                         &mut duration,
                                     );
+                                    player.maybe_report(display, present_end, || {
+                                        counters.lane_field()
+                                    });
+                                    #[cfg(windows)]
+                                    if let Some(g) = gate.as_mut() {
+                                        g.maybe_report(present_end);
+                                    }
+                                    #[cfg(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter"))]
+                                    if let Some(o) = overlay.as_mut() {
+                                        o.maybe_report(present_end);
+                                    }
                                 }
                                 Ok(_) => {
                                     counters.failed.fetch_add(1, Ordering::Relaxed);
@@ -5434,7 +6055,9 @@ pub fn start_video_thread<F, T>(
                                     //
                                     // to-do: fix the error
                                     log::error!("handle video frame error, {}", e);
-                                    session.refresh_video(display as _);
+                                    if gdr_decode_error(&counters.gdr, display, &e) {
+                                        session.refresh_video(display as _);
+                                    }
                                 }
                             }
                         }
@@ -5464,7 +6087,13 @@ pub fn start_video_thread<F, T>(
                         if let Some(handler) = video_handler.as_mut() {
                             handler.reset(None);
                         }
+                        counters.gdr.reset();
                         pacer.reset();
+                        player.reset();
+                        #[cfg(all(windows, target_arch = "x86_64", feature = "vram", feature = "flutter"))]
+                        if let Some(o) = overlay.as_mut() {
+                            o.on_decoder_reset();
+                        }
                         warmup = 0;
                     }
                     MediaData::RecordScreen(start) => {
@@ -5482,6 +6111,76 @@ pub fn start_video_thread<F, T>(
         latency::remove_stream(latency_key);
         log::info!("Video decoder loop exits");
     });
+}
+
+/// b23 GDR, decode thread: whether this frame is hidden (a wave repairs the display); logs the
+/// end of the wave and asks for a key frame when it timed out.
+fn gdr_frame<T: InvokeUiSession>(
+    view: &gdr::GdrView,
+    vf: &VideoFrame,
+    key_frame: bool,
+    now: std::time::Instant,
+    display: usize,
+    session: &Session<T>,
+) -> bool {
+    if !view.hidden() {
+        return false;
+    }
+    match view.on_frame(crate::udp_video::gdr::mark_of(vf), key_frame, now) {
+        gdr::Show::Normal => false,
+        gdr::Show::Hide => true,
+        gdr::Show::HideAskKey => {
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(1),
+                info,
+                "GDR viewer display={display} gdr_timeout->idr"
+            );
+            session.refresh_video(display as _);
+            true
+        }
+        gdr::Show::Shown { fix, clean } => {
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(1),
+                info,
+                "GDR viewer display={display} {} fix_ms={}",
+                if clean { "gdr_clean" } else { "gdr_key" },
+                fix.as_millis()
+            );
+            false
+        }
+    }
+}
+
+/// b23 GDR, decode thread: a decode error. True: handle it as before (refresh). Inside a wave it
+/// never refreshes: one new wave, then a key frame; a missing reference is tolerated.
+fn gdr_decode_error(view: &gdr::GdrView, display: usize, e: &hbb_common::anyhow::Error) -> bool {
+    #[cfg(feature = "hwcodec")]
+    let missing_ref = e.downcast_ref::<i32>() == Some(&scrap::hwcodec::ERR_HEVC_POC);
+    #[cfg(not(feature = "hwcodec"))]
+    let missing_ref = {
+        let _ = e;
+        false
+    };
+    match view.on_error(missing_ref) {
+        gdr::OnError::NotGdr => true,
+        gdr::OnError::Key => {
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(1),
+                info,
+                "GDR viewer display={display} decode error in a wave: key frame"
+            );
+            true
+        }
+        gdr::OnError::Wave => {
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(1),
+                info,
+                "GDR viewer display={display} decode error in a wave: gdr_restart"
+            );
+            false
+        }
+        gdr::OnError::Tolerated => false,
+    }
 }
 
 /// Start an audio thread

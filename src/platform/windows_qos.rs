@@ -43,7 +43,14 @@ use winapi::um::libloaderapi::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEAR
 const LOG_INTERVAL: Duration = Duration::from_secs(300);
 // qos2.h
 const QOS_TRAFFIC_TYPE_AUDIO_VIDEO: i32 = 3;
+const QOS_TRAFFIC_TYPE_VOICE: i32 = 4;
 const QOS_NON_ADAPTIVE_FLOW: u32 = 2;
+// QOS_QUERY_FLOW::QOSQueryPacketPriority, QOS_SET_FLOW::QOSSetOutgoingDSCPValue
+const QOS_QUERY_PACKET_PRIORITY: i32 = 1;
+const QOS_SET_OUTGOING_DSCP_VALUE: i32 = 2;
+// winerror.h
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 #[repr(C)]
 struct QosVersion {
@@ -51,15 +58,35 @@ struct QosVersion {
     minor: u16,
 }
 
+/// QOS_PACKET_PRIORITY (qos2.h).
+#[repr(C)]
+#[derive(Default)]
+struct QosPacketPriority {
+    conformant_dscp: u32,
+    non_conformant_dscp: u32,
+    conformant_l2: u32,
+    non_conformant_l2: u32,
+}
+
 type CreateFn = unsafe extern "system" fn(*const QosVersion, *mut *mut c_void) -> i32;
 type AddFn =
     unsafe extern "system" fn(*mut c_void, usize, *const c_void, i32, u32, *mut u32) -> i32;
 type CloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
+// QOSQueryFlow(handle, flow, op, size in/out, buffer, flags, overlapped)
+type QueryFn =
+    unsafe extern "system" fn(*mut c_void, u32, i32, *mut u32, *mut c_void, u32, *mut c_void) -> i32;
+// QOSSetFlow(handle, flow, op, size, buffer, reserved, overlapped)
+type SetFn =
+    unsafe extern "system" fn(*mut c_void, u32, i32, u32, *const c_void, u32, *mut c_void) -> i32;
 
 struct Api {
     create: CreateFn,
     add: AddFn,
     close: CloseFn,
+    /// b30: optional exports. A qwave.dll without them still marks as before; only the result
+    /// log and the internet DSCP (`d`) are then unavailable.
+    query: Option<QueryFn>,
+    set: Option<SetFn>,
 }
 
 fn api() -> Option<&'static Api> {
@@ -74,21 +101,156 @@ unsafe fn load() -> Option<Api> {
         log::info!("qwave.dll not available, LAN QoS marking off");
         return None;
     }
+    load_with(|name: &'static str| {
+        let c: Vec<u8> = name.bytes().chain(std::iter::once(0)).collect();
+        let f = GetProcAddress(module, c.as_ptr() as _);
+        (!f.is_null()).then_some(f as *mut c_void)
+    })
+}
+
+/// The API from `lookup` (export name to address). The three base exports are required; a
+/// missing optional one (`QOSQueryFlow`, `QOSSetFlow`) is logged once and left out, so start-up
+/// and the existing LAN marking never depend on it.
+unsafe fn load_with(lookup: impl Fn(&'static str) -> Option<*mut c_void>) -> Option<Api> {
     macro_rules! sym {
         ($n:literal) => {{
-            let f = GetProcAddress(module, concat!($n, "\0").as_ptr() as _);
-            if f.is_null() {
-                log::warn!("qwave.dll lacks {}", $n);
-                return None;
+            match lookup($n) {
+                Some(f) => std::mem::transmute(f),
+                None => {
+                    log::warn!("qwave.dll lacks {}", $n);
+                    return None;
+                }
             }
-            std::mem::transmute(f)
+        }};
+    }
+    macro_rules! opt_sym {
+        ($n:literal) => {{
+            match lookup($n) {
+                Some(f) => Some(std::mem::transmute(f)),
+                None => {
+                    log::warn!("qwave.dll lacks {} (optional)", $n);
+                    None
+                }
+            }
         }};
     }
     Some(Api {
         create: sym!("QOSCreateHandle"),
         add: sym!("QOSAddSocketToFlow"),
         close: sym!("QOSCloseHandle"),
+        query: opt_sym!("QOSQueryFlow"),
+        set: opt_sym!("QOSSetFlow"),
     })
+}
+
+fn last_error_code() -> u32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(-1) as u32
+}
+
+/// `QOSQueryFlow(QOSQueryPacketPriority)`: the conformant DSCP and 802.1p (L2) values of a
+/// flow, or the error code (127 when the export is missing).
+fn query_priority(api: &Api, handle: *mut c_void, flow_id: u32) -> Result<(u32, u32), u32> {
+    let query = api.query.ok_or(ERROR_PROC_NOT_FOUND)?;
+    let mut prio = QosPacketPriority::default();
+    let mut size = std::mem::size_of::<QosPacketPriority>() as u32;
+    let ok = unsafe {
+        query(
+            handle,
+            flow_id,
+            QOS_QUERY_PACKET_PRIORITY,
+            &mut size,
+            &mut prio as *mut QosPacketPriority as *mut c_void,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(last_error_code());
+    }
+    Ok((prio.conformant_dscp, prio.conformant_l2))
+}
+
+/// The `dscp=.. l2=..` text of a flow's query, or `query=failed(<code>)`.
+fn priority_text(r: Result<(u32, u32), u32>) -> String {
+    match r {
+        Ok((dscp, l2)) => format!("dscp={dscp} l2={l2}"),
+        Err(code) => format!("query=failed({code})"),
+    }
+}
+
+/// b30 (spec 1.4): the qWAVE calls of `windows_net_priority`, through the run-time loaded API.
+/// Every call is a short synchronous RPC to the qWAVE service: never on the async runtime.
+pub(crate) struct Qwave;
+
+impl crate::platform::windows_net_priority::QosOps for Qwave {
+    fn add(
+        &self,
+        socket: u64,
+        traffic: crate::platform::windows_net_priority::QosTraffic,
+    ) -> Result<(usize, u32), u32> {
+        use crate::platform::windows_net_priority::QosTraffic;
+        let api = api().ok_or(ERROR_MOD_NOT_FOUND)?;
+        let traffic = match traffic {
+            QosTraffic::AudioVideo => QOS_TRAFFIC_TYPE_AUDIO_VIDEO,
+            QosTraffic::Voice => QOS_TRAFFIC_TYPE_VOICE,
+        };
+        let version = QosVersion { major: 1, minor: 0 };
+        let mut handle = std::ptr::null_mut();
+        unsafe {
+            if (api.create)(&version, &mut handle) == 0 {
+                return Err(last_error_code());
+            }
+            let mut flow_id = 0u32;
+            if (api.add)(
+                handle,
+                socket as usize,
+                null(),
+                traffic,
+                QOS_NON_ADAPTIVE_FLOW,
+                &mut flow_id,
+            ) == 0
+            {
+                let code = last_error_code();
+                (api.close)(handle);
+                return Err(code);
+            }
+            Ok((handle as usize, flow_id))
+        }
+    }
+
+    fn set_dscp(&self, handle: usize, flow_id: u32, dscp: u32) -> Result<(), u32> {
+        let api = api().ok_or(ERROR_MOD_NOT_FOUND)?;
+        let set = api.set.ok_or(ERROR_PROC_NOT_FOUND)?;
+        let ok = unsafe {
+            set(
+                handle as *mut c_void,
+                flow_id,
+                QOS_SET_OUTGOING_DSCP_VALUE,
+                std::mem::size_of::<u32>() as u32,
+                &dscp as *const u32 as *const c_void,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            Err(last_error_code())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn query(&self, handle: usize, flow_id: u32) -> Result<(u32, u32), u32> {
+        let api = api().ok_or(ERROR_MOD_NOT_FOUND)?;
+        query_priority(api, handle as *mut c_void, flow_id)
+    }
+
+    fn close(&self, handle: usize) {
+        if let Some(api) = api() {
+            unsafe {
+                (api.close)(handle as *mut c_void);
+            }
+        }
+    }
 }
 
 fn is_lan_v4(ip: Ipv4Addr) -> bool {
@@ -111,7 +273,7 @@ pub fn is_lan(ip: IpAddr) -> bool {
 }
 
 // The qWAVE handle as an integer, so the stream wrapper stays Send + Sync.
-struct QosFlow(isize);
+struct QosFlow(isize, u32);
 
 impl QosFlow {
     fn add(socket: u64) -> io::Result<Self> {
@@ -122,7 +284,7 @@ impl QosFlow {
             if (api.create)(&version, &mut handle) == 0 {
                 return Err(io::Error::last_os_error());
             }
-            let flow = Self(handle as isize);
+            let mut flow = Self(handle as isize, 0);
             let mut flow_id = 0u32;
             if (api.add)(
                 handle,
@@ -135,7 +297,16 @@ impl QosFlow {
             {
                 return Err(io::Error::last_os_error());
             }
+            flow.1 = flow_id;
             Ok(flow)
+        }
+    }
+
+    /// b30: what qWAVE applies to this flow, as `dscp=.. l2=..` (or `query=failed(<code>)`).
+    fn query_text(&self) -> String {
+        match api() {
+            Some(api) => priority_text(query_priority(api, self.0 as *mut c_void, self.1)),
+            None => priority_text(Err(ERROR_MOD_NOT_FOUND)),
         }
     }
 }
@@ -162,7 +333,12 @@ pub fn mark_udp(socket: &std::net::UdpSocket) -> Option<io::Result<UdpQos>> {
     if Config::get_option(OPTION_ENABLE_LAN_QOS) == "N" {
         return None;
     }
-    Some(QosFlow::add(socket.as_raw_socket()).map(UdpQos))
+    let flow = QosFlow::add(socket.as_raw_socket());
+    if let Ok(flow) = &flow {
+        // b30 (spec 1.4): what the flow really applies, after the existing LAN flow.
+        log::info!("LATENCY net qos lane flow=AudioVideo {}", flow.query_text());
+    }
+    Some(flow.map(UdpQos))
 }
 
 // Field order matters: the flow is dropped, and its handle closed, before the socket.
@@ -231,21 +407,23 @@ pub async fn host_stream(stream: TcpStream, local: SocketAddr, peer: SocketAddr)
     // the stream, so the socket stays open while qWAVE names it, even if this future is dropped.
     let joined = tokio::task::spawn_blocking(move || {
         let flow = QosFlow::add(stream.as_raw_socket());
-        (flow, stream)
+        // b30: the result query is one more RPC, on this blocking task as well.
+        let text = flow.as_ref().map(|f| f.query_text()).unwrap_or_default();
+        (flow, stream, text)
     })
     .await;
     match joined {
-        Ok((Ok(flow), stream)) => {
+        Ok((Ok(flow), stream, text)) => {
             // Throttled: a LAN peer controls how often connections are accepted.
             hbb_common::throttled_log!(
                 LOG_INTERVAL,
                 info,
-                "qWAVE AudioVideo flow added for {peer} in {:?}",
+                "qWAVE AudioVideo flow added for {peer} in {:?} {text}",
                 started.elapsed()
             );
             Some(wrap(stream, Some(flow), socket))
         }
-        Ok((Err(err), stream)) => {
+        Ok((Err(err), stream, _)) => {
             // No qwave.dll was already reported once by load().
             if err.kind() != io::ErrorKind::Unsupported {
                 hbb_common::throttled_log!(LOG_INTERVAL, warn, "qWAVE marking failed: {err}");
@@ -957,6 +1135,41 @@ mod tests {
         drop(wrapped);
         assert_eq!(socket.take_window().map(|w| w.samples).unwrap_or(0), 0);
         assert!(socket.set_sndbuf(256 * 1024).is_err(), "a closed socket is never touched");
+    }
+
+    /// b30 (spec 1.4): a qwave.dll without the optional exports still loads (LAN marking as
+    /// before); the missing calls report ERROR_PROC_NOT_FOUND instead of stopping start-up.
+    /// Without a base export nothing loads, and nothing panics.
+    #[test]
+    fn b30_net_qwave_missing_export_does_not_stop_startup() {
+        unsafe extern "system" fn never() {}
+        let addr = never as *mut c_void;
+        let base_only = |name: &'static str| {
+            matches!(
+                name,
+                "QOSCreateHandle" | "QOSAddSocketToFlow" | "QOSCloseHandle"
+            )
+            .then_some(addr)
+        };
+        let api = unsafe { load_with(base_only) }.expect("base exports are enough");
+        assert!(api.query.is_none() && api.set.is_none());
+        assert_eq!(
+            query_priority(&api, std::ptr::null_mut(), 1),
+            Err(ERROR_PROC_NOT_FOUND)
+        );
+        assert_eq!(priority_text(Err(ERROR_PROC_NOT_FOUND)), "query=failed(127)");
+        assert_eq!(priority_text(Ok((34, 5))), "dscp=34 l2=5");
+        let all = |_: &'static str| Some(addr);
+        let api = unsafe { load_with(all) }.unwrap();
+        assert!(api.query.is_some() && api.set.is_some());
+        let no_create = |name: &'static str| (name != "QOSCreateHandle").then_some(addr);
+        assert!(unsafe { load_with(no_create) }.is_none());
+        // The real dll (or its absence) never panics either.
+        let _ = api_loaded_for_tests();
+    }
+
+    fn api_loaded_for_tests() -> bool {
+        api().is_some()
     }
 
     #[test]

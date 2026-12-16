@@ -87,7 +87,26 @@ fn install_android_deps() {
     println!("cargo:rustc-link-lib=OpenSLES");
 }
 
+/// Fork: a release build without the self-hosted server baked in (`RENDEZVOUS_SERVER` and
+/// `RS_PUB_KEY`, read by `common::apply_build_time_server`) is refused. Once a baked build has
+/// run, saving settings drops the stored server (it equals the built-in default), so a later
+/// build without it would silently move that machine to the public RustDesk servers.
+/// `ALLOW_BUILD_WITHOUT_SERVER=1` builds one anyway.
+fn require_build_time_server() {
+    for var in ["RENDEZVOUS_SERVER", "RS_PUB_KEY", "RELAY_SERVER", "ALLOW_BUILD_WITHOUT_SERVER"] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    let set = |var: &str| std::env::var(var).map_or(false, |v| !v.trim().is_empty());
+    if std::env::var("PROFILE").as_deref() == Ok("release")
+        && !(set("RENDEZVOUS_SERVER") && set("RS_PUB_KEY"))
+        && std::env::var("ALLOW_BUILD_WITHOUT_SERVER").as_deref() != Ok("1")
+    {
+        panic!("release build without RENDEZVOUS_SERVER/RS_PUB_KEY: use the build wrapper that reads server-build.env, or set ALLOW_BUILD_WITHOUT_SERVER=1");
+    }
+}
+
 fn main() {
+    require_build_time_server();
     hbb_common::gen_version();
     install_android_deps();
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();

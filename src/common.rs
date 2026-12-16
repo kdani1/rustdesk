@@ -1010,7 +1010,18 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
     }
 }
 
+// Fork: this build must never offer or install an official RustDesk release. The official check
+// (api.rustdesk.com, which also receives the device fingerprint) would report every upstream
+// version as newer than ours, and the desktop "Update" button or the auto-updater would then
+// replace this fork with the stock build. Off until the fork has its own signed update channel.
+pub(crate) const OFFICIAL_UPDATE_CHECK: bool = false;
+/// Fork: see `get_api_server_`.
+const DERIVE_API_SERVER: bool = false;
+
 pub fn check_software_update() {
+    if !OFFICIAL_UPDATE_CHECK {
+        return;
+    }
     if is_custom_client() {
         return;
     }
@@ -1024,6 +1035,12 @@ pub fn check_software_update() {
 // Because the url is always `https://api.rustdesk.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
+    if !OFFICIAL_UPDATE_CHECK {
+        // Also stops the Windows auto-updater and the manual check: both treat an error as
+        // "no update" (updater.rs check_update).
+        *SOFTWARE_UPDATE_URL.lock().unwrap() = "".to_string();
+        hbb_common::bail!("official RustDesk update check is disabled in this fork build");
+    }
     let (request, url) =
         hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
     let proxy_conf = Config::get_socks();
@@ -1144,6 +1161,12 @@ fn get_api_server_(api: String, custom: String) -> String {
         return api.to_owned();
     }
     let s0 = get_custom_rendezvous_server(custom);
+    // Fork: the self-hosted OSS server has no API. Deriving http://<id server>:21114 would make
+    // every host post its heartbeat, sysinfo and connection audits in the clear to whoever
+    // answers there. Only an explicitly set api-server is used.
+    if !s0.is_empty() && !DERIVE_API_SERVER {
+        return "".to_owned();
+    }
     if !s0.is_empty() {
         let s = crate::increase_port(&s0, -2);
         if s == s0 {
@@ -1339,7 +1362,12 @@ async fn tcp_proxy_request(
     timeout(overall_timeout, async {
         let mut conn = socket_client::connect_tcp(&*tcp_addr, CONNECT_TIMEOUT).await?;
         let key = crate::get_key(true).await;
-        secure_tcp_silent(&mut conn, &key).await?;
+        // Fork: only over an encrypted stream. A server (or an impostor after a spoofed DNS
+        // answer) that skips the key exchange would otherwise get the API request, bearer token
+        // included, in the clear and could answer it with anything.
+        if !use_ws() && !key_exchange(&mut conn, &key, false).await? {
+            bail!("TCP proxy: the rendezvous server did not complete the key exchange");
+        }
 
         let mut req = HttpProxyRequest::new();
         req.method = method.to_uppercase();
@@ -2236,6 +2264,7 @@ pub async fn host_session_stream(
     }
 }
 
+#[allow(dead_code)] // fork: tcp_proxy_request now requires the exchange
 async fn secure_tcp_silent(conn: &mut Stream, key: &str) -> ResultType<()> {
     secure_tcp_impl(conn, key, false).await
 }
@@ -3217,6 +3246,16 @@ mod tests {
         assert!(!is_public("hello-rustdesk.com"));
         assert!(!is_public("api.rustdesk.com.evil.test"));
         assert!(!is_public("https://rustdesk.com@evil.test"));
+    }
+
+    #[test]
+    fn fork_api_server_is_never_derived_from_the_id_server() {
+        assert_eq!(get_api_server("".to_owned(), "rs.example.org".to_owned()), "");
+        assert_eq!(get_api_server("".to_owned(), "rs.example.org:21116".to_owned()), "");
+        assert_eq!(
+            get_api_server("https://api.example.org/".to_owned(), "rs.example.org".to_owned()),
+            "https://api.example.org"
+        );
     }
 
     #[test]

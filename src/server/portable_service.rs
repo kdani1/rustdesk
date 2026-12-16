@@ -579,6 +579,8 @@ pub mod server {
     }
 
     fn run_capture(shmem: Arc<SharedMemory>) {
+        // b25h: the capture loop of the portable service process waits on DXGI and sleeps too.
+        let _timer_resolution = crate::platform::windows::timer_resolution_1ms();
         let mut c = None;
         let mut last_current_display = usize::MAX;
         let mut last_timeout_ms: i32 = 33;

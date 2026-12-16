@@ -2340,6 +2340,7 @@ pub(super) fn get_capturer_info(
         privacy_mode_id: 0,
         _capturer_privacy_mode_id: 0,
         capturer: Box::new(capturer),
+        device_name: String::new(),
     })
 }
 

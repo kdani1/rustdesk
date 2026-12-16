@@ -193,7 +193,8 @@ async fn start_hbbs_sync_async() {
                             let samever = match crate::post_request(url.replace("heartbeat", "sysinfo_ver"), "".to_owned(), "").await {
                                 Ok(x)  => {
                                     sysinfo_ver = x.clone();
-                                    *PRO.lock().unwrap() = true;
+                                    // fork: an unauthenticated answer must not switch Pro behaviour on
+                                    *PRO.lock().unwrap() = ACCEPT_SERVER_CONTROL;
                                     x == ver
                                 }
                                 _ => {
@@ -217,7 +218,7 @@ async fn start_hbbs_sync_async() {
                                     config::Status::set("sysinfo_hash", hash);
                                     config::Status::set("sysinfo_ver", sysinfo_ver.clone());
                                 }
-                                *PRO.lock().unwrap() = true;
+                                *PRO.lock().unwrap() = ACCEPT_SERVER_CONTROL; // fork
                             } else if x == "ID_NOT_FOUND" {
                                 info_uploaded.last_uploaded = None; // next heartbeat will upload sysinfo again
                             } else {
@@ -253,7 +254,16 @@ async fn start_hbbs_sync_async() {
                             config::Status::set("sysinfo_hash", "".to_owned());
                             log::info!("sysinfo required to forcely update");
                         }
-                        if let Some(conns)  = rsp.remove("disconnect") {
+                        // Fork: an API server answer must not end sessions or rewrite options
+                        // (that includes the ID server, key and TLS fallback). Whoever answers on
+                        // the API address, a spoofed DNS answer included, would control the host.
+                        // This fork has no Pro server that needs either. Both keys always go.
+                        let disconnect = rsp.remove("disconnect");
+                        let strategy = rsp.remove("strategy");
+                        if !ACCEPT_SERVER_CONTROL && (disconnect.is_some() || strategy.is_some()) {
+                            hbb_common::throttled_log!(API_LOG_INTERVAL, warn, "Ignored disconnect/strategy from the API server");
+                        }
+                        if let Some(conns) = disconnect.filter(|_| ACCEPT_SERVER_CONTROL) {
                                 if let Ok(conns) = serde_json::from_value::<Vec<i32>>(conns) {
                                     SENDER.lock().unwrap().send(conns).ok();
                                 }
@@ -265,7 +275,7 @@ async fn start_hbbs_sync_async() {
                                 }
                             }
                         }
-                        if let Some(strategy) = rsp.remove("strategy") {
+                        if let Some(strategy) = strategy.filter(|_| ACCEPT_SERVER_CONTROL) {
                             if let Ok(strategy) = serde_json::from_value::<StrategyOptions>(strategy) {
                                 log::info!("strategy updated");
                                 handle_config_options(strategy.config_options);
@@ -277,6 +287,9 @@ async fn start_hbbs_sync_async() {
         }
     }
 }
+
+/// Fork: whether heartbeat answers may disconnect sessions or push config options.
+const ACCEPT_SERVER_CONTROL: bool = false;
 
 fn heartbeat_url() -> String {
     let url = crate::common::get_api_server(

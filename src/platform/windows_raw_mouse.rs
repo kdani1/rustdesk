@@ -79,14 +79,17 @@ pub fn start(owner: String, sink: Sink) -> i32 {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     if hwnd.is_null() || pid != unsafe { GetCurrentProcessId() } {
+        note_refusal(&owner, "fg-not-ours");
         return 0;
     }
     let mut cursor = POINT { x: 0, y: 0 };
     if unsafe { GetCursorPos(&mut cursor) } == 0
         || unsafe { GetAncestor(WindowFromPoint(cursor), GA_ROOT) } != hwnd
     {
+        note_refusal(&owner, "cursor-not-over-fg");
         return 0;
     }
+    note_refusal(&owner, "");
     let hwnd = hwnd as usize;
     let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
     let join = std::thread::spawn(move || run(hwnd, sink, ready_tx));
@@ -110,6 +113,34 @@ pub fn start(owner: String, sink: Sink) -> i32 {
             -1
         }
     }
+}
+
+// Flutter retries a start that returned 0 on every hover and from its auto-entry timer: the
+// reason is logged only when it changes.
+fn note_refusal(owner: &str, why: &'static str) {
+    static LAST: Mutex<&'static str> = Mutex::new("");
+    let mut last = LAST.lock().unwrap();
+    if *last != why {
+        *last = why;
+        if !why.is_empty() {
+            log::info!("raw relative mouse not started for {owner}: {why}");
+        }
+    }
+}
+
+/// Logs a request from Flutter (`session_set_raw_relative_mouse`) when its `enable` or `result`
+/// differs from the previous one of the same `owner`.
+pub fn log_request(owner: &str, enable: bool, result: i32) {
+    static LAST: Mutex<Vec<(String, bool, i32)>> = Mutex::new(Vec::new());
+    {
+        let mut last = LAST.lock().unwrap();
+        match last.iter().position(|(o, _, _)| o == owner) {
+            Some(i) if last[i].1 == enable && last[i].2 == result => return,
+            Some(i) => last[i] = (owner.to_owned(), enable, result),
+            None => last.push((owner.to_owned(), enable, result)),
+        }
+    }
+    log::info!("raw relative mouse request for {owner}: enable={enable} result={result}");
 }
 
 /// Stops raw-input deltas if `owner` owns them. Idempotent. Waits until the thread has removed

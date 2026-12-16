@@ -1,0 +1,37 @@
+{
+ "profile": "mobile-bad",
+ "note": "b26c conn=1270 (degraded cell, uplink delay 100+ ms) plus the b26 conn=1241 episode at 21:21:52 replayed verbatim, the 2.7 s stall of 22:24 and the 19 s path loss of b27 (viewer rx=0 23:13:11-23:13:30).",
+ "preliminary": false,
+ "slot_ms": 50,
+ "window_ms": 5000,
+ "buffer_ms": 4000,
+ "format": {
+  "slots.csv": {
+   "t_ms": "slot start, ms from trace start",
+   "win": "5 s window index (see windows[] for its source log window)",
+   "rate_kbps": "downlink (host->viewer) bottleneck service rate while not stalled",
+   "base_fwd_ms / base_rev_ms": "propagation, half the logged base RTT each way",
+   "fwd_extra_ms / rev_extra_ms": "exogenous non-stall delay added per packet in this slot (FIFO kept)",
+   "fwd_jitter_ms": "mean of an exponential extra delay J, one draw per 1000/60 ms send-time cell shared by every datagram sent in it (FIFO kept)",
+   "fwd_stall_ms / rev_stall_ms": "ms of this slot covered by a stall (exact times in events.csv)",
+   "ge_p / ge_r": "Gilbert loss, per datagram: P(good->bad), P(bad->good); loss prob 1 in bad, 0 in good",
+   "outage": "0 none, 1 hold (both directions stalled), 2 drop (both directions blackholed, relay TCP blocked)",
+   "relay_rtt_ms": "relay TCP round trip (session control, input); deliver each way after rtt/2, in order"
+  },
+  "events.csv": "start_ms, dur_ms, kind in {fwd_stall, rev_stall, outage_drop, outage_hold}",
+  "emulator_semantics": [
+   "downlink datagram sent at t: if outage==2 drop; GE draw; start=max(t, link_free); while start in a fwd_stall or outage==1: start=end of it; if start-t > buffer_ms drop; if outage[slot(start)]==2 drop; dep=start+bytes*8/rate_kbps; arrival=max(prev_arrival, dep+base_fwd+fwd_extra+J) where J~Exp(fwd_jitter_ms) is drawn once per jitter cell: a send at t<c or t>=c+1000/60 ms opens a new cell at c=t, and every datagram sent in the cell shares its draw (made at its first delivered datagram)",
+   "uplink datagram (ack, feedback, ping) sent at t: drop in outage 2; hold through rev_stall/outage 1 to t'; drop if outage[slot(t')]==2; arrival=max(prev, t'+base_rev+rev_extra); no random uplink loss (none observed: pings 25/25)",
+   "relay TCP (reliable, in order per direction): wait out outage 2 and every stall/outage 1 of its direction (fwd_stall host->viewer, rev_stall viewer->host); host->viewer messages over 2000 bytes (TCP video) also take the downlink bottleneck shared with the datagrams (start=max(t, link_free), dep=start+bytes*8/rate, link_free=dep); arrival = (dep or the release) + relay_rtt_ms/2 of that slot",
+   "RNG for GE is the emulator's own, seeded per run; vary the seed for repeat runs"
+  ]
+ },
+ "seed": 1,
+ "duration_ms": 8000.0,
+ "excerpt": {
+  "source": "mobile-bad.s1",
+  "offset_ms": 426000.0,
+  "end_ms": 434000.0,
+  "why": "fwd/rev stalls, outage drop from 4000 ms; outage hold 1000-1400 ms injected for the test"
+ }
+}

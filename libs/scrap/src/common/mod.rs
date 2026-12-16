@@ -159,6 +159,13 @@ pub trait TraitCapturer {
 
     #[cfg(feature = "vram")]
     fn set_output_texture(&mut self, texture: bool);
+
+    /// Host stream resolution: after a display mode change, captures the display again in place
+    /// on the same device (DXGI only) and returns its new origin, width and height.
+    #[cfg(windows)]
+    fn reduplicate(&mut self) -> std::io::Result<((i32, i32), usize, usize)> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

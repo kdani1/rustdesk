@@ -2,9 +2,15 @@ use super::*;
 use scrap::codec::{Quality, BR_BALANCED, BR_BEST, BR_SPEED};
 
 /// Fast delay-based congestion estimator: shadow mode (roadmap M15), live (roadmap M16).
-pub(super) mod fast;
+pub(crate) mod fast;
 /// Several viewers: the primary viewer rule (roadmap M18); see primary.rs and tick_primary.
 pub(super) mod primary;
+/// b23: the resolution ladder, shadow only (stream-ladder).
+pub(super) mod ladder;
+/// b30 (B30-SPEC 3, area 5): `key_refresh::first_of_episode` for the lane host
+/// (`crate::server::video_qos::first_of_episode`; `server::key_refresh` is private).
+#[allow(unused_imports)]
+pub(crate) use super::key_refresh::first_of_episode;
 use std::{
     collections::{HashSet, VecDeque},
     time::{Duration, Instant},
@@ -79,7 +85,7 @@ delay:
 // Constants
 pub const FPS: u32 = 30;
 pub const MIN_FPS: u32 = 1;
-pub const MAX_FPS: u32 = 120;
+pub const MAX_FPS: u32 = 144;
 pub const INIT_FPS: u32 = 15;
 const MIN_AUTO_FPS: u32 = 5;
 
@@ -314,6 +320,9 @@ struct UserData {
     policy: primary::ConnPolicy,
     // A viewer on an internet address: the caps its presence puts on the stream.
     wan: Option<WanCaps>,
+    // b30 `c`: while the flag is active for this internet viewer, the kbps its cap stands for
+    // (`udp-video-wan-ceiling-kbps`) in place of `wan.max_kbps`. Refreshed once a second.
+    ceiling_kbps: Option<u32>,
 }
 
 /// The caps an internet viewer puts on the stream (host options `wan-max-image-quality` and
@@ -325,6 +334,9 @@ pub struct WanCaps {
     pub max_ratio: Option<f32>,
     /// Highest fps this viewer's request counts for; None: no cap.
     pub max_fps: Option<u32>,
+    /// b23 (`wan-max-kbps`): the kbps the quality cap stands for on an encoder that takes kbps;
+    /// None: the encoder's own curve.
+    pub max_kbps: Option<u32>,
 }
 
 impl Default for WanCaps {
@@ -332,6 +344,7 @@ impl Default for WanCaps {
         Self {
             max_ratio: Some(Self::ratio_of(100)),
             max_fps: Some(60),
+            max_kbps: None,
         }
     }
 }
@@ -357,6 +370,11 @@ impl WanCaps {
                 .map(Self::ratio_of),
             max_fps: read(base::config::keys::OPTION_WAN_MAX_FPS, 60)
                 .map(|f| f.clamp(MIN_FPS, MAX_FPS)),
+            max_kbps: Config::get_option(base::config::keys::OPTION_WAN_MAX_KBPS)
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|v| *v > 0),
         }
     }
 }
@@ -385,6 +403,13 @@ impl UserData {
     fn counts(&self) -> bool {
         !self.rule || self.policy.primary
     }
+
+    // b23: the kbps this internet viewer's quality cap stands for (`wan-max-kbps`); b30 `c`:
+    // the ceiling while the flag is active.
+    fn wan_max_kbps(&self) -> Option<u32> {
+        let wan = self.wan?;
+        self.ceiling_kbps.or(wan.max_kbps)
+    }
 }
 
 #[derive(Default, Debug, Clone)]
@@ -397,6 +422,24 @@ struct DisplayData {
 /// (`video_service::bitrate_curve`). None: linear through the last set point.
 pub type BitrateCurve = Box<dyn Fn(f32) -> u32 + Send>;
 
+// b23: the bitrate the encoder was last set to (`store_bitrate_at`), kbps: the UDP lane's
+// pacing reads the encoder's target from it without taking the QoS lock.
+static STREAM_KBPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// b23: the encoder's configured bitrate, kbps (0 before the first encoder).
+pub fn stream_kbps() -> u32 {
+    STREAM_KBPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// b23: the kbps `encoder` takes for `ratio` when it takes kbps (`EncoderApi::takes_kbps`);
+/// None: the ratio path (`set_quality`).
+pub fn kbps_for(qos: &VideoQoS, encoder: &scrap::codec::Encoder, ratio: f32) -> Option<u32> {
+    if !encoder.takes_kbps() {
+        return None;
+    }
+    qos.curve_kbps(ratio)
+}
+
 // Main QoS controller structure
 pub struct VideoQoS {
     fps: u32,
@@ -408,6 +451,9 @@ pub struct VideoQoS {
     bitrate_ratio: f32,
     // The encoder's own kbps-for-ratio curve (hwcodec: not linear), for the fast estimators.
     bitrate_curve: Option<BitrateCurve>,
+    // b23: the encoder takes kbps from the curve (`EncoderApi::takes_kbps`), which the internet
+    // viewers' wan-max-kbps scales (`kbps_scale`).
+    kbps_encoder: bool,
     adjust_ratio_instant: Instant,
     abr_config: bool,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
@@ -440,6 +486,7 @@ impl Default for VideoQoS {
             bitrate_store: 0,
             bitrate_ratio: 0.0,
             bitrate_curve: None,
+            kbps_encoder: false,
             adjust_ratio_instant: Instant::now(),
             abr_config: true,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
@@ -506,11 +553,46 @@ impl VideoQoS {
     pub fn store_bitrate_at(&mut self, bitrate: u32, ratio: f32) {
         self.bitrate_store = bitrate;
         self.bitrate_ratio = ratio;
+        STREAM_KBPS.store(bitrate, std::sync::atomic::Ordering::Relaxed);
     }
 
     // The encoder's bitrate curve (None: linear), set with each new encoder.
     pub fn set_bitrate_curve(&mut self, curve: Option<BitrateCurve>) {
         self.bitrate_curve = curve;
+    }
+
+    /// b23: whether the encoder takes kbps from the curve, set with each new encoder.
+    pub fn set_kbps_encoder(&mut self, on: bool) {
+        self.kbps_encoder = on;
+    }
+
+    // b23: the factor on the curve of an encoder that takes kbps: the internet viewers' quality
+    // cap then stands for the lowest wan-max-kbps among them. 1 otherwise.
+    fn kbps_scale(&self) -> f32 {
+        if !self.kbps_encoder {
+            return 1.0;
+        }
+        let max = self
+            .users
+            .values()
+            .filter_map(|u| u.wan_max_kbps())
+            .min();
+        let (Some(max), Some(cap), Some(curve)) =
+            (max, self.wan_ratio_cap(), self.bitrate_curve.as_ref())
+        else {
+            return 1.0;
+        };
+        match curve(cap) {
+            0 => 1.0,
+            at_cap => max as f32 / at_cap as f32,
+        }
+    }
+
+    /// b23: the kbps an encoder that takes kbps runs at for `ratio`: the curve installed at its
+    /// open (its size), scaled by `kbps_scale`. None without a curve.
+    pub fn curve_kbps(&self, ratio: f32) -> Option<u32> {
+        let curve = self.bitrate_curve.as_ref()?;
+        Some((curve(ratio) as f32 * self.kbps_scale()).round().max(1.0) as u32)
     }
 
     // Get stored bitrate
@@ -566,7 +648,7 @@ impl VideoQoS {
         if self.bitrate_store == 0 || ratio <= 0.0 {
             return None;
         }
-        let at = curve(ratio) as f32;
+        let at = curve(ratio) as f32 * self.kbps_scale();
         let stored = self.bitrate_store as f32;
         ((at - stored).abs() <= 0.01 * stored + 1.0).then_some(curve)
     }
@@ -574,7 +656,7 @@ impl VideoQoS {
     // The configured kbps the encoder takes for `ratio`.
     fn kbps_at(&self, ratio: f32) -> Option<f32> {
         match self.trusted_curve() {
-            Some(curve) => Some(curve(ratio) as f32),
+            Some(curve) => Some(curve(ratio) as f32 * self.kbps_scale()),
             None => self.kbps_per_ratio().map(|k| ratio * k),
         }
     }
@@ -585,7 +667,7 @@ impl VideoQoS {
         let Some(curve) = self.trusted_curve() else {
             return self.kbps_per_ratio().map(|k| (kbps / k as f64) as f32);
         };
-        let kbps = kbps.max(0.0);
+        let kbps = kbps.max(0.0) / self.kbps_scale() as f64;
         let (mut lo, mut hi) = (0.0f32, BR_MAX * MAX_BR_MULTIPLE);
         if curve(hi) as f64 <= kbps {
             return Some(hi);
@@ -1050,6 +1132,13 @@ impl VideoQoS {
         if let Some(display) = self.displays.get_mut(video_service_name) {
             display.send_counter += send_counter;
         }
+        // b30 `c`: the internet viewers' ceiling follows the profile in effect (the capture
+        // loop then reconfigures a kbps encoder within the second, `check_qos`).
+        self.refresh_wan_ceilings(|id| {
+            fast::abr_flags(id)
+                .ceiling
+                .then(fast::wan_ceiling_kbps)
+        });
         self.tick_primary();
         self.adjust_fps();
         let abr_enabled = self.in_vbr_state();
@@ -1117,6 +1206,38 @@ impl VideoQoS {
             .filter_map(|u| u.wan.and_then(|w| w.max_ratio))
             .reduce(f32::min)?;
         Some((cap / self.displays.len().max(1) as f32).max(BR_MIN))
+    }
+
+    /// b30: whether `flag(id)` holds for some internet viewer (`v`: the capture loop's virtual
+    /// fps scale cap). LAN viewers never count.
+    pub fn any_wan_flag(&self, flag: impl Fn(i32) -> bool) -> bool {
+        self.users
+            .iter()
+            .any(|(id, u)| u.wan.is_some() && flag(*id))
+    }
+
+    /// b30 `l`: every one of `conns` (a display's viewers) is an internet viewer for which
+    /// `flag(id)` holds; false without viewers or with any LAN viewer.
+    pub fn all_wan_flag(&self, conns: &[i32], flag: impl Fn(i32) -> bool) -> bool {
+        !conns.is_empty()
+            && conns
+                .iter()
+                .all(|id| self.users.get(id).is_some_and(|u| u.wan.is_some()) && flag(*id))
+    }
+
+    /// b30 `c`: every internet viewer's ceiling, `ceiling(id)` (Some(kbps) while the flag is
+    /// active for it); LAN viewers have none. Returns whether one changed.
+    pub fn refresh_wan_ceilings(&mut self, ceiling: impl Fn(i32) -> Option<u32>) -> bool {
+        let mut changed = false;
+        for (id, u) in self.users.iter_mut() {
+            let c = if u.wan.is_some() { ceiling(*id) } else { None };
+            if c != u.ceiling_kbps {
+                log::info!("WAN ceiling conn={id} kbps={:?} -> {:?}", u.ceiling_kbps, c);
+                u.ceiling_kbps = c;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// A viewer on an internet address (`caps`), or not (None), as the connection classified it
@@ -1659,6 +1780,7 @@ mod tests {
     mod fast_live;
     mod invariants;
     mod jitter;
+    mod kbps_and_gate;
     mod primary_rule;
     mod recovery;
     mod robustness;
@@ -1666,4 +1788,91 @@ mod tests {
     mod smoke;
     mod startup;
     mod wan;
+}
+
+/// b30 (area 5): `c`, the internet ceiling.
+#[cfg(test)]
+mod b30_tests {
+    use super::*;
+
+    // One internet viewer at custom quality 2.0 on an encoder that takes kbps, whose curve is
+    // `per_ratio` kbps per unit of ratio, without `wan-max-kbps`.
+    fn kbps_session(per_ratio: f32) -> VideoQoS {
+        let mut qos = VideoQoS::default();
+        qos.users.insert(
+            1,
+            UserData {
+                quality: Some((0, Quality::Custom(2.0))),
+                ..Default::default()
+            },
+        );
+        qos.new_display("first".to_owned());
+        qos.set_support_changing_quality("first", true);
+        qos.abr_config = true;
+        qos.set_bitrate_curve(Some(Box::new(move |r| (per_ratio * r) as u32)));
+        qos.set_kbps_encoder(true);
+        qos.user_wan(1, Some(WanCaps::default()));
+        qos.ratio = 2.0;
+        let kbps = qos.curve_kbps(2.0).unwrap();
+        qos.store_bitrate_at(kbps, 2.0);
+        qos
+    }
+
+    #[test]
+    fn b30_abr_ceiling_option_default_and_clamp() {
+        assert_eq!(fast::wan_ceiling_from(""), 8000);
+        assert_eq!(fast::wan_ceiling_from("abc"), 8000);
+        assert_eq!(fast::wan_ceiling_from("0"), 8000);
+        assert_eq!(fast::wan_ceiling_from("3000"), 4800);
+        assert_eq!(fast::wan_ceiling_from(" 6000 "), 6000);
+        assert_eq!(fast::wan_ceiling_from("20000"), 10_000);
+    }
+
+    #[test]
+    fn b30_abr_ceiling_follows_profile_flips_without_restart() {
+        let mut qos = kbps_session(3300.0);
+        let (ratio, epoch) = (qos.ratio, qos.fast_epoch);
+        // Profile without `c`: the encoder's own curve.
+        assert!(!qos.refresh_wan_ceilings(|_| None));
+        assert_eq!(qos.curve_kbps(2.0), Some(6600));
+        // Flip to a profile with `c`: the cap stands for the ceiling; the ratio, and with it
+        // the encoder (only its kbps is set again, `check_qos`), and the fast epoch stay.
+        assert!(qos.refresh_wan_ceilings(|_| Some(8000)));
+        assert_eq!(qos.curve_kbps(2.0), Some(8000));
+        assert_eq!(qos.curve_kbps(1.0), Some(4000));
+        // `check_qos` sets the encoder's kbps within the second and stores it.
+        let kbps = qos.curve_kbps(qos.ratio).unwrap();
+        qos.store_bitrate_at(kbps, qos.ratio);
+        assert_eq!(qos.fast_context(1, true).ceil_kbps, 8000);
+        assert!(!qos.refresh_wan_ceilings(|_| Some(8000)));
+        assert_eq!((qos.ratio, qos.fast_epoch), (ratio, epoch));
+        // And back.
+        assert!(qos.refresh_wan_ceilings(|_| None));
+        assert_eq!(qos.curve_kbps(2.0), Some(6600));
+        assert_eq!((qos.ratio, qos.fast_epoch), (ratio, epoch));
+        // The ceiling wins over wan-max-kbps while `c` is active.
+        qos.user_wan(
+            1,
+            Some(WanCaps {
+                max_kbps: Some(6000),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(qos.curve_kbps(2.0), Some(6000));
+        qos.refresh_wan_ceilings(|_| Some(5000));
+        assert_eq!(qos.curve_kbps(2.0), Some(5000));
+    }
+
+    #[test]
+    fn b30_abr_ceiling_never_on_lan_viewers() {
+        let mut qos = kbps_session(3300.0);
+        qos.user_wan(1, None);
+        assert!(!qos.refresh_wan_ceilings(|_| Some(5000)));
+        assert_eq!(qos.curve_kbps(2.0), Some(6600));
+        // An encoder on the ratio path ignores it, as it ignores wan-max-kbps.
+        let mut qos = kbps_session(3300.0);
+        qos.refresh_wan_ceilings(|_| Some(5000));
+        qos.set_kbps_encoder(false);
+        assert_eq!(qos.curve_kbps(2.0), Some(6600));
+    }
 }

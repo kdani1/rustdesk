@@ -36,6 +36,104 @@ pub fn target_rate(bitrate_bps: u64, frame_bytes: usize, frame_interval: Duratio
     by_bitrate.max(by_frame)
 }
 
+/// b25: a LAN frame is out within this (or half a frame interval when shorter): every ms of
+/// spread is a ms the viewer waits for the frame's last datagram.
+pub const MAX_SPREAD_LAN: Duration = Duration::from_millis(4);
+/// b25: the tighter LAN spread paces no faster than this (200 Mbit/s, bytes per second); a frame
+/// that big keeps the [`target_rate`] spread.
+pub const LAN_TIGHT_RATE_MAX: f64 = 25_000_000.0;
+
+/// b25, LAN live lanes: [`target_rate`], with frames out within [`MAX_SPREAD_LAN`] as long as
+/// that stays at or below [`LAN_TIGHT_RATE_MAX`].
+pub fn target_rate_lan(bitrate_bps: u64, frame_bytes: usize, frame_interval: Duration) -> f64 {
+    let base = target_rate(bitrate_bps, frame_bytes, frame_interval);
+    let spread = (frame_interval.as_secs_f64() * 0.5).min(MAX_SPREAD_LAN.as_secs_f64());
+    if spread <= 0.0 {
+        return base;
+    }
+    let tight = (frame_bytes as f64 / spread).min(LAN_TIGHT_RATE_MAX);
+    base.max(tight)
+}
+
+/// b23: the longest an internet lane's paced frame takes (bucket backlog aside); the frame term
+/// `frame_bytes / MAX_SPREAD_WAN` is a floor no reference lowers.
+pub const MAX_SPREAD_WAN: Duration = Duration::from_millis(60);
+
+/// b26: a non-key internet frame is out within this (or half a frame interval when shorter);
+/// b23's 0.75 x interval spread kept every frame 10-12 ms on the wire.
+pub const MAX_SPREAD_WAN_P: Duration = Duration::from_millis(8);
+/// b26: a non-key internet frame is paced at most this share of the viewer's fresh peak delivery
+/// rate (never below 1.5 x ref).
+pub const WAN_PEAK_SHARE: f64 = 0.5;
+
+/// b23, internet and forwarded lanes (`udp-video-pace-wan`): the pacing rate in bytes per second,
+/// `max(frame / MAX_SPREAD_WAN, clamp(frame / (0.75 x interval), 1.5 x ref, kmax x ref))`, with
+/// `ref_bps` the stream's reference rate in bits per second (0: unknown, the frame term alone).
+/// b26: only for key frames; other frames take [`target_rate_wan_p`] with `peak_bps`, the
+/// viewer's fresh peak delivery rate in bits per second (0: unknown).
+/// b27: the host passes `key` for P-frames too unless flag `s` (`host::WanFlags::short_spread`).
+pub fn target_rate_wan(
+    frame_bytes: usize,
+    frame_interval: Duration,
+    ref_bps: f64,
+    kmax: f64,
+    peak_bps: f64,
+    key: bool,
+) -> f64 {
+    if !key {
+        return target_rate_wan_p(frame_bytes, frame_interval, ref_bps, kmax, peak_bps);
+    }
+    let bytes = frame_bytes as f64;
+    let floor = bytes / MAX_SPREAD_WAN.as_secs_f64();
+    let span = frame_interval.as_secs_f64() * 0.75;
+    let by_frame = if span > 0.0 {
+        bytes / span
+    } else {
+        f64::INFINITY
+    };
+    let reference = ref_bps.max(0.0) / 8.0;
+    let rate = if reference > 0.0 {
+        let lo = 1.5 * reference;
+        by_frame.clamp(lo, (kmax * reference).max(lo))
+    } else {
+        by_frame
+    };
+    floor.max(rate)
+}
+
+/// b26, a non-key internet frame: `max(frame / MAX_SPREAD_WAN, clamp(frame / spread, 1.5 x ref,
+/// cap))`, spread `min(0.5 x interval, MAX_SPREAD_WAN_P)`, cap `max(WAN_PEAK_SHARE x peak,
+/// kmax x ref)` (the peak only lifts it; never below 1.5 x ref). Rates as in [`target_rate_wan`].
+pub fn target_rate_wan_p(
+    frame_bytes: usize,
+    frame_interval: Duration,
+    ref_bps: f64,
+    kmax: f64,
+    peak_bps: f64,
+) -> f64 {
+    let bytes = frame_bytes as f64;
+    let floor = bytes / MAX_SPREAD_WAN.as_secs_f64();
+    let spread = (frame_interval.as_secs_f64() * 0.5).min(MAX_SPREAD_WAN_P.as_secs_f64());
+    let by_frame = if spread > 0.0 {
+        bytes / spread
+    } else {
+        f64::INFINITY
+    };
+    let reference = ref_bps.max(0.0) / 8.0;
+    let peak = peak_bps.max(0.0) / 8.0;
+    let lo = 1.5 * reference;
+    // The peak only lifts the cap above b23's `kmax x ref`, never lowers it: on a link that
+    // delivers at the host's own pace, the viewer's peak measures that pace, and a cap from it
+    // would ratchet the pace down to the floor.
+    let hi = match (peak > 0.0, reference > 0.0) {
+        (true, true) => (WAN_PEAK_SHARE * peak).max(kmax * reference),
+        (true, false) => WAN_PEAK_SHARE * peak,
+        (false, true) => kmax * reference,
+        (false, false) => f64::INFINITY,
+    };
+    floor.max(by_frame.clamp(lo, hi.max(lo)))
+}
+
 #[derive(Clone, Debug)]
 pub struct Pacer {
     rate: f64,
@@ -263,6 +361,109 @@ mod latency_tests {
         // 300 KB frame over MAX_SPREAD, not over 50 ms.
         let r = target_rate(1_000_000, 300_000, Duration::from_millis(100));
         assert!((r - 300_000.0 / MAX_SPREAD.as_secs_f64()).abs() / r < 1e-6);
+    }
+
+    /// b25: LAN frames up to 100 KB are out within 4 ms at 60 fps; bigger ones keep the b24
+    /// spread (never faster than 200 Mbit/s unless b24 already was).
+    #[test]
+    fn latency_b25_lan_rate_tight_spread() {
+        let iv = Duration::from_micros(16_667);
+        let ms = |bytes: usize, r: f64| bytes as f64 / r * 1000.0;
+        let r = target_rate_lan(5_000_000, 10_000, iv);
+        assert!((ms(10_000, r) - 4.0).abs() < 0.01, "{}", ms(10_000, r));
+        let r = target_rate_lan(5_000_000, 100_000, iv);
+        assert!((ms(100_000, r) - 4.0).abs() < 0.01);
+        // 150 KB: capped at 200 Mbit/s (6 ms), still tighter than b24's 8.3 ms.
+        let r = target_rate_lan(5_000_000, 150_000, iv);
+        assert!((r - LAN_TIGHT_RATE_MAX).abs() < 1.0);
+        // 300 KB IDR: b24's rule is already faster than the cap.
+        let r = target_rate_lan(5_000_000, 300_000, iv);
+        assert!((r - target_rate(5_000_000, 300_000, iv)).abs() < 1.0);
+        // Never slower than b24.
+        for frame in [100, 2_000, 50_000, 500_000] {
+            assert!(target_rate_lan(20_000_000, frame, iv) >= target_rate(20_000_000, frame, iv));
+        }
+        assert!(target_rate_lan(0, 1, Duration::ZERO).is_infinite());
+    }
+
+    /// b23 WAN pacing at 60 fps: the spec's worked cases at ref 6.6 Mbps, a low ref, no ref.
+    #[test]
+    fn latency_wan_rate_worked_cases() {
+        let iv = Duration::from_micros(16_667);
+        let mbps = |r: f64| r * 8.0 / 1e6;
+        let ms = |bytes: usize, r: f64| bytes as f64 / r * 1000.0;
+        // A 16.5 KB P-frame: b26: out within 8 ms, 16.5 Mbps (also the 2.5 x ref cap without a
+        // peak); b23's 0.75 x interval term gave 10.56 Mbps.
+        let r = target_rate_wan(16_500, iv, 6.6e6, 2.5, 0.0, false);
+        assert!((mbps(r) - 16.5).abs() < 0.01, "{}", mbps(r));
+        // b23's rule, now for key frames only.
+        let r = target_rate_wan(16_500, iv, 6.6e6, 2.5, 0.0, true);
+        assert!((mbps(r) - 10.56).abs() < 0.05, "{}", mbps(r));
+        // A 120 KB IDR: capped at 2.5 x ref, 16.5 Mbps, out in about 58 ms.
+        let r = target_rate_wan(120_000, iv, 6.6e6, 2.5, 0.0, true);
+        assert!((mbps(r) - 16.5).abs() < 0.01, "{}", mbps(r));
+        assert!((ms(120_000, r) - 58.2).abs() < 0.5);
+        // A 215 KB IDR: the 60 ms floor wins over the cap, 28.7 Mbps.
+        let r = target_rate_wan(215_000, iv, 6.6e6, 2.5, 0.0, true);
+        assert!((mbps(r) - 28.67).abs() < 0.05, "{}", mbps(r));
+        assert!((ms(215_000, r) - 60.0).abs() < 0.01);
+        // Low ref (1.83 Mbps) and a 199 KB scene cut: 60 ms, not the 350 ms of 2.5 x ref (b26: a
+        // non-key frame keeps the same floor).
+        let r = target_rate_wan(199_000, iv, 1.83e6, 2.5, 0.0, false);
+        assert!((ms(199_000, r) - 60.0).abs() < 0.01);
+        // No ref at all: the frame term. b26: a P-frame's is frame / 8 ms, not / (0.75 x interval).
+        let r = target_rate_wan(16_500, iv, 0.0, 2.5, 0.0, false);
+        assert!((r - 16_500.0 / MAX_SPREAD_WAN_P.as_secs_f64()).abs() < 1.0);
+        let r = target_rate_wan(16_500, iv, 0.0, 2.5, 0.0, true);
+        assert!((r - 16_500.0 / (0.75 * iv.as_secs_f64())).abs() < 1.0);
+        // The LAN rule is untouched.
+        assert!((target_rate(20_000_000, 10_000, iv) - 3_750_000.0).abs() < 1.0);
+    }
+
+    /// b24: with the reference at the stream's rate (no delivery peak in it), 2 KB and 30 KB
+    /// frames are paced within 1.5..=2.5 x the reference; a 14 KB frame at 5.8 Mbps spreads over
+    /// 5 ms or more (at most 0.75 x the interval), not the 0.1-1.5 ms of b23.
+    #[test]
+    fn latency_b24_wan_rate_stays_near_the_reference() {
+        let iv = Duration::from_micros(16_667);
+        for reference in [5.8e6, 7.92e6] {
+            let bytes_per_s = reference / 8.0;
+            for frame in [2_000, 30_000] {
+                let r = target_rate_wan(frame, iv, reference, 2.5, 0.0, false);
+                assert!(
+                    r >= 1.5 * bytes_per_s - 1.0 && r <= 2.5 * bytes_per_s + 1.0,
+                    "{frame} B at {reference}: {r}"
+                );
+            }
+        }
+        // b26: 8.0 ms (MAX_SPREAD_WAN_P), still in range; b24 gave 12.5 ms.
+        let r = target_rate_wan(14_000, iv, 5.8e6, 2.5, 0.0, false);
+        let spread_ms = 14_000.0 / r * 1000.0;
+        assert!((5.0..=12.6).contains(&spread_ms), "{spread_ms}");
+    }
+
+    /// b26: a P-frame is out within min(0.5 x interval, 8 ms), capped at max(0.5 x the viewer's
+    /// peak, kmax x ref); key frames keep the b23 rule and ignore the peak.
+    #[test]
+    fn latency_b26_wan_rate_short_spread() {
+        let iv = Duration::from_micros(16_667);
+        let ms = |bytes: usize, r: f64| bytes as f64 / r * 1000.0;
+        // conn=1188: 15.2 KB frames at ref 5765 kbps, peak 65 Mbps: 8 ms, not 10-12 ms.
+        let r = target_rate_wan(15_200, iv, 5.765e6, 2.5, 65e6, false);
+        assert!((ms(15_200, r) - 8.0).abs() < 0.01, "{}", ms(15_200, r));
+        // 120 fps: half the interval.
+        let r = target_rate_wan(15_200, Duration::from_micros(8_333), 5.765e6, 2.5, 65e6, false);
+        assert!((ms(15_200, r) - 4.1665).abs() < 0.01, "{}", ms(15_200, r));
+        // A low peak (24 or 10 Mbps) never caps below b23's kmax x ref (2.5 x 5765 kbps):
+        // 15.2 KB in about 8.4 ms, not ratcheted down by a peak that only measures our pace.
+        for peak in [24e6, 10e6] {
+            let r = target_rate_wan(15_200, iv, 5.765e6, 2.5, peak, false);
+            assert!((r - 2.5 * 5.765e6 / 8.0).abs() < 1.0, "{peak}: {r}");
+        }
+        // A key frame: the b23 rule, the peak does not raise it.
+        let key = target_rate_wan(120_000, iv, 6.6e6, 2.5, 65e6, true);
+        assert!((key - target_rate_wan(120_000, iv, 6.6e6, 2.5, 0.0, true)).abs() < 1.0);
+        assert!((ms(120_000, key) - 58.2).abs() < 0.5);
     }
 
     #[test]

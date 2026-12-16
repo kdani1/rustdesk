@@ -18,12 +18,17 @@ const IDD_PLUG_OUT_ALL_INDEX: i32 = -1;
 /// Fork: host option choosing the virtual display backend: "amyuni" (default, unset) or
 /// "rustdesk" (the RustDesk indirect display driver, which must already be installed).
 pub const OPTION_VIRTUAL_DISPLAY_IMPL: &str = "virtual-display-impl";
-/// Fork: refresh rate of new RustDesk IDD displays (60/72/90/120/144, default 90).
+/// Fork: refresh rate of new RustDesk IDD displays (60/72/90/120/144/165/180/240, default 90;
+/// above 90 needs a driver build that offers the mode, else the mode change falls back).
 pub const OPTION_VIRTUAL_DISPLAY_HZ: &str = "virtual-display-hz";
 const DEFAULT_VIRTUAL_DISPLAY_HZ: u32 = 90;
-const ALLOWED_VIRTUAL_DISPLAY_HZ: [u32; 5] = [60, 72, 90, 120, 144];
+const ALLOWED_VIRTUAL_DISPLAY_HZ: [u32; 8] = [60, 72, 90, 120, 144, 165, 180, 240];
 /// Sizes every RustDesk IDD display offers besides the requested one.
 const STANDARD_SIZES: [(u32, u32); 2] = [(1920, 1080), (2560, 1440)];
+/// b32: host option: the refresh rate of RustDesk IDD displays follows the viewers' explicit fps
+/// settings (the latest one, from whichever viewer; `follow`). On unless "N"; "N": the fixed
+/// `virtual-display-hz` of before.
+pub const OPTION_VIRTUAL_DISPLAY_HZ_FOLLOW: &str = "virtual-display-hz-follow";
 
 lazy_static::lazy_static! {
     // The backend in effect. It is chosen again from the option only while the backend in
@@ -117,6 +122,231 @@ pub fn virtual_display_hz() -> u32 {
         .ok()
         .filter(|hz| ALLOWED_VIRTUAL_DISPLAY_HZ.contains(hz))
         .unwrap_or(DEFAULT_VIRTUAL_DISPLAY_HZ)
+}
+
+/// b32: `OPTION_VIRTUAL_DISPLAY_HZ_FOLLOW` is on (unless "N").
+pub fn virtual_display_hz_follow() -> bool {
+    Config::get_option(OPTION_VIRTUAL_DISPLAY_HZ_FOLLOW) != "N"
+}
+
+/// b32: the refresh rate for a viewer's fps (or its screen's rate): the smallest allowed rate at
+/// or above it, so 60 below 60 and 240 above 240. None for 0 or less (no rate asked for).
+pub fn follow_hz_for_fps(fps: i32) -> Option<u32> {
+    if fps <= 0 {
+        return None;
+    }
+    let fps = fps as u32;
+    Some(
+        ALLOWED_VIRTUAL_DISPLAY_HZ
+            .iter()
+            .copied()
+            .find(|hz| *hz >= fps)
+            .unwrap_or(ALLOWED_VIRTUAL_DISPLAY_HZ[ALLOWED_VIRTUAL_DISPLAY_HZ.len() - 1]),
+    )
+}
+
+/// b32: the rate a peer display plugged in by a viewer's "+" starts at: with follow on, the
+/// latest rate a viewer asked for (on any display), else `virtual-display-hz`.
+fn new_display_hz() -> u32 {
+    if virtual_display_hz_follow() {
+        if let Some(hz) = rustdesk_idd::follow_latest_hz() {
+            return hz;
+        }
+    }
+    virtual_display_hz()
+}
+
+/// b32: virtual display follow, the pure part (no driver or Windows calls, so it is unit tested):
+/// what a viewer's request does, and the per-display "latest explicit request" shared by all
+/// connections. An apply in flight per display takes the latest request when it starts; requests
+/// that come meanwhile are merged into one (each of size and rate the latest given) and applied
+/// right after it. Mode changes of a display are at least `MIN_GAP` apart: each one costs the
+/// capture a DXGI ACCESS_LOST (an in-place re-duplication or a capture restart, of which
+/// video_service allows 3 in 10 s before it falls back to GDI).
+pub mod follow {
+    use std::{
+        collections::HashMap,
+        time::{Duration, Instant},
+    };
+
+    pub const MIN_GAP: Duration = Duration::from_secs(5);
+    /// How long a target the driver fell back from is not tried again (`tried_before`).
+    pub const FALLBACK_MEMO: Duration = Duration::from_secs(60);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Kind {
+        /// Resolution.auto_match: the viewer's own screen, sent on connect.
+        Auto,
+        /// OptionMessage.custom_fps after login: the rate only, the size kept.
+        Fps,
+        /// A resolution change that carries Resolution.refresh_hz.
+        Resolution,
+    }
+
+    impl Kind {
+        pub fn as_str(&self) -> &'static str {
+            match self {
+                Kind::Auto => "auto",
+                Kind::Fps => "fps",
+                Kind::Resolution => "resolution",
+            }
+        }
+    }
+
+    /// What the host does with one viewer request for one display.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Decision {
+        /// Nothing at all (not even the size); the reason is logged.
+        Ignore(&'static str),
+        /// Today's path (`Connection::change_resolution`): the size only, the rate kept.
+        Legacy,
+        /// The follow apply sets the size and/or the rate.
+        Follow,
+    }
+
+    /// `capable`: the viewer's custom_fps are its user's settings (LoginRequest.vdisplay_follow);
+    /// a request with Resolution.refresh_hz or auto_match comes from such a viewer anyway.
+    /// `is_idd`: the display is one of our RustDesk IDD displays. `follow_on`: the host option.
+    pub fn decide(kind: Kind, capable: bool, is_idd: bool, follow_on: bool) -> Decision {
+        match kind {
+            // Never a physical, Amyuni or unknown display, not even its size.
+            Kind::Auto | Kind::Fps if !is_idd => Decision::Ignore("not a RustDesk IDD display"),
+            Kind::Fps if !capable => Decision::Ignore("viewer custom_fps may be adaptive"),
+            Kind::Fps if !follow_on => Decision::Ignore("virtual-display-hz-follow is N"),
+            // A physical display: the size as today (a stock host would do the same).
+            Kind::Resolution if !is_idd || !capable => Decision::Legacy,
+            Kind::Auto | Kind::Resolution if !follow_on => Decision::Legacy,
+            _ => Decision::Follow,
+        }
+    }
+
+    /// The latest explicit request for one display.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Wanted {
+        pub conn_id: i32,
+        pub kind: Kind,
+        /// None: keep the size.
+        pub size: Option<(u32, u32)>,
+        /// The allowed rate for the request (`follow_hz_for_fps`); None: keep the rate.
+        pub hz: Option<u32>,
+        /// The fps or refresh rate the viewer asked for (for the log).
+        pub fps: i32,
+    }
+
+    /// `newer` over `older`: each of size and rate the latest given.
+    pub fn merge(newer: Wanted, older: Wanted) -> Wanted {
+        Wanted {
+            size: newer.size.or(older.size),
+            hz: newer.hz.or(older.hz),
+            ..newer
+        }
+    }
+
+    type Mode = (u32, u32, u32);
+
+    #[derive(Default)]
+    struct Slot {
+        pending: Option<Wanted>,
+        in_flight: bool,
+        last_change: Option<Instant>,
+        // The last target the driver fell back from although it was offered (a rate it lacks),
+        // what the display ran at instead, and when: a request for the same target is not tried
+        // again for `FALLBACK_MEMO` while the display still runs at that result.
+        last: Option<(Mode, Mode, Instant)>,
+    }
+
+    #[derive(Default)]
+    pub struct FollowState {
+        slots: HashMap<String, Slot>,
+        latest_hz: Option<u32>,
+    }
+
+    impl FollowState {
+        /// Records the latest request for display `name`, merged over one not taken yet. True
+        /// when the caller starts an apply (none in flight for the display).
+        pub fn submit(&mut self, name: &str, w: Wanted) -> bool {
+            if w.hz.is_some() {
+                self.latest_hz = w.hz;
+            }
+            let slot = self.slots.entry(name.to_owned()).or_default();
+            slot.pending = Some(match slot.pending.take() {
+                Some(older) => merge(w, older),
+                None => w,
+            });
+            !std::mem::replace(&mut slot.in_flight, true)
+        }
+
+        /// The apply in flight takes the latest request.
+        pub fn take(&mut self, name: &str) -> Option<Wanted> {
+            self.slots.get_mut(name)?.pending.take()
+        }
+
+        /// The apply in flight gives `w` back to wait (requests that came since stay newer).
+        pub fn put_back(&mut self, name: &str, w: Wanted) {
+            let slot = self.slots.entry(name.to_owned()).or_default();
+            slot.pending = Some(match slot.pending.take() {
+                Some(newer) => merge(newer, w),
+                None => w,
+            });
+        }
+
+        /// How long the next mode change of `name` must still wait (`MIN_GAP`).
+        pub fn wait_before_change(&self, name: &str, now: Instant) -> Duration {
+            self.slots
+                .get(name)
+                .and_then(|s| s.last_change)
+                .map_or(Duration::ZERO, |at| {
+                    MIN_GAP.saturating_sub(now.saturating_duration_since(at))
+                })
+        }
+
+        /// A mode change of `name` to `target` was tried at `now`; the display runs at `result`.
+        /// `lacks`: the driver fell back although `target` was already offered before the try
+        /// (not a list just sent that Windows was still slow to offer, nor a failed try).
+        pub fn changed(
+            &mut self,
+            name: &str,
+            now: Instant,
+            target: Mode,
+            result: Mode,
+            lacks: bool,
+        ) {
+            let slot = self.slots.entry(name.to_owned()).or_default();
+            slot.last_change = Some(now);
+            slot.last = (lacks && result != target).then_some((target, result, now));
+        }
+
+        /// The driver fell back from `target` on `name` less than `FALLBACK_MEMO` ago and the
+        /// display is still at what it gave (`current`): trying again would only fall back the
+        /// same way.
+        pub fn tried_before(&self, name: &str, target: Mode, current: Mode, now: Instant) -> bool {
+            self.slots
+                .get(name)
+                .and_then(|s| s.last)
+                .map_or(false, |(t, r, at)| {
+                    t == target && r == current && now.saturating_duration_since(at) < FALLBACK_MEMO
+                })
+        }
+
+        /// The apply in flight is done with what it took. True when a newer request came
+        /// meanwhile (the apply goes on with it); else the display has no apply in flight.
+        pub fn finish(&mut self, name: &str) -> bool {
+            let Some(slot) = self.slots.get_mut(name) else {
+                return false;
+            };
+            if slot.pending.is_some() {
+                true
+            } else {
+                slot.in_flight = false;
+                false
+            }
+        }
+
+        /// The rate of the latest request that carried one, on any display.
+        pub fn latest_hz(&self) -> Option<u32> {
+            self.latest_hz
+        }
+    }
 }
 
 /// Fork: the modes a RustDesk IDD display offers: `width` x `height` first, then 1920x1080 and
@@ -223,6 +453,16 @@ pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
         _ => {}
     }
     map
+}
+
+/// b25: virtual outputs (either driver) with an active monitor behind them; the ghost output
+/// Windows keeps on the desktop after a plug-out is not one of them.
+pub fn virtual_monitor_count() -> usize {
+    windows::get_device_names(Some(AMYUNI_IDD_DEVICE_STRING))
+        .into_iter()
+        .chain(windows::get_device_names(Some(RUSTDESK_IDD_DEVICE_STRING)))
+        .filter(|n| crate::platform::windows::output_has_monitor(n) != Some(false))
+        .count()
 }
 
 /// Fork: (virtual displays of either driver, all active displays), for the cursor hider.
@@ -428,10 +668,24 @@ pub mod rustdesk_idd {
         // Windows device name ("\\.\DISPLAYnn", as EnumDisplayDevicesW gives it); None while
         // it could not be told apart (never stored as "").
         name: Option<String>,
-        // Refresh rate the display was plugged in with; kept on resolution changes.
+        // Refresh rate the display was plugged in with; kept on resolution changes. b32: the
+        // rate it runs at after a follow change (`follow`), which later resolution changes keep.
         hz: u32,
+        // b32: the rate it was plugged in with (whether the kept headless display still matches
+        // the options).
+        base_hz: u32,
+        // b32: the modes last sent to the driver (width, height, rate): a follow change to one of
+        // them sets the mode without sending the list again.
+        offered: Vec<(u32, u32, u32)>,
         // The mode to set once the name is known, when it was not known at plug-in time.
         mode_pending: Option<virtual_display::MonitorMode>,
+    }
+
+    fn mode_list(modes: &[virtual_display::MonitorMode]) -> Vec<(u32, u32, u32)> {
+        modes
+            .iter()
+            .map(|m| (m.width as u32, m.height as u32, m.sync as u32))
+            .collect()
     }
 
     #[derive(Default)]
@@ -451,6 +705,9 @@ pub mod rustdesk_idd {
         static ref PLUG_LOCK: Mutex<()> = Mutex::new(());
         // One worker runs the viewers' requests in the order they came.
         static ref WORKER: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
+        // b32: the latest explicit size/rate request per display (device name), shared by all
+        // connections. Short-lived lock, never held across driver calls.
+        static ref FOLLOW: Mutex<super::follow::FollowState> = Default::default();
     }
     // Requests queued for the worker and not finished yet.
     static PENDING: AtomicUsize = AtomicUsize::new(0);
@@ -575,6 +832,12 @@ pub mod rustdesk_idd {
     /// Sets the Windows mode of `name` to the first of `modes` (with its refresh rate),
     /// retrying while Windows does not offer it yet. Blocking (up to ~3 s).
     fn apply_mode(name: &str, mode: virtual_display::MonitorMode) -> bool {
+        apply_mode_with(name, mode, &[72, 60])
+    }
+
+    /// `apply_mode` with the rates to fall back to, in order (b32: the follow tries the rate the
+    /// display ran at first).
+    fn apply_mode_with(name: &str, mode: virtual_display::MonitorMode, fallbacks: &[u32]) -> bool {
         let name = trimmed(name).to_owned();
         let (w, h, hz) = (mode.width as u32, mode.height as u32, mode.sync as u32);
         let started = Instant::now();
@@ -599,6 +862,30 @@ pub mod rustdesk_idd {
                 last_err = e.to_string();
             }
             std::thread::sleep(MODE_APPLY_STEP);
+        }
+        // b25h: a rate the driver does not offer (virtual-display-hz above what this driver build
+        // lists) falls back to the rates every build has, one try each.
+        let mut tried: Vec<u32> = vec![hz];
+        for &fallback in fallbacks {
+            if tried.contains(&fallback) {
+                continue;
+            }
+            tried.push(fallback);
+            if crate::platform::windows::change_resolution_hz(&name, w as _, h as _, fallback)
+                .is_ok()
+                && crate::platform::windows::current_display_mode(&name).ok()
+                    == Some((w, h, fallback))
+            {
+                log::warn!(
+                    "LATENCY vdisplay mode: {} has no {}x{}@{}, fell back to @{}",
+                    name,
+                    w,
+                    h,
+                    hz,
+                    fallback
+                );
+                return true;
+            }
         }
         let now = crate::platform::windows::current_display_mode(&name)
             .map(|(cw, ch, chz)| format!("{}x{}@{}", cw, ch, chz))
@@ -655,6 +942,8 @@ pub mod rustdesk_idd {
             mode_pending: if name.is_none() { Some(first) } else { None },
             name,
             hz: first.sync as u32,
+            base_hz: first.sync as u32,
+            offered: mode_list(modes),
         })
     }
 
@@ -932,7 +1221,8 @@ pub mod rustdesk_idd {
             return Ok(idx);
         }
         if modes.is_empty() {
-            modes = super::display_modes(1920, 1080, super::virtual_display_hz());
+            // b32: at the latest followed rate (`new_display_hz`).
+            modes = super::display_modes(1920, 1080, super::new_display_hz());
         }
         let plugged = plug_in_locked(idx, &modes)?;
         let mut state = lock(&STATE);
@@ -952,6 +1242,13 @@ pub mod rustdesk_idd {
     }
 
     pub fn reset_all() -> ResultType<()> {
+        reset_all_inner(false)
+    }
+
+    /// b25h: `keep_headless_without_monitor`: the headless display stays while no real monitor is
+    /// present. Plugging it out then leaves a ghost output (Windows never goes without a
+    /// display), and the next login waits seconds for a new one.
+    fn reset_all_inner(keep_headless_without_monitor: bool) -> ResultType<()> {
         if !super::is_virtual_display_supported() {
             return Ok(());
         }
@@ -960,8 +1257,84 @@ pub mod rustdesk_idd {
         if let Err(e) = plug_out_locked(&peers, true) {
             log::error!("Failed to plug out virtual displays: {}", e);
         }
-        let _ = plug_out_headless_locked();
+        // Kept only while the options would plug in the same display again (backend, headless
+        // option, rate); otherwise it goes as before and the next login plugs in a current one.
+        let still_wanted = super::wanted_impl() == super::IDD_IMPL_RUSTDESK
+            && hbb_common::config::Config::get_option("enable-headless-virtual-display") != "N"
+            && lock(&STATE)
+                .headless
+                .as_ref()
+                .map_or(false, |(_, p)| p.base_hz == super::virtual_display_hz());
+        if keep_headless_without_monitor
+            && still_wanted
+            && has_headless()
+            && !real_monitor_present_settled(!peers.is_empty())
+        {
+            log::info!("LATENCY vdisplay headless: kept after the last connection, no real monitor");
+            watch_headless_kept();
+        } else {
+            let _ = plug_out_headless_locked();
+        }
         Ok(())
+    }
+
+    /// b25h: `real_monitor_present` once the monitor devices and the desktop outputs agree after
+    /// peer displays were just plugged out (two equal looks 200 ms apart, at most 2 s).
+    fn real_monitor_present_settled(unplugged: bool) -> bool {
+        if unplugged {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut last = None;
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(200));
+                let now = (
+                    crate::platform::windows::present_monitor_count_checked(),
+                    super::virtual_monitor_count(),
+                );
+                if last == Some(now) {
+                    break;
+                }
+                last = Some(now);
+            }
+        }
+        real_monitor_present()
+    }
+
+    /// b25h: a present monitor device that is not one of our virtual displays' own. An
+    /// enumeration failure counts as one (the headless display is then plugged out as before).
+    fn real_monitor_present() -> bool {
+        crate::platform::windows::present_monitor_count_checked()
+            .map_or(true, |n| n > super::virtual_monitor_count())
+    }
+
+    static KEPT_WATCH: AtomicBool = AtomicBool::new(false);
+
+    /// b25h: while a headless display kept after the last connection is in, look every 2 s for a
+    /// real display; one that stays for two looks gets the headless display plugged out (as the
+    /// display service does during a session), so a local user never works next to an invisible
+    /// second display. Ends once the headless display is gone.
+    fn watch_headless_kept() {
+        if KEPT_WATCH.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        std::thread::spawn(|| {
+            let mut seen = 0;
+            while has_headless() {
+                std::thread::sleep(Duration::from_secs(2));
+                if crate::server::display_service::physical_display_back_now() {
+                    seen += 1;
+                    if seen >= 2 {
+                        log::info!("LATENCY vdisplay headless: a real display is back, plugging the kept one out");
+                        plug_out_headless_queued(|| {
+                            crate::server::display_service::physical_display_back_now()
+                        });
+                        seen = 0;
+                    }
+                } else {
+                    seen = 0;
+                }
+            }
+            KEPT_WATCH.store(false, Ordering::SeqCst);
+        });
     }
 
     /// Fork: `reset_all` on the worker, after the requests queued before it. Does nothing (no
@@ -973,7 +1346,7 @@ pub mod rustdesk_idd {
         PENDING.fetch_add(1, Ordering::SeqCst);
         run_queued(Box::new(|| {
             log::info!("LATENCY vdisplay: last connection closed, plugging out all");
-            if let Err(e) = reset_all() {
+            if let Err(e) = reset_all_inner(true) {
                 log::error!("LATENCY vdisplay reset failed: {}", e);
             }
             PENDING.fetch_sub(1, Ordering::SeqCst);
@@ -1086,25 +1459,51 @@ pub mod rustdesk_idd {
             .any(|device_name| windows::is_device_name(device_name, name))
     }
 
-    pub fn change_resolution_if_is_virtual_display(name: &str, w: u32, h: u32) -> Option<bool> {
-        let (index, hz) = {
-            let mut state = lock(&STATE);
-            resolve_missing_names(&mut state);
-            let is_name = |p: &Plugged| {
-                p.name
-                    .as_deref()
-                    .map_or(false, |n| windows::is_device_name(n, name))
-            };
-            if let Some((index, p)) = state.headless.as_ref().filter(|h| is_name(&h.1)) {
-                (*index, p.hz)
-            } else {
-                let (index, p) = state.peers.iter().find(|(_, p)| is_name(*p))?;
-                (*index, p.hz)
-            }
+    /// The display of ours named `name` (headless or peer): its index, its rate and the modes
+    /// last sent for it.
+    fn ours_by_name(name: &str) -> Option<(u32, u32, Vec<(u32, u32, u32)>)> {
+        let mut state = lock(&STATE);
+        resolve_missing_names(&mut state);
+        let is_name = |p: &Plugged| {
+            p.name
+                .as_deref()
+                .map_or(false, |n| windows::is_device_name(n, name))
         };
+        let (index, p) = if let Some((index, p)) = state.headless.as_ref().filter(|h| is_name(&h.1))
+        {
+            (*index, p)
+        } else {
+            let (index, p) = state.peers.iter().find(|(_, p)| is_name(*p))?;
+            (*index, p)
+        };
+        Some((index, p.hz, p.offered.clone()))
+    }
+
+    /// b32: the display of ours at `index` (headless or peer).
+    fn with_plugged<F: FnOnce(&mut Plugged)>(index: u32, f: F) {
+        let mut state = lock(&STATE);
+        let state = &mut *state;
+        if let Some((i, p)) = state.headless.as_mut() {
+            if *i == index {
+                f(p);
+                return;
+            }
+        }
+        if let Some(p) = state.peers.get_mut(&index) {
+            f(p);
+        }
+    }
+
+    fn set_offered(index: u32, offered: Vec<(u32, u32, u32)>) {
+        with_plugged(index, |p| p.offered = offered);
+    }
+
+    pub fn change_resolution_if_is_virtual_display(name: &str, w: u32, h: u32) -> Option<bool> {
+        let (index, hz, _) = ours_by_name(name)?;
         let modes = super::display_modes(w, h, hz);
         match virtual_display::update_monitor_modes(index, &modes) {
             Ok(_) => {
+                set_offered(index, mode_list(&modes));
                 log::info!(
                     "LATENCY vdisplay resolution {}: {}x{}@{} requested",
                     index,
@@ -1127,6 +1526,204 @@ pub mod rustdesk_idd {
                 Some(false)
             }
         }
+    }
+
+    /// b32: `name` is one of our displays (headless or peer), a name not told apart at plug-in
+    /// time resolved first if it can be.
+    pub fn is_follow_display(name: &str) -> bool {
+        ours_by_name(name).is_some()
+    }
+
+    /// b32: the latest rate a viewer asked for, on any display.
+    pub fn follow_latest_hz() -> Option<u32> {
+        lock(&FOLLOW).latest_hz()
+    }
+
+    /// b32 (R1, R2): a viewer's explicit size/rate request for display `name` (one of ours; the
+    /// caller decided with `follow::decide`). The latest request of all connections wins: it is
+    /// applied on the worker, at most one apply in flight per display, and requests that come
+    /// meanwhile are merged into the next one. Never blocks the caller.
+    pub fn follow_request(name: &str, w: super::follow::Wanted) {
+        let name = trimmed(name).to_owned();
+        let start = lock(&FOLLOW).submit(&name, w);
+        if start {
+            queue_follow(name);
+        } else {
+            log::info!(
+                "LATENCY vdisplay follow: conn {} {} {}: merged into the next apply (one in flight)",
+                w.conn_id,
+                name,
+                w.kind.as_str()
+            );
+        }
+    }
+
+    fn queue_follow(name: String) {
+        run_queued(Box::new(move || follow_run(name)));
+    }
+
+    /// The apply of `name` ends unless a newer request came meanwhile: then it goes on with it.
+    fn follow_done(name: String) {
+        let more = lock(&FOLLOW).finish(&name);
+        if more {
+            queue_follow(name);
+        }
+    }
+
+    struct FollowPlan {
+        index: u32,
+        from: (u32, u32, u32),
+        to: (u32, u32, u32),
+        // `to` is among the modes last sent to the driver.
+        offered: bool,
+    }
+
+    /// The mode change `w` asks of `name`, or why there is none (logged).
+    fn follow_plan(name: &str, w: &super::follow::Wanted) -> Result<FollowPlan, String> {
+        let Some((index, _hz, offered)) = ours_by_name(name) else {
+            return Err("no longer a RustDesk IDD display of ours".to_owned());
+        };
+        let from = crate::platform::windows::current_display_mode(name)
+            .map_err(|e| format!("no current mode: {}", e))?;
+        let (tw, th) = w.size.unwrap_or((from.0, from.1));
+        let to = (tw, th, w.hz.unwrap_or(from.2));
+        if from == to {
+            return Err(format!("already {}x{}@{}", to.0, to.1, to.2));
+        }
+        if lock(&FOLLOW).tried_before(name, to, from, Instant::now()) {
+            return Err(format!(
+                "{}x{}@{} gave {}x{}@{} last time (the driver lacks it)",
+                to.0, to.1, to.2, from.0, from.1, from.2
+            ));
+        }
+        Ok(FollowPlan {
+            index,
+            from,
+            to,
+            offered: offered.contains(&to),
+        })
+    }
+
+    /// One apply on the worker, under PLUG_LOCK (no display is plugged in or out meanwhile).
+    fn follow_run(name: String) {
+        // PLUG_LOCK first (it can be held for seconds outside the worker): requests that come
+        // meanwhile merge into the one taken below.
+        let plug = lock(&PLUG_LOCK);
+        let taken = lock(&FOLLOW).take(&name);
+        let Some(w) = taken else {
+            drop(plug);
+            follow_done(name);
+            return;
+        };
+        let started = Instant::now();
+        let plan = match follow_plan(&name, &w) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                drop(plug);
+                log::info!(
+                    "LATENCY vdisplay follow apply: conn {} {} {}: nothing to do, {}",
+                    w.conn_id,
+                    name,
+                    w.kind.as_str(),
+                    reason
+                );
+                follow_done(name);
+                return;
+            }
+        };
+        let wait = lock(&FOLLOW).wait_before_change(&name, Instant::now());
+        if !wait.is_zero() {
+            drop(plug);
+            lock(&FOLLOW).put_back(&name, w);
+            log::info!(
+                "LATENCY vdisplay follow apply: conn {} {} {}: waits {} ms (mode changes {} s apart)",
+                w.conn_id,
+                name,
+                w.kind.as_str(),
+                wait.as_millis(),
+                super::follow::MIN_GAP.as_secs()
+            );
+            // The wait is off the worker, so plug requests are not held up by it.
+            let again = name.clone();
+            let spawned = std::thread::Builder::new()
+                .name("virtual-display-follow".to_owned())
+                .spawn(move || {
+                    std::thread::sleep(wait);
+                    queue_follow(again);
+                });
+            if spawned.is_err() {
+                std::thread::sleep(wait);
+                queue_follow(name);
+            }
+            return;
+        }
+        let (tw, th, thz) = plan.to;
+        let (fw, fh, fhz) = plan.from;
+        let mut sent = true;
+        if !plan.offered {
+            // The current mode stays offered (Windows need not leave it before `apply_mode`),
+            // and so does the current rate at the new size (the first fallback below).
+            let mut modes = super::display_modes(tw, th, thz);
+            for (mw, mh, mhz) in [(tw, th, fhz), (fw, fh, fhz)] {
+                if !mode_list(&modes).contains(&(mw, mh, mhz)) {
+                    modes.push(virtual_display::MonitorMode {
+                        width: mw as _,
+                        height: mh as _,
+                        sync: mhz as _,
+                    });
+                }
+            }
+            match virtual_display::update_monitor_modes(plan.index, &modes) {
+                Ok(()) => set_offered(plan.index, mode_list(&modes)),
+                Err(e) => {
+                    sent = false;
+                    log::error!(
+                        "LATENCY vdisplay follow apply: {} modes {:?} update failed: {}",
+                        plan.index,
+                        mode_list(&modes),
+                        e
+                    );
+                }
+            }
+        }
+        // A rate the driver lacks falls back to the rate the display ran at (it worked), then
+        // to the 72/60 every driver build has.
+        let ok = sent
+            && apply_mode_with(
+                &name,
+                virtual_display::MonitorMode {
+                    width: tw as _,
+                    height: th as _,
+                    sync: thz as _,
+                },
+                &[fhz, 72, 60],
+            );
+        let result = crate::platform::windows::current_display_mode(&name).unwrap_or(plan.from);
+        with_plugged(plan.index, |p| p.hz = result.2);
+        lock(&FOLLOW).changed(&name, Instant::now(), plan.to, result, ok && plan.offered);
+        drop(plug);
+        log::info!(
+            "LATENCY vdisplay follow apply: conn {} {} (index {}) {} asked {}@{} (fps {}), mode {}x{}@{}: {}x{}@{} -> {}x{}@{} ok={} {} ms",
+            w.conn_id,
+            name,
+            plan.index,
+            w.kind.as_str(),
+            w.size.map_or("keep".to_owned(), |(a, b)| format!("{}x{}", a, b)),
+            w.hz.map_or("keep".to_owned(), |hz| hz.to_string()),
+            w.fps,
+            tw,
+            th,
+            thz,
+            plan.from.0,
+            plan.from.1,
+            plan.from.2,
+            result.0,
+            result.1,
+            result.2,
+            ok && result == plan.to,
+            started.elapsed().as_millis()
+        );
+        follow_done(name);
     }
 }
 
@@ -1752,5 +2349,173 @@ mod windows {
         }
 
         display_drivers
+    }
+}
+
+#[cfg(test)]
+mod b32_follow_tests {
+    use super::follow::{decide, Decision, FollowState, Kind, Wanted, FALLBACK_MEMO, MIN_GAP};
+    use super::follow_hz_for_fps;
+    use std::time::{Duration, Instant};
+
+    const NAME: &str = r"\.\DISPLAY5";
+
+    fn want(conn_id: i32, kind: Kind, size: Option<(u32, u32)>, fps: i32) -> Wanted {
+        Wanted {
+            conn_id,
+            kind,
+            size,
+            hz: follow_hz_for_fps(fps),
+            fps,
+        }
+    }
+
+    #[test]
+    fn b32_fps_maps_to_the_smallest_allowed_rate_at_or_above_it() {
+        assert_eq!(follow_hz_for_fps(0), None);
+        assert_eq!(follow_hz_for_fps(-5), None);
+        for (fps, hz) in [
+            (1, 60),
+            (30, 60),
+            (59, 60),
+            (60, 60),
+            (61, 72),
+            (72, 72),
+            (73, 90),
+            (90, 90),
+            (100, 120),
+            (120, 120),
+            (144, 144),
+            (145, 165),
+            (165, 165),
+            (170, 180),
+            (200, 240),
+            (240, 240),
+            (1000, 240),
+        ] {
+            assert_eq!(follow_hz_for_fps(fps), Some(hz), "fps {}", fps);
+        }
+    }
+
+    #[test]
+    fn b32_latest_request_wins_across_connections() {
+        let mut st = FollowState::default();
+        // Viewer 1 connects: its auto-match starts an apply.
+        assert!(st.submit(NAME, want(1, Kind::Auto, Some((1920, 1080)), 60)));
+        // Viewer 2 sets 120 fps before that apply starts: merged, no second apply.
+        assert!(!st.submit(NAME, want(2, Kind::Fps, None, 120)));
+        let w = st.take(NAME).unwrap();
+        assert_eq!(w.conn_id, 2);
+        assert_eq!(w.kind, Kind::Fps);
+        assert_eq!(w.size, Some((1920, 1080)));
+        assert_eq!(w.hz, Some(120));
+        assert!(!st.finish(NAME));
+        // Viewer 1 sets 60 fps later: a new apply, and its rate is the one in effect.
+        assert!(st.submit(NAME, want(1, Kind::Fps, None, 60)));
+        let w = st.take(NAME).unwrap();
+        assert_eq!((w.conn_id, w.size, w.hz), (1, None, Some(60)));
+        assert_eq!(st.latest_hz(), Some(60));
+        assert!(!st.finish(NAME));
+        // Another display is independent.
+        assert!(st.submit(r"\.\DISPLAY6", want(2, Kind::Fps, None, 90)));
+        assert_eq!(st.latest_hz(), Some(90));
+    }
+
+    #[test]
+    fn b32_requests_coalesce_behind_the_apply_in_flight() {
+        let mut st = FollowState::default();
+        assert!(st.submit(NAME, want(1, Kind::Auto, Some((2560, 1440)), 144)));
+        let first = st.take(NAME).unwrap();
+        assert_eq!(first.hz, Some(144));
+        // While it applies: two more, neither starts an apply of its own.
+        assert!(!st.submit(NAME, want(1, Kind::Resolution, Some((1920, 1080)), 90)));
+        assert!(!st.submit(NAME, want(2, Kind::Fps, None, 60)));
+        // The apply goes on with one request: the latest rate, the latest size.
+        assert!(st.finish(NAME));
+        let next = st.take(NAME).unwrap();
+        assert_eq!(
+            (next.conn_id, next.kind, next.size, next.hz),
+            (2, Kind::Fps, Some((1920, 1080)), Some(60))
+        );
+        // Given back to wait: a request that came meanwhile stays the newer one.
+        assert!(!st.submit(NAME, want(3, Kind::Fps, None, 72)));
+        st.put_back(NAME, next);
+        let merged = st.take(NAME).unwrap();
+        assert_eq!(
+            (merged.conn_id, merged.size, merged.hz),
+            (3, Some((1920, 1080)), Some(72))
+        );
+        assert!(!st.finish(NAME));
+        // Nothing in flight any more: the next request starts an apply again.
+        assert!(st.submit(NAME, want(1, Kind::Fps, None, 60)));
+    }
+
+    #[test]
+    fn b32_old_viewer_fps_never_changes_the_rate() {
+        // custom_fps of a viewer without LoginRequest.vdisplay_follow may be adaptive.
+        assert!(matches!(
+            decide(Kind::Fps, false, true, true),
+            Decision::Ignore(_)
+        ));
+        assert_eq!(decide(Kind::Fps, true, true, true), Decision::Follow);
+        // Follow off: the fixed rate of before.
+        assert!(matches!(
+            decide(Kind::Fps, true, true, false),
+            Decision::Ignore(_)
+        ));
+        assert_eq!(decide(Kind::Resolution, false, true, true), Decision::Legacy);
+        assert_eq!(decide(Kind::Resolution, true, true, false), Decision::Legacy);
+        assert_eq!(decide(Kind::Resolution, true, true, true), Decision::Follow);
+    }
+
+    #[test]
+    fn b32_auto_match_only_on_rustdesk_idd_displays() {
+        // A physical or Amyuni display: nothing at all, not even the size.
+        assert!(matches!(
+            decide(Kind::Auto, true, false, true),
+            Decision::Ignore(_)
+        ));
+        assert!(matches!(
+            decide(Kind::Auto, true, false, false),
+            Decision::Ignore(_)
+        ));
+        assert!(matches!(
+            decide(Kind::Fps, true, false, true),
+            Decision::Ignore(_)
+        ));
+        assert_eq!(decide(Kind::Auto, true, true, true), Decision::Follow);
+        // Follow off: the size alone, through today's path.
+        assert_eq!(decide(Kind::Auto, true, true, false), Decision::Legacy);
+        // An explicit resolution with a rate on a physical display: its size as today.
+        assert_eq!(decide(Kind::Resolution, true, false, true), Decision::Legacy);
+    }
+
+    #[test]
+    fn b32_mode_changes_are_spaced_and_fallbacks_not_retried() {
+        let mut st = FollowState::default();
+        let t0 = Instant::now();
+        let (want144, at90) = ((1920, 1080, 144), (1920, 1080, 90));
+        assert_eq!(st.wait_before_change(NAME, t0), Duration::ZERO);
+        // The driver fell back from an offered 144 Hz to the 90 Hz the display ran at.
+        st.changed(NAME, t0, want144, at90, true);
+        assert_eq!(
+            st.wait_before_change(NAME, t0 + Duration::from_secs(2)),
+            MIN_GAP - Duration::from_secs(2)
+        );
+        assert_eq!(st.wait_before_change(NAME, t0 + MIN_GAP), Duration::ZERO);
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(st.tried_before(NAME, want144, at90, t1));
+        assert!(!st.tried_before(NAME, want144, (1920, 1080, 60), t1));
+        assert!(!st.tried_before(NAME, (1920, 1080, 120), at90, t1));
+        assert!(!st.tried_before(r"\.\DISPLAY6", want144, at90, t1));
+        // The memo expires: a later request tries again.
+        assert!(!st.tried_before(NAME, want144, at90, t0 + FALLBACK_MEMO));
+        // A fallback right after a new mode list (Windows slow to offer it) or a failed try is
+        // not remembered, and it clears an older memo; a reached target is not one either.
+        st.changed(NAME, t1, want144, at90, false);
+        assert!(!st.tried_before(NAME, want144, at90, t1));
+        st.changed(NAME, t1, want144, want144, true);
+        assert!(!st.tried_before(NAME, want144, want144, t1));
+        assert_eq!(st.wait_before_change(NAME, t1), MIN_GAP);
     }
 }

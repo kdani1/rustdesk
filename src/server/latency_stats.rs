@@ -32,6 +32,10 @@ const MAX_GAP: Duration = Duration::from_secs(60);
 // At most one `LATENCY switch` line per display and source in this period.
 const SWITCH_LOG_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_REASON_LEN: usize = 60;
+// Per-frame records (`udp-video-frame-log=Y`): one `LATENCY frames` line per this period, or
+// sooner once this many records wait.
+const FRAME_LOG_INTERVAL: Duration = Duration::from_secs(1);
+const FRAME_LOG_MAX: usize = 256;
 
 // Video frame writes of the connections (connection.rs `rx_video`), per display, until that
 // display's capture loop reports. Mirrors `LatencyStats::enabled`, so with logging off the
@@ -229,6 +233,106 @@ pub(super) struct LatencyStats {
     rfi_idr: usize,
     rfi_kept: usize,
     rfi_max: usize,
+    // Host stream resolution: the host cap, the encoder's size, whether it is below the display's
+    // ("vp": scaled in the VideoProcessor blit) and in-place re-duplications in the window.
+    stream_cap: String,
+    stream_out: (i32, i32),
+    stream_scale: &'static str,
+    redup: usize,
+    // b23: NV SDK driver submit to bitstream lock per frame, and the kbps the stream's curve set
+    // (encoders that take kbps; None: the ratio path).
+    nvenc: Samples,
+    kbps_cfg: Option<u32>,
+    // b23: the encoder's QP per frame since `take_qp_p50` (the ladder), whatever is logged.
+    qp: Vec<u32>,
+    // The capture loop's pts origin (`start` in video_service::run), once set, and the per-frame
+    // log while `udp-video-frame-log=Y` and logging is on (checked again every window).
+    frame_origin: Option<Instant>,
+    frames: Option<FrameLog>,
+}
+
+/// Per-frame records of one capture loop, batched into `LATENCY frames` lines.
+struct FrameLog {
+    // `loop=`: the pts origin as Unix ms, so a reader tells this loop's pts from the next one's.
+    origin_unix_ms: i64,
+    buf: String,
+    n: usize,
+    since: Instant,
+}
+
+impl FrameLog {
+    fn new(origin: Instant) -> Self {
+        let back = origin.elapsed();
+        let unix = std::time::SystemTime::now()
+            .checked_sub(back)
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as i64);
+        Self {
+            origin_unix_ms: unix,
+            buf: String::new(),
+            n: 0,
+            since: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, record: &str) {
+        if self.n > 0 {
+            self.buf.push(',');
+        }
+        self.buf.push_str(record);
+        self.n += 1;
+    }
+
+    fn due(&self) -> bool {
+        self.n >= FRAME_LOG_MAX || (self.n > 0 && self.since.elapsed() >= FRAME_LOG_INTERVAL)
+    }
+
+    /// The line of the waiting records (None without any); starts the next batch.
+    fn take_line(&mut self, display: usize, run_tag: &str) -> Option<String> {
+        self.since = Instant::now();
+        if self.n == 0 {
+            return None;
+        }
+        let line = frames_line(display, self.origin_unix_ms, self.n, &self.buf, run_tag);
+        self.buf.clear();
+        self.n = 0;
+        Some(line)
+    }
+}
+
+/// One `f=` record: `pts:cap_us:age_us:enc_us:bytes:key:sent`. `cap_us`: the capturer returned
+/// the frame this long after the pts origin; `age_us`: the DXGI present age (QPC at acquire
+/// minus `LastPresentTime`, `-` without one), so `cap_us - age_us` is the frame's present on the
+/// host clock, late by the copy between acquire and `cap_us` (the capturer's own time);
+/// `enc_us`: from there until it was queued to the connections; `bytes` / `key`: the encoder
+/// output (`-` / `-` when the encode failed); `sent`: 1 if a connection got it.
+fn frame_record(
+    pts: i64,
+    cap_us: u64,
+    age_us: Option<u64>,
+    enc_us: u64,
+    encoded: Option<(usize, bool)>,
+    sent: bool,
+) -> String {
+    let age = age_us.map_or_else(|| "-".to_owned(), |a| a.to_string());
+    let (bytes, key) = match encoded {
+        Some((b, k)) => (b.to_string(), if k { "1" } else { "0" }),
+        None => ("-".to_owned(), "-"),
+    };
+    format!(
+        "{pts}:{cap_us}:{age}:{enc_us}:{bytes}:{key}:{}",
+        if sent { 1 } else { 0 }
+    )
+}
+
+fn frames_line(display: usize, loop_ms: i64, n: usize, records: &str, run_tag: &str) -> String {
+    format!("LATENCY frames display={display} loop={loop_ms} n={n} f={records}{run_tag}")
+}
+
+impl Drop for LatencyStats {
+    fn drop(&mut self) {
+        self.flush_frames();
+    }
 }
 
 impl LatencyStats {
@@ -271,7 +375,94 @@ impl LatencyStats {
             rfi_idr: 0,
             rfi_kept: 0,
             rfi_max: 0,
+            stream_cap: "-".to_owned(),
+            stream_out: (0, 0),
+            stream_scale: "off",
+            redup: 0,
+            nvenc: Default::default(),
+            kbps_cfg: None,
+            qp: Vec::new(),
+            frame_origin: None,
+            frames: None,
         }
+    }
+
+    /// The capture loop's pts origin: per-frame records count from it (`udp-video-frame-log`).
+    pub(super) fn set_frame_origin(&mut self, origin: Instant) {
+        self.frame_origin = Some(origin);
+        self.update_frame_log();
+    }
+
+    // Starts or ends the per-frame log as `udp-video-frame-log` and the latency log say.
+    fn update_frame_log(&mut self) {
+        self.apply_frame_log(crate::udp_video::opt::frame_log());
+    }
+
+    fn apply_frame_log(&mut self, option: bool) {
+        let want = self.enabled && option;
+        match (want, self.frame_origin, self.frames.is_some()) {
+            (true, Some(origin), false) => self.frames = Some(FrameLog::new(origin)),
+            (false, _, true) => {
+                self.flush_frames();
+                self.frames = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn flush_frames(&mut self) {
+        let display = self.display;
+        if let Some(line) = self
+            .frames
+            .as_mut()
+            .and_then(|f| f.take_line(display, &crate::udp_video::opt::run_tag_field()))
+        {
+            log::info!("{line}");
+        }
+    }
+
+    /// One captured frame for the per-frame log (`udp-video-frame-log=Y`): `pts` as given to the
+    /// encoder, `grab_done` when the capturer returned it, `age` its DXGI present age, `encode`
+    /// from `grab_done` until it was queued, the encoder output (None: the encode failed) and
+    /// whether a connection got it. Nothing without the log.
+    pub(super) fn on_frame_record(
+        &mut self,
+        pts: i64,
+        grab_done: Instant,
+        age: Option<Duration>,
+        encode: Duration,
+        encoded: Option<(usize, bool)>,
+        sent: bool,
+    ) {
+        let (Some(origin), Some(f)) = (self.frame_origin, self.frames.as_mut()) else {
+            return;
+        };
+        let cap_us = grab_done.saturating_duration_since(origin).as_micros() as u64;
+        f.push(&frame_record(
+            pts,
+            cap_us,
+            age.map(|a| a.as_micros() as u64),
+            encode.as_micros() as u64,
+            encoded,
+            sent,
+        ));
+        if f.due() {
+            self.flush_frames();
+        }
+    }
+
+    /// `cap=`, `out=` and `scale=` of the line: the stream size this capture loop opened at.
+    pub(super) fn set_stream(&mut self, cap: String, out: (i32, i32), scaled: bool) {
+        self.stream_cap = cap;
+        self.stream_out = out;
+        self.stream_scale = if scaled { "vp" } else { "off" };
+    }
+
+    /// A display mode change kept the encoder (`redup=`); `scaled`: it now scales.
+    #[cfg_attr(not(all(windows, feature = "vram")), allow(dead_code))]
+    pub(super) fn on_redup(&mut self, scaled: bool) {
+        self.redup += 1;
+        self.stream_scale = if scaled { "vp" } else { "off" };
     }
 
     /// `gpuprio=` of the line: the capture loop's GPU priority guard (Windows, roadmap M17).
@@ -419,6 +610,41 @@ impl LatencyStats {
         }
     }
 
+    /// b23: the NV SDK driver took `us` from submit to bitstream lock for a frame.
+    pub(super) fn on_hw_encode(&mut self, us: u32) {
+        if self.enabled {
+            self.nvenc.push(Duration::from_micros(us as u64));
+        }
+    }
+
+    /// b23: the average QP of an encoded frame (NV SDK driver, FFmpeg nvenc).
+    pub(super) fn on_qp(&mut self, qp: u32) {
+        if self.qp.len() < 512 {
+            self.qp.push(qp);
+        }
+    }
+
+    /// b23: the QP median of the frames since the last call, None without any.
+    pub(super) fn take_qp_p50(&mut self) -> Option<u32> {
+        if self.qp.is_empty() {
+            return None;
+        }
+        self.qp.sort_unstable();
+        let p50 = self.qp[self.qp.len() / 2];
+        self.qp.clear();
+        Some(p50)
+    }
+
+    /// b23: the stream's curve set this encoder to `kbps` (`kbps_cfg=`).
+    pub(super) fn on_kbps_cfg(&mut self, kbps: u32) {
+        self.kbps_cfg = Some(kbps);
+    }
+
+    /// b23: the kbps last asked of the encoder (`on_kbps_cfg`), whether it took it or not.
+    pub(super) fn kbps_cfg(&self) -> Option<u32> {
+        self.kbps_cfg
+    }
+
     /// The capturer had no new image within one frame period.
     pub(super) fn on_idle(&mut self) {
         if self.enabled {
@@ -457,7 +683,7 @@ impl LatencyStats {
         if self.enabled && self.sent + self.skipped + self.idle > 0 {
             let secs = elapsed.as_secs_f64();
             log::info!(
-                "LATENCY server display={} fps={:.1} spf={}ms grab={} encode={} wait={} send={} sleep={} sent={} skipped={} idle={} send_slow={} age={} kbps={:.0} set_kbps={} maxf={} key={} keymax={} qchg={} qchg_key={} gap={} pacing={} reanchor={} rkey={} rkept={} rmerge={} refine={} vfps={} vfchg={} gpuprio={} rfi={} rfi_idr={} rfi_kept={} rfi_max={} qos_sig={}",
+                "LATENCY server display={} fps={:.1} spf={}ms grab={} encode={} wait={} send={} sleep={} sent={} skipped={} idle={} send_slow={} age={} kbps={:.0} set_kbps={} maxf={} key={} keymax={} qchg={} qchg_key={} gap={} pacing={} reanchor={} rkey={} rkept={} rmerge={} refine={} vfps={} vfchg={} gpuprio={} rfi={} rfi_idr={} rfi_kept={} rfi_max={} qos_sig={} cap={} out={}x{} scale={} redup={} nvenc_ms={} kbps_cfg={} {}",
                 self.display,
                 self.sent as f64 / secs,
                 spf.as_millis(),
@@ -494,6 +720,15 @@ impl LatencyStats {
                 self.rfi_max,
                 // A live UDP lane feeds QoS its own delay signal (docs/UDP-VIDEO.md).
                 if crate::udp_video::host::live_lanes() > 0 { "udp" } else { "tcp" },
+                self.stream_cap,
+                self.stream_out.0,
+                self.stream_out.1,
+                self.stream_scale,
+                self.redup,
+                format_summary(self.nvenc.summary()),
+                self.kbps_cfg.map_or_else(|| "-".to_owned(), |k| k.to_string()),
+                // b30 (B30-SPEC 1.1): the A/B profile in effect, last.
+                crate::udp_video::host::process_log_fields(),
             );
         }
         self.window_start = Instant::now();
@@ -522,8 +757,11 @@ impl LatencyStats {
         self.rfi_idr = 0;
         self.rfi_kept = 0;
         self.rfi_max = 0;
+        self.redup = 0;
+        self.nvenc.clear();
         self.enabled = is_enabled();
         SEND_ENABLED.store(self.enabled, Ordering::Relaxed);
+        self.update_frame_log();
     }
 }
 
@@ -589,6 +827,9 @@ pub(super) struct ConnStats {
     send_max: Duration,
     send_slow: usize,
     frames: usize,
+    /// b25: the TestDelay round trips (the viewer's delay indicator), this window.
+    tdelay: Samples,
+    tdelay_max: Duration,
 }
 
 impl ConnStats {
@@ -616,7 +857,20 @@ impl ConnStats {
             send_max: Duration::ZERO,
             send_slow: 0,
             frames: 0,
+            tdelay: Default::default(),
+            tdelay_max: Duration::ZERO,
         }
+    }
+
+    /// b25: a TestDelay round trip of `ms` (what the viewer shows as the delay).
+    #[inline]
+    pub(super) fn on_test_delay(&mut self, ms: u32) {
+        if !self.enabled {
+            return;
+        }
+        let d = Duration::from_millis(ms as u64);
+        self.tdelay.push(d);
+        self.tdelay_max = self.tdelay_max.max(d);
     }
 
     /// The session stream was split: video writes are now counted by the writer task.
@@ -723,7 +977,7 @@ impl ConnStats {
         }
         if self.enabled && log_it && (self.frames > 0 || self.inputs > 0) {
             log::info!(
-                "LATENCY conn id={} via={} busy={} busy_max_in={} busy_slow={} in_gap={} in_slow={} in_n={} send={} send_slow={} frames={} io={} ctrlq={} qmax_kb={} adrop={} bulk_n={}",
+                "LATENCY conn id={} via={} busy={} busy_max_in={} busy_slow={} in_gap={} in_slow={} in_n={} send={} send_slow={} frames={} io={} ctrlq={} qmax_kb={} adrop={} bulk_n={} tdelay={}",
                 self.id,
                 self.via,
                 format_summary(with_max(self.busy.summary(), self.busy_max)),
@@ -748,6 +1002,7 @@ impl ConnStats {
                 writer.as_ref().map(|w| w.queued_max / 1024).unwrap_or(0),
                 writer.as_ref().map(|w| w.audio_dropped).unwrap_or(0),
                 writer.as_ref().map(|w| w.bulk_writes).unwrap_or(0),
+                format_summary(with_max(self.tdelay.summary(), self.tdelay_max)),
             );
         }
         self.window_start = Instant::now();
@@ -763,6 +1018,8 @@ impl ConnStats {
         self.send_max = Duration::ZERO;
         self.send_slow = 0;
         self.frames = 0;
+        self.tdelay.clear();
+        self.tdelay_max = Duration::ZERO;
         self.enabled = is_enabled();
         if let Some(sends) = self.split_sends.as_ref() {
             sends.enabled.store(self.enabled, Ordering::Relaxed);
@@ -911,6 +1168,74 @@ mod tests {
         assert_eq!((s.rkey, s.rkept), (2, 1));
         assert!(s.gap.summary().is_none());
         SEND_ENABLED.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn latency_frame_records_and_lines() {
+        assert_eq!(
+            frame_record(1234, 1_234_567, Some(890), 4321, Some((15000, true)), true),
+            "1234:1234567:890:4321:15000:1:1"
+        );
+        assert_eq!(
+            frame_record(0, 5, None, 7, None, false),
+            "0:5:-:7:-:-:0"
+        );
+        assert_eq!(
+            frames_line(1, 1765000000000, 2, "a,b", " run=t1"),
+            "LATENCY frames display=1 loop=1765000000000 n=2 f=a,b run=t1"
+        );
+        // Batching: one line per FRAME_LOG_MAX records, the rest at the next take.
+        let origin = Instant::now();
+        let mut f = FrameLog::new(origin);
+        assert!(f.origin_unix_ms > 1_700_000_000_000);
+        assert!(!f.due());
+        assert_eq!(f.take_line(0, ""), None);
+        for i in 0..FRAME_LOG_MAX {
+            assert!(!f.due(), "due before {i} records");
+            f.push(&format!("{i}"));
+        }
+        assert!(f.due());
+        let line = f.take_line(0, "").unwrap();
+        assert!(line.starts_with(&format!("LATENCY frames display=0 loop={} n={FRAME_LOG_MAX} f=0,1,2,", f.origin_unix_ms)));
+        assert!(line.ends_with(&format!(",{}", FRAME_LOG_MAX - 1)));
+        assert_eq!((f.n, f.buf.as_str()), (0, ""));
+        f.push("x");
+        assert!(!f.due());
+        f.since = Instant::now() - FRAME_LOG_INTERVAL;
+        assert!(f.due());
+        assert_eq!(f.take_line(2, " run=r").as_deref(), Some(format!("LATENCY frames display=2 loop={} n=1 f=x run=r", f.origin_unix_ms).as_str()));
+    }
+
+    #[test]
+    fn latency_frame_log_follows_options() {
+        // The option is passed in (other tests clear the process-wide overrides in parallel).
+        let mut s = LatencyStats::new(VideoSource::Camera, 95, 3000);
+        let origin = Instant::now() - Duration::from_millis(50);
+        // No origin yet: no log even with logging and the option on.
+        s.enabled = true;
+        s.apply_frame_log(true);
+        assert!(s.frames.is_none());
+        // Logging off: no records whatever the frame-log option says.
+        s.enabled = false;
+        s.frame_origin = Some(origin);
+        s.apply_frame_log(true);
+        assert!(s.frames.is_none());
+        s.on_frame_record(1, Instant::now(), None, Duration::ZERO, None, true);
+        // Logging on and the option set: records count from the origin.
+        s.enabled = true;
+        s.apply_frame_log(true);
+        let grab = origin + Duration::from_micros(16_700);
+        s.on_frame_record(16, grab, Some(Duration::from_micros(900)), Duration::from_micros(4_000), Some((12_000, false)), true);
+        let f = s.frames.as_ref().unwrap();
+        assert_eq!((f.n, f.buf.as_str()), (1, "16:16700:900:4000:12000:0:1"));
+        // Option cleared: the log ends (its records are flushed), no more records.
+        s.apply_frame_log(false);
+        assert!(s.frames.is_none());
+        s.on_frame_record(33, grab, None, Duration::ZERO, None, true);
+        assert!(s.frames.is_none());
+        // On again: a new log of the same loop (same origin).
+        s.apply_frame_log(true);
+        assert_eq!(s.frames.as_ref().map(|f| f.n), Some(0));
     }
 
     #[test]

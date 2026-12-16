@@ -8,6 +8,11 @@ pub use base::config::keys::OPTION_ALLOW_FORWARDED_MICROPHONE as ALLOW;
 pub const TOGGLE: &str = "forward-microphone";
 /// Sent to the viewer whose forwarding was stopped because another connection turned it on.
 pub const TAKEN_OVER: &str = "Microphone taken over by another device";
+/// Shown on the controlling side when its own default microphone is the forwarded-microphone
+/// sink: forwarding it would send back whatever another device forwarded to this computer.
+pub const SINK_AS_INPUT: &str = "This computer's default microphone is the VB-CABLE output (where forwarded microphones arrive). Choose a real microphone as the default recording device before forwarding";
+
+mod record;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -122,6 +127,47 @@ impl Drop for RouteLease {
             }
         }
     }
+}
+
+/// Fork: run once when the server starts, on its own thread. Puts back default microphone roles
+/// that a route left on VB-CABLE because the process died before restoring them. Retries for a
+/// few minutes while the audio service or the previous device is not ready (early after boot).
+pub fn recover_after_crash() {
+    #[cfg(target_os = "windows")]
+    {
+        use std::time::Duration;
+        // A second server process that loses the IPC race exits within this delay, before it
+        // could restore the defaults under the route of the process that keeps running.
+        std::thread::sleep(Duration::from_secs(5));
+        for _ in 0..18 {
+            {
+                // Under the route lock, so a connection cannot open a route while this runs.
+                // An open route has already taken the interrupted record over.
+                let shared = route_lock();
+                if shared.is_some() || platform::recover() {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        hbb_common::log::warn!("Gave up restoring the default microphone after an interrupted forwarding; it is retried at the next start");
+    }
+}
+
+/// The VB-CABLE recording endpoint, by its Windows friendly name ("CABLE Output (VB-Audio
+/// Virtual Cable)"). This is where forwarded microphones arrive on a receiving computer.
+pub fn is_forwarded_sink(input_name: &str) -> bool {
+    input_name.starts_with("CABLE Output")
+}
+
+/// True when forwarding this computer's default microphone would forward the VB-CABLE sink.
+pub fn default_input_is_forwarded_sink() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return crate::common::get_default_sound_input().map_or(false, |name| is_forwarded_sink(&name));
+    }
+    #[allow(unreachable_code)]
+    false
 }
 
 pub fn message(
@@ -244,6 +290,13 @@ mod tests {
             hbb_common::bail!("no driver")
         })
         .is_err());
+    }
+    #[test]
+    fn microphone_route_recognizes_only_the_vb_cable_recording_endpoint_as_the_sink() {
+        assert!(is_forwarded_sink("CABLE Output (VB-Audio Virtual Cable)"));
+        assert!(!is_forwarded_sink("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(!is_forwarded_sink("Headset Microphone (Oculus Virtual Audio Device)"));
+        assert!(!is_forwarded_sink(""));
     }
     #[test]
     fn forwarding_response_preserves_session_and_error_without_legacy_audio() {

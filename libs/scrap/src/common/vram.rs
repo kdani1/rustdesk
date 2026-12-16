@@ -75,6 +75,9 @@ pub struct VRamEncoderConfig {
     pub quality: f32,
     pub feature: FeatureContext,
     pub keyframe_interval: Option<usize>,
+    /// Host stream resolution: the input texture is larger than width x height and is scaled
+    /// down by the driver's BGRA -> NV12 blit (FFmpeg or MFX only). Never with RFI.
+    pub scaled: bool,
 }
 
 pub struct VRamEncoder {
@@ -96,6 +99,12 @@ pub struct VRamEncoder {
     rfi_upgradable: bool,
     // The last encode gave a recovery point (`take_recovery_point`).
     recovery: bool,
+    // b23, NV SDK driver: the VBV in frames it runs with (0: the driver's default) and the frame
+    // rate it is configured at, so every bitrate or frame rate change keeps the VBV in frames.
+    nv_vbv: i32,
+    nv_fps: u32,
+    // b23, NV SDK driver: submit to bitstream lock of the last encode, microseconds.
+    hw_encode_us: Option<u32>,
 }
 
 impl EncoderApi for VRamEncoder {
@@ -142,9 +151,33 @@ impl EncoderApi for VRamEncoder {
                 let nv_hevc = crate::codec::enable_nvenc_rfi()
                     && config.feature.vendor == Driver::NV
                     && config.feature.data_format == DataFormat::H265;
-                let rfi_on = nv_hevc && rfi_wanted();
+                // A scaled input needs the FFmpeg/MFX blit: no RFI, and no reopen for it later.
+                // b23: opened as the NV SDK driver from the start (no `nv_rfi` restart when a
+                // lane comes), unless it failed in this process.
+                // b26: the capture loop reopens it once the input is unscaled (`rfi_restorable`).
+                let rfi_on =
+                    nv_hevc && !NV_RFI_FAILED.load(Ordering::Relaxed) && !config.scaled;
+                // b23: VBV of an NV SDK driver encoder, from its open bitrate and frame rate.
+                let nv_vbv = crate::codec::nv_vbv_frames();
+                let nv_fps = ctx.d.framerate.max(1) as u32;
                 let open_guard = OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 hwcodec::vram::encode::set_nv_rfi(rfi_on);
+                // b23: slices (nvenc only) and GDR waves (NV SDK driver with RFI) of this open.
+                hwcodec::ffmpeg::set_nvenc_slices(crate::codec::nvenc_slices());
+                let gdr_frames = crate::codec::nvenc_gdr_frames();
+                hwcodec::vram::encode::set_nv_open_gdr(
+                    gdr_frames,
+                    crate::codec::nvenc_gdr_spspps(),
+                );
+                hwcodec::vram::encode::set_nv_open_rc(
+                    if nv_vbv > 0 {
+                        crate::codec::nv_vbv_bits(bitrate, nv_fps, nv_vbv)
+                    } else {
+                        0
+                    },
+                    nv_vbv == 1,
+                    crate::codec::nvenc_multipass(),
+                );
                 let mut ctx = ctx;
                 let mut nv_rfi = false;
                 let mut opened = None;
@@ -175,10 +208,25 @@ impl EncoderApi for VRamEncoder {
                     None => Encoder::new(ctx.clone()),
                 };
                 drop(open_guard);
-                // hwcodec applies the VBV to the FFmpeg driver's nvenc only (`set_vbv`).
+                let nv_driver = ctx.f.driver == Driver::NV;
+                // hwcodec applies the VBV to the FFmpeg driver's nvenc (`set_vbv`) and, b23, to
+                // the NV SDK driver; static refine also needs encode_last there (`nv_rfi`).
                 let small_vbv = vbv_frames > 0
-                    && ctx.f.driver == Driver::FFMPEG
-                    && ctx.f.vendor == Driver::NV;
+                    && ((ctx.f.driver == Driver::FFMPEG && ctx.f.vendor == Driver::NV)
+                        || (nv_rfi && nv_vbv > 0));
+                if nv_driver {
+                    log::info!(
+                        "vram encoder: NV SDK driver kbps={bitrate} fps={nv_fps} vbv_frames={nv_vbv} vbv_kb={} mp={} slices={} gdr_frames={}",
+                        if nv_vbv > 0 {
+                            crate::codec::nv_vbv_bits(bitrate, nv_fps, nv_vbv) / 8000
+                        } else {
+                            0
+                        },
+                        crate::codec::nvenc_multipass(),
+                        crate::codec::nvenc_slices(),
+                        if nv_rfi { gdr_frames } else { 0 }
+                    );
+                }
                 match opened {
                     Ok(encoder) => Ok(VRamEncoder {
                         encoder,
@@ -190,8 +238,11 @@ impl EncoderApi for VRamEncoder {
                         small_vbv,
                         nominal_fps,
                         nv_rfi,
-                        rfi_upgradable: nv_hevc && !nv_rfi,
+                        rfi_upgradable: nv_hevc && !nv_rfi && !config.scaled,
                         recovery: false,
+                        nv_vbv: if nv_driver { nv_vbv } else { 0 },
+                        nv_fps,
+                        hw_encode_us: None,
                     }),
                     Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
                 }
@@ -223,6 +274,7 @@ impl EncoderApi for VRamEncoder {
                 data: Bytes::from(frame.data),
                 pts: frame.pts,
                 key: frame.key == 1,
+                gdr: self.gdr_mark(),
                 ..Default::default()
             });
         }
@@ -277,12 +329,15 @@ impl EncoderApi for VRamEncoder {
     }
 
     fn set_fps(&mut self, fps: u32) -> bool {
+        if self.nv_vbv > 0 && self.nominal_fps > 0 && fps > 0 {
+            return self.nv_set_rate(self.bitrate, fps, self.nv_vbv);
+        }
         self.nominal_fps > 0 && fps > 0 && self.encoder.set_framerate(fps as _).is_ok()
     }
 
     fn encode_last(&mut self, ms: i64) -> ResultType<VideoFrame> {
         let mut recovery = false;
-        let frames: Vec<_> = match self.encoder.encode_last(ms) {
+        let mut frames: Vec<_> = match self.encoder.encode_last(ms) {
             Ok(v) => v
                 .drain(..)
                 .map(|frame| {
@@ -297,6 +352,8 @@ impl EncoderApi for VRamEncoder {
                 .collect(),
             Err(code) => bail!("encode_last produced no packet, code: {code}"),
         };
+        let gdr = self.gdr_mark();
+        frames.iter_mut().for_each(|f| f.gdr = gdr);
         if frames.is_empty() {
             bail!("no valid frame");
         }
@@ -339,11 +396,82 @@ impl EncoderApi for VRamEncoder {
             ratio,
         );
         if bitrate > 0 {
-            if self.encoder.set_bitrate((bitrate) as _).is_ok() {
+            if self.nv_vbv > 0 {
+                self.nv_set_rate(bitrate, self.nv_fps, self.nv_vbv);
+            } else if self.encoder.set_bitrate((bitrate) as _).is_ok() {
                 self.bitrate = bitrate;
             }
         }
         Ok(())
+    }
+
+    fn takes_kbps(&self) -> bool {
+        self.ctx.f.driver == Driver::NV
+    }
+
+    fn set_bitrate_kbps(&mut self, kbps: u32) -> Option<ResultType<()>> {
+        if !self.takes_kbps() {
+            return None;
+        }
+        if kbps == 0 || kbps == self.bitrate {
+            return Some(Ok(()));
+        }
+        let ok = if self.nv_vbv > 0 {
+            self.nv_set_rate(kbps, self.nv_fps, self.nv_vbv)
+        } else if self.encoder.set_bitrate(kbps as _).is_ok() {
+            self.bitrate = kbps;
+            true
+        } else {
+            false
+        };
+        Some(if ok {
+            Ok(())
+        } else {
+            Err(anyhow!("set bitrate {kbps} kbps failed"))
+        })
+    }
+
+    fn reconfigure_wan(&mut self) -> bool {
+        if self.ctx.f.driver != Driver::NV {
+            return false;
+        }
+        let nominal = crate::codec::nvenc_nominal_fps();
+        let fps = if nominal > 0 { nominal } else { 30 };
+        let frames = crate::codec::nv_vbv_frames();
+        let vbv = if frames > 0 {
+            crate::codec::nv_vbv_bits(self.bitrate, fps, frames)
+        } else {
+            0
+        };
+        if self
+            .encoder
+            .nv_set_rate(self.bitrate as _, fps as _, vbv, frames == 1)
+            .is_err()
+        {
+            return false;
+        }
+        log::info!(
+            "vram encoder: NV SDK driver reconfigured for the internet encoder profile: kbps={} fps={fps} vbv_frames={frames} vbv_kb={}",
+            self.bitrate,
+            vbv / 8000
+        );
+        self.nominal_fps = nominal;
+        self.nv_fps = fps;
+        self.nv_vbv = frames;
+        self.small_vbv = self.nv_rfi && frames > 0 && crate::codec::nvenc_vbv_frames() > 0;
+        true
+    }
+
+    fn take_hw_encode_us(&mut self) -> Option<u32> {
+        self.hw_encode_us.take()
+    }
+
+    fn last_qp(&self) -> Option<u32> {
+        self.encoder.last_qp()
+    }
+
+    fn request_wave(&mut self) -> bool {
+        self.nv_rfi && self.encoder.request_intra_refresh(0).is_ok()
     }
 
     fn bitrate(&self) -> u32 {
@@ -391,9 +519,43 @@ impl EncoderApi for VRamEncoder {
     fn wants_rfi_encoder(&self) -> bool {
         self.rfi_upgradable && rfi_wanted()
     }
+
+    fn scales_input_texture(&self) -> bool {
+        Self::scales_input(&self.ctx.f)
+    }
 }
 
 impl VRamEncoder {
+    /// Host stream resolution: encoders of this driver take an input texture larger than their
+    /// size and scale it down (hwcodec's FFmpeg and MFX drivers, a hwcodec that has it).
+    pub fn scales_input(feature: &FeatureContext) -> bool {
+        matches!(feature.driver, Driver::FFMPEG | Driver::MFX) && encode::supports_scaled_input()
+    }
+
+    /// Some texture encoder of this host could scale its input (login size prediction).
+    pub fn scaled_input_possible() -> bool {
+        encode::supports_scaled_input()
+            && HwCodecConfig::get()
+                .vram_encode
+                .iter()
+                .any(|f| matches!(f.driver, Driver::FFMPEG | Driver::MFX))
+    }
+
+    /// An encoder of `feature` opened now would be the NV SDK driver with reference frame
+    /// invalidation (M22; b23: opened so from the start), unless it is scaled.
+    pub fn rfi_would_open(feature: &FeatureContext) -> bool {
+        crate::codec::enable_nvenc_rfi()
+            && feature.vendor == Driver::NV
+            && feature.data_format == DataFormat::H265
+            && !NV_RFI_FAILED.load(Ordering::Relaxed)
+    }
+
+    /// b26: an encoder of `cfg` opened for a scaled input, so without RFI, would open with RFI
+    /// for an unscaled one, and a UDP lane wants RFI now.
+    pub fn rfi_restorable(cfg: &VRamEncoderConfig) -> bool {
+        cfg.scaled && Self::rfi_would_open(&cfg.feature) && rfi_wanted()
+    }
+
     pub fn try_get(device: &AdapterDevice, format: CodecFormat) -> Option<FeatureContext> {
         let v: Vec<_> = Self::available(format)
             .drain(..)
@@ -459,8 +621,33 @@ impl VRamEncoder {
         }
     }
 
+    // b23 GDR: `EncodedVideoFrame::gdr` of the last encode (1 wave start, 2 clean frame).
+    fn gdr_mark(&self) -> u32 {
+        self.encoder.last_gdr().clamp(0, 2) as u32
+    }
+
+    // b23, NV SDK driver with a VBV: bitrate, frame rate and the VBV in frames in one reconfigure.
+    fn nv_set_rate(&mut self, kbps: u32, fps: u32, frames: i32) -> bool {
+        let vbv = crate::codec::nv_vbv_bits(kbps, fps, frames);
+        if self
+            .encoder
+            .nv_set_rate(kbps as _, fps as _, vbv, frames == 1)
+            .is_err()
+        {
+            return false;
+        }
+        self.bitrate = kbps;
+        self.nv_fps = fps;
+        true
+    }
+
     pub fn encode(&mut self, texture: *mut c_void, ms: i64) -> ResultType<Vec<EncodeFrame>> {
-        match self.encoder.encode(texture, ms) {
+        let nv_started = (self.ctx.f.driver == Driver::NV).then(std::time::Instant::now);
+        let result = self.encoder.encode(texture, ms);
+        if let Some(t) = nv_started {
+            self.hw_encode_us = Some(t.elapsed().as_micros().min(u32::MAX as u128) as u32);
+        }
+        match result {
             Ok(v) => {
                 let mut data = Vec::<EncodeFrame>::new();
                 data.append(v);

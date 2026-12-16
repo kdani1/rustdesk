@@ -25,6 +25,11 @@ name = "rustdesk-agent"
 path = "src/bin/rustdesk-agent.rs"
 
 [[bin]]
+name = "lane-sim"
+path = "src/bin/lane-sim.rs"
+required-features = ["lane-sim"]
+
+[[bin]]
 name = "service"
 path = "src/service.rs"
 
@@ -61,6 +66,9 @@ unix-file-copy-paste = [
     "clipboard/unix-file-copy-paste",
 ]
 screencapturekit = ["cpal/screencapturekit"]
+# Harness (harness/DESIGN.md 2.3-2.5): the UDP lane simulator `lane-sim` (src/udp_video/sim,
+# src/bin/lane-sim.rs). Pulls in no crate; the product never enables it.
+lane-sim = []
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -144,6 +152,14 @@ winapi = { version = "0.3", features = [
 windows = { version = "0.61", features = [
     "Win32",
     "Win32_Foundation",
+    # Viewer DComp video overlay (src/platform/windows_video_overlay.rs): COM interfaces and
+    # user32/gdi window queries only; dcomp.dll is loaded at run time, no d3d11/dxgi import.
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_WiFi",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -315,6 +331,14 @@ panic = 'abort'
 strip = true
 #opt-level = 'z' # only have smaller size after strip
 rpath = true
+
+# Harness: the lane simulator (cargo build --profile sim --features "flutter lane-sim" --bin lane-sim).
+# Release code generation without the whole-program LTO, so it builds in minutes.
+[profile.sim]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false
 
 [profile.dev]
 debug = 1

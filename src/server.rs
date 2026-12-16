@@ -69,6 +69,7 @@ pub mod input_service {
 }
 
 mod connection;
+mod lane_input;
 mod login_failure_check;
 pub(crate) mod port_forward_mux;
 pub mod display_service;
@@ -86,7 +87,8 @@ mod gamepad;
 mod key_refresh;
 #[cfg(windows)]
 mod virtual_fps;
-mod video_qos;
+mod stream_size;
+pub(crate) mod video_qos;
 pub mod video_service;
 
 #[cfg(all(target_os = "windows", feature = "flutter"))]
@@ -651,6 +653,19 @@ impl Server {
             .count()
     }
 
+    /// b32: the monitor display indices connection `conn_id` subscribes to.
+    #[cfg(windows)]
+    fn subbed_monitor_displays(&self, conn_id: i32) -> Vec<usize> {
+        let prefix = VideoSource::Monitor.service_name_prefix();
+        self.services
+            .iter()
+            .filter_map(|(name, s)| {
+                let idx = name.strip_prefix(prefix)?.parse::<usize>().ok()?;
+                s.is_subed(conn_id).then_some(idx)
+            })
+            .collect()
+    }
+
     fn capture_displays(
         &mut self,
         conn: ConnInner,
@@ -784,6 +799,14 @@ pub async fn start_server(is_server: bool, no_server: bool) {
             // and that would abort `start_server`. Skipping the warm costs the first session the
             // cold probe, which is what happened before the warm existed.
             log::warn!("drm: could not spawn the availability warm ({err}); skipping it");
+        }
+        // Fork: undo a forwarded-microphone route that a crash left switched (COM, blocking).
+        #[cfg(target_os = "windows")]
+        if let Err(err) = std::thread::Builder::new()
+            .name("mic-route-recover".into())
+            .spawn(crate::microphone_forwarding::recover_after_crash)
+        {
+            log::warn!("Could not start forwarded microphone recovery: {err}");
         }
         input_service::fix_key_down_timeout_loop();
         #[cfg(target_os = "linux")]

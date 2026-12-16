@@ -17,6 +17,9 @@ import 'package:url_launcher/url_launcher.dart';
 
 bool isEditOsPassword = false;
 const String kPeerOptionAllowWaylandKeyboard = 'allow-wayland-keyboard';
+// Smooth playout (Windows viewer): 'auto', 'smooth' or 'low'; the per-peer value wins over the
+// local option of the same name.
+const String kOptionViewerPlayout = 'viewer-playout';
 const String kWaylandKeyboardIssueUrl =
     'https://github.com/rustdesk/rustdesk/issues/14586';
 final Set<String> _waylandKeyboardPromptSuppressedConnectionIds = <String>{};
@@ -764,6 +767,40 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
   ];
 }
 
+Future<List<TRadioMenu<String>>> toolbarPlayout(
+    BuildContext context, String id, FFI ffi) async {
+  if (!isWindows) return [];
+  final sessionId = ffi.sessionId;
+  var groupValue = await bind.sessionGetOption(
+          sessionId: sessionId, arg: kOptionViewerPlayout) ??
+      '';
+  if (groupValue.isEmpty) {
+    groupValue = bind.mainGetLocalOption(key: kOptionViewerPlayout);
+  }
+  if (groupValue != 'smooth' && groupValue != 'low') {
+    groupValue = 'auto';
+  }
+  onChanged(String? value) async {
+    if (value == null) return;
+    await bind.sessionPeerOption(
+        sessionId: sessionId, name: kOptionViewerPlayout, value: value);
+  }
+
+  TRadioMenu<String> radio(String label, String value) {
+    return TRadioMenu<String>(
+        child: Text(translate(label)),
+        value: value,
+        groupValue: groupValue,
+        onChanged: onChanged);
+  }
+
+  return [
+    radio('Auto', 'auto'),
+    radio('Smooth', 'smooth'),
+    radio('Low latency', 'low'),
+  ];
+}
+
 Future<List<TToggleMenu>> toolbarCursor(
     BuildContext context, String id, FFI ffi) async {
   List<TToggleMenu> v = [];
@@ -897,6 +934,19 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
       },
       child: Text(translate('Show quality monitor'))));
+  // Host stream resolution (fork Windows hosts): stream at the host's own size instead of this
+  // computer's largest screen. The host restarts its stream at the new size.
+  if (isDefaultConn && isDesktop && pi.platform == kPeerPlatformWindows) {
+    final option = 'native-stream';
+    v.add(TToggleMenu(
+        value:
+            bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option),
+        onChanged: (value) async {
+          if (value == null) return;
+          await bind.sessionToggleOption(sessionId: sessionId, value: option);
+        },
+        child: Text(translate('Native stream resolution'))));
+  }
   // mute
   if (isDefaultConn && perms['audio'] != false) {
     final option = 'disable-audio';

@@ -83,14 +83,14 @@ pub const FEC_MIN: u32 = 10;
 pub const FEC_MAX: u32 = 50;
 pub const FEC_LOWER_AFTER: Duration = Duration::from_secs(2);
 
-/// `enable-video-feedback=Y` on a Windows host.
+/// `enable-video-feedback` on a Windows host: on unless "N" (b23).
 pub fn enabled() -> bool {
-    cfg!(windows) && Config::get_option(keys::OPTION_ENABLE_VIDEO_FEEDBACK) == "Y"
+    cfg!(windows) && Config::get_option(keys::OPTION_ENABLE_VIDEO_FEEDBACK) != "N"
 }
 
-/// `video-feedback-qos=Y`.
+/// `video-feedback-qos`: on unless "N" (b23).
 pub fn qos_option() -> bool {
-    Config::get_option(keys::OPTION_VIDEO_FEEDBACK_QOS) == "Y"
+    Config::get_option(keys::OPTION_VIDEO_FEEDBACK_QOS) != "N"
 }
 
 /// `udp-video-fec-adaptive=Y`.
@@ -157,6 +157,51 @@ impl SendLog {
         }
     }
 
+    /// b23 (`tcp-video-pace`): a paced TCP frame's send time is when its last chunk went out,
+    /// so the queueing delay does not carry the frame's own pacing spread.
+    pub fn restamp(&self, msg: &Message, at: Instant) {
+        if !self.on.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(message::Union::VideoFrame(vf)) = &msg.union else {
+            return;
+        };
+        let Some((pts, _)) = super::frame_key(vf) else {
+            return;
+        };
+        if let Ok(mut ring) = self.ring.lock() {
+            if let Some(s) = ring
+                .iter_mut()
+                .rev()
+                .find(|s| s.display == vf.display && s.pts == pts && !s.udp)
+            {
+                s.at = at;
+            }
+        }
+    }
+
+    /// b30 (B30-SPEC 3, `LiveHooks::first_tx`): a UDP lane frame's send time is when its first
+    /// datagram left (after the lane's queue and pacer), not when the lane took it. Only a frame
+    /// recorded as `udp` is restamped.
+    #[allow(dead_code)] // called through `LiveHooks::first_tx` (connection.rs)
+    pub fn restamp_udp(&self, display: usize, pts: i64, first_tx: Instant) {
+        if !self.on.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(display) = i32::try_from(display) else {
+            return;
+        };
+        if let Ok(mut ring) = self.ring.lock() {
+            if let Some(s) = ring
+                .iter_mut()
+                .rev()
+                .find(|s| s.display == display && s.pts == pts && s.udp)
+            {
+                s.at = first_tx;
+            }
+        }
+    }
+
     fn find(&self, display: i32, pts: i64) -> Option<Sent> {
         let ring = self.ring.lock().ok()?;
         ring.iter()
@@ -208,6 +253,8 @@ pub struct FeedbackInput {
     /// UDP lane, this batch: frames FEC saved, frames lost in ranges not repaired at once.
     pub fec_recovered: u64,
     pub lost_frames: u64,
+    /// b23, UDP lane: the viewer's peak per-frame delivery rate over its last 10 s, kbit/s.
+    pub deliv_peak_kbps: Option<u32>,
 }
 
 /// The receiving end of `FeedbackInput`: `LegacyQos`, and the fast ABR (M15/M16,
@@ -470,6 +517,25 @@ struct Win {
     udp: UdpCounts,
     /// Transport switches seen in the matched frames.
     switches: u64,
+    /// b30 (fields 7-9, log only): frames that carried the lane timing, the spread from their
+    /// first datagram to their assembly (µs), and the newest lane frame id.
+    timed: u64,
+    asm_spread: Samples,
+    lane_frame_id: Option<u32>,
+}
+
+/// b30: the most a frame's first-datagram-to-assembly spread is taken as (µs); a larger
+/// difference of the two u32 viewer clocks is a wrap or a broken viewer, not counted.
+const ASM_SPREAD_MAX_US: u32 = 10_000_000;
+
+/// b30 (`VideoFeedbackFrame` fields 7-9): the frame's spread from its first datagram to its
+/// assembly on the viewer, µs, if it carries both and they make sense (u32 clocks wrap).
+pub fn asm_spread_us(first_rx_us: u32, assembled_us: u32) -> Option<u32> {
+    if first_rx_us == 0 || assembled_us == 0 {
+        return None;
+    }
+    let d = assembled_us.wrapping_sub(first_rx_us);
+    (d <= ASM_SPREAD_MAX_US).then_some(d)
 }
 
 /// One connection's feedback state.
@@ -556,12 +622,23 @@ impl Estimator {
             frame_loss: None,
             fec_recovered: 0,
             lost_frames: 0,
+            deliv_peak_kbps: (fb.deliv_peak_kbps > 0).then_some(fb.deliv_peak_kbps),
         };
         let span_from = self.prev.map(|(_, a)| a);
         let mut bytes = 0u64;
         let mut last_arrival = None;
         for f in fb.frames.iter().take(MAX_BATCH_FRAMES) {
             self.win.frames += 1;
+            // b30: the lane timing fields (always read, logged only).
+            if f.first_rx_us != 0 || f.assembled_us != 0 || f.lane_frame_id != 0 {
+                self.win.timed += 1;
+                if let Some(d) = asm_spread_us(f.first_rx_us, f.assembled_us) {
+                    self.win.asm_spread.push(d as i64);
+                }
+                if f.lane_frame_id != 0 {
+                    self.win.lane_frame_id = Some(f.lane_frame_id);
+                }
+            }
             input.queue_len = input.queue_len.max(f.queue_len);
             self.win.queue_max = self.win.queue_max.max(f.queue_len);
             let Some(sent) = log.find(f.display, f.pts) else {
@@ -799,7 +876,7 @@ impl Estimator {
             "-".to_owned()
         };
         Some(format!(
-            "secs={:.1} batches={} rl={} frames={} unmatched={} udp_frames={} done={} dropped={} q_owd={} trend_max={:.1} thr={:.1} usage={:?} over={} under={} jitter={:.1} viewer={} decode={} queue_max={} dgram_loss={} frames_lost={} lost_ranges={} fec_rec={} fec_unrec={} switches={} last=[{}]",
+            "secs={:.1} batches={} rl={} frames={} unmatched={} udp_frames={} done={} dropped={} q_owd={} trend_max={:.1} thr={:.1} usage={:?} over={} under={} jitter={:.1} viewer={} decode={} queue_max={} dgram_loss={} frames_lost={} lost_ranges={} fec_rec={} fec_unrec={} switches={} timed={} asm_spread={} lane_fid={} last=[{}]",
             span.as_secs_f64(),
             w.batches,
             w.rate_limited,
@@ -824,6 +901,10 @@ impl Estimator {
             w.fec_recovered,
             w.fec_unrec,
             w.switches,
+            w.timed,
+            w.asm_spread.ms3(),
+            w.lane_frame_id
+                .map_or_else(|| "-".to_owned(), |id| id.to_string()),
             last,
         ))
     }
@@ -881,6 +962,11 @@ impl ConnFeedback {
             qos: qos_option(),
             fec_adaptive: fec_adaptive_option(),
         }
+    }
+
+    /// b23: the viewer has sent a batch (it takes part in the feedback, not only advertised).
+    pub fn heard(&self) -> bool {
+        self.estimator.last_input.is_some()
     }
 
     /// Every second: `video-feedback-qos` and `udp-video-fec-adaptive`.
@@ -1100,6 +1186,25 @@ mod latency_tests {
         assert!(line.contains("unmatched="), "{line}");
     }
 
+    // b23 TCP pacing: the send time of a paced frame moves to its last chunk; a lane frame of
+    // the same pts and an unknown frame are left alone.
+    #[test]
+    fn latency_tcp_pace_restamp() {
+        let t0 = Instant::now();
+        let last = t0 + Duration::from_millis(40);
+        let log = SendLog::default();
+        log.restamp(&msg(0, 1, 10), last);
+        log.enable();
+        log.record(&msg(0, 1, 10), t0, false);
+        log.record(&msg(1, 1, 10), t0, true);
+        log.restamp(&msg(0, 1, 10), last);
+        log.restamp(&msg(1, 1, 10), last);
+        log.restamp(&msg(0, 2, 10), last);
+        assert_eq!(log.find(0, 1).unwrap().at, last);
+        assert_eq!(log.find(1, 1).unwrap().at, t0);
+        assert!(log.find(0, 2).is_none());
+    }
+
     #[test]
     fn latency_feedback_udp_loss_and_fallback() {
         let t0 = Instant::now();
@@ -1314,5 +1419,62 @@ mod latency_tests {
         assert_eq!(fb.qos_delay(50, false), 50);
         fb.sinks.pop();
         assert_eq!(fb.qos_delay(50, false), 50);
+    }
+
+    #[test]
+    fn b30_feedback_restamp_udp_moves_only_lane_frames() {
+        let t0 = Instant::now();
+        let log = SendLog::default();
+        log.enable();
+        log.record(&msg(0, 1, 100), t0, true);
+        log.record(&msg(0, 2, 100), t0, false);
+        log.record(&msg(1, 1, 100), t0, true);
+        let tx = t0 + Duration::from_millis(7);
+        log.restamp_udp(0, 1, tx);
+        log.restamp_udp(0, 2, tx);
+        log.restamp_udp(0, 9, tx);
+        assert_eq!(log.find(0, 1).unwrap().at, tx);
+        // A TCP frame, another display, an unknown pts: unchanged.
+        assert_eq!(log.find(0, 2).unwrap().at, t0);
+        assert_eq!(log.find(1, 1).unwrap().at, t0);
+        // Off: nothing.
+        let off = SendLog::default();
+        off.restamp_udp(0, 1, tx);
+        assert!(off.find(0, 1).is_none());
+    }
+
+    #[test]
+    fn b30_feedback_timing_fields_logged() {
+        assert_eq!(asm_spread_us(1_000, 4_500), Some(3_500));
+        assert_eq!(asm_spread_us(u32::MAX - 999, 1_000), Some(2_000));
+        assert_eq!(asm_spread_us(0, 4_500), None);
+        assert_eq!(asm_spread_us(5_000, 4_000), None);
+        let t0 = Instant::now();
+        let log = SendLog::default();
+        log.enable();
+        let mut est = Estimator::new(t0);
+        let mut fb = VideoFeedback::new();
+        for i in 0..4u32 {
+            log.record(&msg(0, i as i64, 1000), t0, true);
+            fb.frames.push(VideoFeedbackFrame {
+                display: 0,
+                pts: i as i64,
+                arrival_us: 10_000,
+                bytes: 1000,
+                // b30: the first and the last frame without the lane timing (an old viewer).
+                first_rx_us: if i == 0 || i == 3 { 0 } else { 1_000 * i },
+                assembled_us: if i == 0 || i == 3 { 0 } else { 1_000 * i + 2_000 },
+                lane_frame_id: if i == 0 || i == 3 { 0 } else { 40 + i },
+                ..Default::default()
+            });
+        }
+        let input = est.on_batch(&fb, &log, t0).unwrap();
+        assert_eq!(input.frames, 4);
+        let line = est
+            .take_window(t0 + Duration::from_secs(6), Duration::from_secs(5))
+            .unwrap();
+        assert!(line.contains(" timed=2 "), "{line}");
+        assert!(line.contains(" lane_fid=42 "), "{line}");
+        assert!(!line.contains("asm_spread=-"), "{line}");
     }
 }

@@ -103,6 +103,14 @@ pub struct Remote<T: InvokeUiSession> {
     video_threads: HashMap<usize, VideoThread>,
     // Gentle fps control (`enable-gentle-fps-control`); when off, `fps_control` is the legacy one.
     gentle_fps: GentleFpsControl,
+    // Misc.pointer_captured from the host, and its last release: the gentle controller's game
+    // policy (`viewer-game-fps-policy`).
+    pointer_captured: bool,
+    capture_released_at: Option<Instant>,
+    // Smooth playout's "internet" input (`viewer-playout`): the session is relayed or reached a
+    // public address, and the smallest round trip the host measured this connection.
+    playout_internet: bool,
+    playout_rtt_min: Option<u32>,
     // `enable-fps-cap-split`: the fps limit goes out as Misc.auto_adjust_fps (roadmap M16).
     fps_cap_split: bool,
     // The last Misc.auto_adjust_fps sent to the host on this connection (split only).
@@ -116,6 +124,14 @@ pub struct Remote<T: InvokeUiSession> {
     // Fork-only per-frame video feedback (M23): set from the host's PeerInfo of each round when
     // it advertised Features.video_feedback.
     video_feedback: Option<crate::video_feedback::viewer::Collector>,
+    // b23 GDR: the host's wave length (Features.gdr) when this viewer takes waves, else 0.
+    gdr_frames: u32,
+    // b30 `p`: the received frame rate (highest display, last status second) through the
+    // 40/30 fps hysteresis, as `playout::decide` sees it.
+    playout_fps_gate: client::playout::FpsGate,
+    playout_rx_fps: f32,
+    // b30: the live lane's state the io_loop tracks (the 1 ms timer, the dead path).
+    lane_track: LaneTrack,
 }
 
 #[derive(Default)]
@@ -125,6 +141,8 @@ struct ParsedPeerInfo {
     idd_impl: String,
     support_view_camera: bool,
     support_terminal: bool,
+    // b32: platform_additions "vdisplay_follow" (this fork's Windows host).
+    vdisplay_follow: bool,
 }
 
 impl ParsedPeerInfo {
@@ -168,6 +186,10 @@ impl<T: InvokeUiSession> Remote<T> {
             peer_info: Default::default(),
             video_threads: Default::default(),
             gentle_fps: GentleFpsControl::new(gentle_fps_control_enabled()),
+            pointer_captured: false,
+            capture_released_at: None,
+            playout_internet: false,
+            playout_rtt_min: None,
             fps_cap_split: fps_cap_split_enabled(),
             auto_fps_sent: None,
             chroma: Default::default(),
@@ -176,6 +198,10 @@ impl<T: InvokeUiSession> Remote<T> {
             cursor_dedupe: Default::default(),
             udp_video: Default::default(),
             video_feedback: None,
+            gdr_frames: 0,
+            playout_fps_gate: Default::default(),
+            playout_rx_fps: 0.0,
+            lane_track: Default::default(),
         }
     }
 
@@ -276,6 +302,15 @@ impl<T: InvokeUiSession> Remote<T> {
                     return;
                 }
                 self.handler.update_direct(Some(direct));
+                self.playout_internet = !direct
+                    || self
+                        .handler
+                        .lc
+                        .read()
+                        .unwrap()
+                        .udp_video_host
+                        .map_or(false, |ip| crate::udp_video::net::wan_ip(ip).is_ok());
+                self.playout_rtt_min = None;
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
                     self.handler
                         .set_fingerprint(crate::common::pk_to_fingerprint(pk.unwrap_or_default()));
@@ -318,16 +353,18 @@ impl<T: InvokeUiSession> Remote<T> {
                     && !peer.is_webrtc())
                 .then(|| peer.local_addr());
                 // An internet lane (M24) also on KCP, wherever connect reached the host
-                // directly and knows its address.
+                // directly and knows its address; a forwarded lane (the offer names the host's
+                // public address) on relay too.
                 let udp_wan = (conn_type == ConnType::DEFAULT_CONN
-                    && direct
                     && is_secured
                     && !peer.is_webrtc()
                     && crate::udp_video::viewer::wan_allowed())
-                .then(|| self.handler.lc.read().unwrap().udp_video_host)
-                .flatten()
-                .map(|host| crate::udp_video::viewer::WanRound {
-                    host,
+                .then(|| crate::udp_video::viewer::WanRound {
+                    host: if direct {
+                        self.handler.lc.read().unwrap().udp_video_host
+                    } else {
+                        None
+                    },
                     rendezvous: rendezvous_server.clone(),
                 });
                 // The host address that stream reached: a LAN offer must name it.
@@ -341,6 +378,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 );
                 // Per-frame feedback is decided again by this round's PeerInfo.
                 self.video_feedback = None;
+                // b30: the lane state the io_loop follows starts over with the round.
+                self.lane_track.end_round();
 
                 let _keep_it = client::hc_connection(feedback, rendezvous_server, token).await;
                 let mut last_recv_time = Instant::now();
@@ -349,6 +388,15 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut peer_gone = false;
 
                 loop {
+                    // b30 `i`: a pending lane input switch goes out on the session stream first,
+                    // on every pass (after a lane event too), in order.
+                    self.poll_lane_input(&mut peer).await;
+                    // b30 `h`: the lane and the session stream both silent (CAP_HOLD only).
+                    if self.check_dead_path(last_recv_time.into_std()) {
+                        peer_gone = true;
+                        break;
+                    }
+                    let dead_check = self.dead_path_deadline(last_recv_time.into_std());
                     tokio::select! {
                         res = peer.next() => {
                             if let Some(res) = res {
@@ -395,9 +443,11 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(ev) = udp_rx.recv() => {
+                            self.lane_track.on_event(&ev, std::time::Instant::now());
                             if let Some(msg) = self.udp_video.on_event(ev) {
                                 allow_err!(peer.send(&msg).await);
                             }
+                            self.gdr_rerequests(&mut peer).await;
                             self.feed_udp_video(&mut peer).await;
                             self.flush_video_feedback(&mut peer).await;
                         }
@@ -405,6 +455,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                             self.handle_local_clipboard_msg(&mut peer, _msg).await;
                         }
+                        // b30 `h`: wakes the loop for the dead-path check at its top.
+                        _ = time::sleep_until(dead_check.map_or_else(|| Instant::now() + SEC30, Instant::from_std)), if dead_check.is_some() => {}
                         _ = self.timer.tick() => {
                             if last_recv_time.elapsed() >= SEC30 {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
@@ -468,6 +520,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
                             }
+                            self.lane_track.on_status_tick(std::time::Instant::now());
+                            self.sync_playout();
                             if let Some(msg) = self.udp_video.tick() {
                                 allow_err!(peer.send(&msg).await);
                             }
@@ -477,7 +531,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Some(fb) = self.video_feedback.as_mut() {
                                 if client::latency::is_log_enabled() {
                                     if let Some(line) = fb.take_window(std::time::Instant::now(), Duration::from_secs(5)) {
-                                        log::info!("VFB viewer {line}");
+                                        log::info!("VFB viewer {line} {}", self.udp_video_log_field());
                                     }
                                 }
                             }
@@ -502,6 +556,15 @@ impl<T: InvokeUiSession> Remote<T> {
                             // FPSCTL every tick only with enable-latency-log, not for the overlay alone.
                             let latency_log = measuring && client::latency::is_log_enabled();
                             let counts = self.video_threads.iter().map(|(k, v)| (*k, v.counters.take())).collect::<HashMap<_, _>>();
+                            // b30 `p`: the received rate of the busiest display, through the
+                            // 40/30 fps hysteresis; b30 logs: the lane fields for the video threads.
+                            let rx_fps = counts.values().map(|c| c.received as f32 * 1000.0 / elapsed as f32).fold(0.0, f32::max);
+                            self.playout_rx_fps = self.playout_fps_gate.update(rx_fps, std::time::Instant::now());
+                            self.sync_playout();
+                            let lane_field = self.udp_video_log_field();
+                            for v in self.video_threads.values() {
+                                v.counters.set_lane_field(&lane_field);
+                            }
                             self.fps_control(direct, fps.clone(), &counts, elapsed, latency_log);
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
@@ -521,6 +584,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                 stream_type,
                                 measuring,
                             );
+                            // b30 (B30-SPEC 1.1): the profile fields on the LATENCY client lines.
+                            for v in self.video_threads.values() {
+                                client::latency::set_lane_field(client::latency::stream_key(&v.video_queue), &lane_field);
+                            }
                             client::latency::refresh_input(client::latency::stream_key(&self.handler.sender), measuring, stream_type);
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
@@ -535,6 +602,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 self.udp_video.end_round();
+                self.lane_track.end_round();
                 client::latency::remove_input(client::latency::stream_key(&self.handler.sender));
                 self.microphone_request = None;
                 self.microphone_active = false;
@@ -1029,7 +1097,20 @@ impl<T: InvokeUiSession> Remote<T> {
                     },
                     _ => {}
                 }
-                allow_err!(peer.send(&msg).await);
+                // b30 `i`: every message is offered to the round's lane input first; one the lane
+                // takes is not sent here. A route switch it causes goes out right after, in order.
+                let lane_input = self.udp_video.lane_input();
+                let (before, on_tcp, after) =
+                    route_input(lane_input.as_deref(), &msg, std::time::Instant::now());
+                for m in before {
+                    allow_err!(peer.send(&m).await);
+                }
+                if on_tcp {
+                    allow_err!(peer.send(&msg).await);
+                }
+                for m in after {
+                    allow_err!(peer.send(&m).await);
+                }
                 if let Some(fps) = lift_auto_fps {
                     // Split: the host caps at min(custom_fps, auto_adjust_fps), so the user's
                     // custom_fps alone no longer replaces the controller's limit as it did
@@ -1697,7 +1778,8 @@ impl<T: InvokeUiSession> Remote<T> {
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
         let custom_fps = custom_fps.lock().unwrap().clone();
         let mut custom_fps = custom_fps.unwrap_or(30);
-        if custom_fps < 5 || custom_fps > 120 {
+        // b25h: up to the host's MAX_FPS (144).
+        if custom_fps < 5 || custom_fps > 144 {
             custom_fps = 30;
         }
         let inactive_threshold = 15;
@@ -1854,12 +1936,16 @@ impl<T: InvokeUiSession> Remote<T> {
     /// `enable-fps-cap-split` and a host of 1.2.2 or later (which caps the stream at
     /// min(custom_fps, auto_adjust_fps)) as Misc.auto_adjust_fps, so the host's custom_fps stays
     /// the user's setting (roadmap M16); otherwise as OptionMessage.custom_fps, as before.
+    /// b32: always split toward a "vdisplay_follow" host (this fork's), whatever the option: it
+    /// takes every custom_fps of this viewer (LoginRequest.vdisplay_follow) as the user's setting
+    /// and sets its virtual display's refresh rate from it.
     /// Returns the field used, for the log line.
     fn send_fps_limit(&mut self, fps: usize) -> &'static str {
         let mut misc = Misc::new();
-        let split = self.fps_cap_split
-            && self.handler.lc.read().unwrap().version
-                >= hbb_common::get_version_number(FPS_CAP_SPLIT_MIN_HOST);
+        let split = self.peer_info.vdisplay_follow
+            || (self.fps_cap_split
+                && self.handler.lc.read().unwrap().version
+                    >= hbb_common::get_version_number(FPS_CAP_SPLIT_MIN_HOST));
         let field = if split {
             misc.set_auto_adjust_fps(fps as _);
             self.auto_fps_sent = Some(fps);
@@ -1947,6 +2033,160 @@ impl<T: InvokeUiSession> Remote<T> {
         out
     }
 
+    /// Whether the gentle controller runs its game policy this tick: the host's pointer is
+    /// captured by a game, or was within `GAME_CAPTURE_HOLD`, and `viewer-game-fps-policy` is
+    /// not "N". Windows viewer only.
+    fn fps_game_mode(&self) -> bool {
+        cfg!(target_os = "windows")
+            && (self.pointer_captured
+                || self
+                    .capture_released_at
+                    .map_or(false, |t| t.elapsed() < GAME_CAPTURE_HOLD))
+            && LocalConfig::get_option(keys::OPTION_VIEWER_GAME_FPS_POLICY) != "N"
+    }
+
+    /// Smooth playout's decision (`viewer-playout`, a `playout::DECISIONS` index): the per-peer
+    /// value from the toolbar, else the local option; "auto" (or empty) is smooth while a game
+    /// holds the host's pointer (or did within `GAME_CAPTURE_HOLD`, whatever
+    /// `viewer-game-fps-policy` says) on an internet connection.
+    fn playout_wanted(&self) -> u8 {
+        if !client::playout::SUPPORTED {
+            return client::playout::DECISION_UNSUPPORTED;
+        }
+        let choice = self
+            .handler
+            .lc
+            .read()
+            .unwrap()
+            .get_option(keys::OPTION_VIEWER_PLAYOUT);
+        let choice = if choice.is_empty() {
+            LocalConfig::get_option(keys::OPTION_VIEWER_PLAYOUT)
+        } else {
+            choice
+        };
+        let game = self.pointer_captured
+            || self
+                .capture_released_at
+                .map_or(false, |t| t.elapsed() < GAME_CAPTURE_HOLD);
+        let internet = self.playout_internet
+            || self
+                .playout_rtt_min
+                .map_or(false, |rtt| rtt >= PLAYOUT_INTERNET_RTT_MS);
+        // b30 viewer flags: `p` (every internet session at 40 fps or more) and `j` (tuning).
+        let flags = self.udp_video.viewer_flags();
+        let code = client::playout::decide(
+            true,
+            &choice,
+            game,
+            internet,
+            self.playout_rx_fps,
+            flags.playout_all,
+        );
+        if flags.playout_tune {
+            code | client::playout::CODE_TUNE_J
+        } else {
+            code
+        }
+    }
+
+    /// b30: `prof=A|B flags=<viewer letters> caps=<hex>` for the viewer's window lines. The
+    /// profile is the host's (`Profile`) when a b30 host sends one, otherwise this viewer's
+    /// `udp-video-viewer-ab` clock (read back from which flag set is current).
+    fn udp_video_log_field(&self) -> String {
+        let flags = self.udp_video.viewer_flags();
+        let o = crate::udp_video::viewer::ViewerOptions::cached();
+        let b = self.udp_video.prof() == crate::udp_video::packet::PROFILE_B
+            || (o.a != o.b && flags == o.b);
+        let letters = flags.letters();
+        format!(
+            "prof={} flags={} caps={:x}",
+            if b { "B" } else { "A" },
+            if letters.is_empty() { "-" } else { &letters },
+            self.udp_video.active_caps()
+        )
+    }
+
+    /// b30 `i`: hands a pending lane input switch to the host (see `input_switch_messages`).
+    async fn poll_lane_input(&mut self, peer: &mut Stream) {
+        let Some(li) = self.udp_video.lane_input() else {
+            return;
+        };
+        if let Some(switch) = li.poll(std::time::Instant::now()) {
+            for m in input_switch_messages(switch) {
+                allow_err!(peer.send(&m).await);
+            }
+        }
+    }
+
+    /// b30 `h`: the dead path is armed while CAP_HOLD is active on a live lane.
+    fn dead_path_armed(&self) -> bool {
+        self.lane_track.live(std::time::Instant::now())
+            && self.udp_video.active_caps() & crate::udp_video::caps::CAP_HOLD != 0
+    }
+
+    /// b30 `h`: when the loop must wake for the dead-path check (None: not armed).
+    fn dead_path_deadline(&self, tcp_at: std::time::Instant) -> Option<std::time::Instant> {
+        self.lane_track
+            .dead
+            .next_check(self.dead_path_armed(), tcp_at, self.lane_track.heard_at)
+    }
+
+    /// b30 `h`, client part: both silent 2 s shows "Connecting...", traffic back takes it down,
+    /// 5 s reconnects (returns true: the caller ends the round as the peer-gone path does).
+    fn check_dead_path(&mut self, tcp_at: std::time::Instant) -> bool {
+        let armed = self.dead_path_armed();
+        let now = std::time::Instant::now();
+        let heard = self.lane_track.heard_at;
+        let (kind, title, text) = DEAD_PATH_MSG;
+        // Sciter shows nothing at 2 s (it knows no dialog to take down again).
+        #[cfg(not(feature = "flutter"))]
+        let _ = (kind, title, text);
+        match self.lane_track.dead.step(armed, tcp_at, heard, now) {
+            DeadPathStep::Quiet => false,
+            DeadPathStep::Show => {
+                log::info!(
+                    "UDPVIDEO viewer peer={} dead path: lane and session silent {} ms, showing reconnecting",
+                    self.handler.get_id(),
+                    now.saturating_duration_since(heard.map_or(tcp_at, |l| l.max(tcp_at))).as_millis()
+                );
+                #[cfg(feature = "flutter")]
+                self.handler.msgbox(kind, title, text, "");
+                false
+            }
+            DeadPathStep::Hide => {
+                log::info!(
+                    "UDPVIDEO viewer peer={} dead path: traffic back",
+                    self.handler.get_id()
+                );
+                #[cfg(feature = "flutter")]
+                self.handler.cancel_msgbox(&format!("{kind}-{title}-{text}-"));
+                false
+            }
+            DeadPathStep::Reconnect => {
+                log::info!(
+                    "UDPVIDEO viewer peer={} dead path: lane and session silent {} ms, reconnecting",
+                    self.handler.get_id(),
+                    DEAD_PATH_RECONNECT.as_millis()
+                );
+                // As the peer-gone path: Flutter reconnects on `restarting-show`; Sciter keeps
+                // the retryable timeout.
+                #[cfg(feature = "flutter")]
+                self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
+                #[cfg(not(feature = "flutter"))]
+                self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                true
+            }
+        }
+    }
+
+    /// Hands `playout_wanted` to every display's video thread.
+    fn sync_playout(&self) {
+        let code = self.playout_wanted();
+        for thread in self.video_threads.values() {
+            thread.pacing.playout.store(code, Ordering::Relaxed);
+        }
+    }
+
     /// Gentle fps control (`enable-gentle-fps-control`, docs/LATENCY-METRICS.md): asks the host
     /// for less only while the decoder thread is measurably overloaded, with hysteresis and a
     /// floor, and refreshes only as a last resort. Same message to the host as the legacy one.
@@ -1960,7 +2200,8 @@ impl<T: InvokeUiSession> Remote<T> {
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
         let custom_fps = custom_fps.lock().unwrap().clone();
         let mut custom_fps = custom_fps.unwrap_or(30);
-        if custom_fps < 5 || custom_fps > 120 {
+        // b25h: up to the host's MAX_FPS (144).
+        if custom_fps < 5 || custom_fps > 144 {
             custom_fps = 30;
         }
         if self.gentle_fps.ticks == 0 {
@@ -1974,9 +2215,13 @@ impl<T: InvokeUiSession> Remote<T> {
             .map(|d| (*d, counts.get(d).copied().unwrap_or_default()))
             .collect::<Vec<_>>();
         ticks.sort_unstable_by_key(|(d, _)| *d);
-        let tick = self
-            .gentle_fps
-            .tick(custom_fps, tick_ms.min(u64::MAX as u128) as u64, &ticks);
+        let game = self.fps_game_mode();
+        let tick = self.gentle_fps.tick(
+            custom_fps,
+            tick_ms.min(u64::MAX as u128) as u64,
+            &ticks,
+            game,
+        );
         if let Some(fps) = tick.send {
             let field = self.send_fps_limit(fps);
             self.handler.lc.write().unwrap().last_auto_fps = Some(fps);
@@ -2089,7 +2334,15 @@ impl<T: InvokeUiSession> Remote<T> {
 
     /// A video frame from the session stream or, in live mode, from the UDP video lane: the
     /// same decoder queue, pacer, fps control and latency stats either way.
-    async fn handle_video_frame(&mut self, vf: VideoFrame, peer: &mut Stream, udp: bool) {
+    /// b30: `timing`: a live lane frame's first datagram, assembly and lane frame id, for the
+    /// per-frame feedback (`VideoFeedbackFrame` fields 7-9); None for a TCP frame.
+    async fn handle_video_frame(
+        &mut self,
+        vf: VideoFrame,
+        peer: &mut Stream,
+        udp: bool,
+        timing: Option<crate::udp_video::viewer::LaneTiming>,
+    ) {
         let arrived = std::time::Instant::now();
         if !self.first_frame {
             self.first_frame = true;
@@ -2111,7 +2364,15 @@ impl<T: InvokeUiSession> Remote<T> {
         thread.counters.on_received();
         if let Some(fb) = self.video_feedback.as_mut() {
             let queue_len = thread.video_queue.read().unwrap().len();
-            fb.on_arrival(&vf, arrived, queue_len, udp);
+            fb.on_arrival(
+                &vf,
+                arrived,
+                queue_len,
+                udp,
+                timing.map(|t| t.first_at),
+                timing.map(|t| t.assembled_at),
+                timing.map(|t| t.lane_frame_id),
+            );
         }
         let key_frame = Self::contains_key_frame(&vf);
         thread.pacing.on_received(&vf, key_frame);
@@ -2122,6 +2383,23 @@ impl<T: InvokeUiSession> Remote<T> {
                 .send(MediaData::VideoFrame(Box::new(vf)))
                 .ok();
         } else {
+            // b23 GDR: a wave start ends a freeze (queue discarded until a key frame), hidden
+            // until the wave's clean frame.
+            if self.gdr_frames > 0
+                && *thread.discard_queue.read().unwrap()
+                && crate::udp_video::gdr::mark_of(&vf) == crate::udp_video::gdr::MARK_START
+            {
+                *thread.discard_queue.write().unwrap() = false;
+                thread
+                    .counters
+                    .gdr
+                    .enter(std::time::Instant::now(), self.gdr_frames, udp);
+                hbb_common::throttled_log!(
+                    std::time::Duration::from_secs(1),
+                    info,
+                    "GDR viewer display={display} gdr_start entry=queue udp={udp}"
+                );
+            }
             let video_queue = thread.video_queue.read().unwrap();
             if video_queue.force_push(vf).is_some() {
                 drop(video_queue);
@@ -2159,6 +2437,25 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    /// b23 GDR: the lane accepted a wave start as the entry point of a broken display.
+    fn gdr_enter(&mut self, display: usize, lane: bool) {
+        if self.gdr_frames == 0 {
+            return;
+        }
+        // No decode thread yet: a fresh decoder cannot start on a wave; it fails and asks for a
+        // key frame as before.
+        if let Some(t) = self.video_threads.get(&display) {
+            t.counters
+                .gdr
+                .enter(std::time::Instant::now(), self.gdr_frames, lane);
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(1),
+                info,
+                "GDR viewer display={display} gdr_start entry=lane"
+            );
+        }
+    }
+
     /// Feeds the live UDP frames the lane has ready (after a UDP event, or after an ACTIVE
     /// marker or SwitchDisplay read on TCP released held ones).
     async fn feed_udp_video(&mut self, peer: &mut Stream) {
@@ -2166,8 +2463,11 @@ impl<T: InvokeUiSession> Remote<T> {
         if bytes > 0 {
             self.data_count.fetch_add(bytes, Ordering::Relaxed);
         }
-        while let Some(vf) = self.udp_video.next_ready() {
-            self.handle_video_frame(vf, peer, true).await;
+        while let Some(f) = self.udp_video.next_ready_timed() {
+            if f.gdr_entry {
+                self.gdr_enter(f.vf.display as usize, true);
+            }
+            self.handle_video_frame(f.vf, peer, true, Some(f.timing)).await;
         }
     }
 
@@ -2190,6 +2490,38 @@ impl<T: InvokeUiSession> Remote<T> {
             .collect();
         if let Some(msg) = fb.build(now, done) {
             allow_err!(peer.send(&msg).await);
+        }
+    }
+
+    /// b23 GDR, after the host's PeerInfo: waves for this round when the host repairs with them
+    /// (Features.gdr) and this viewer takes them (Windows remote control).
+    fn setup_gdr(&mut self, pi: &PeerInfo) {
+        let host = pi.features.as_ref().map_or(0, |f| f.gdr);
+        let on = host > 0 && self.handler.is_default() && crate::client::gdr::viewer_supported();
+        self.gdr_frames = if on { host } else { 0 };
+        self.udp_video.set_gdr(on);
+        if host > 0 {
+            log::info!("GDR viewer host_frames={host} on={on}");
+        }
+    }
+
+    /// b23 GDR: decode threads that failed inside a wave ask for a new one over the lane, or for
+    /// a key frame when no live lane carries the display.
+    async fn gdr_rerequests(&mut self, peer: &mut Stream) {
+        if self.gdr_frames == 0 {
+            return;
+        }
+        let wanted: Vec<usize> = self
+            .video_threads
+            .iter()
+            .filter(|(_, t)| t.counters.gdr.take_wave_wanted())
+            .map(|(d, _)| *d)
+            .collect();
+        for display in wanted {
+            match self.udp_video.gdr_rerequest(display.min(u8::MAX as usize) as u8) {
+                Some(msg) => allow_err!(peer.send(&msg).await),
+                None => self.handler.refresh_video(display as _),
+            }
         }
     }
 
@@ -2219,7 +2551,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     // After a live UDP video lane, a display whose UDP frames did not all
                     // arrive restarts on TCP from a key frame.
                     if self.udp_video.on_tcp_frame(&vf) {
-                        self.handle_video_frame(vf, peer, false).await;
+                        self.handle_video_frame(vf, peer, false, None).await;
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
@@ -2246,6 +2578,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         let peer_platform = pi.platform.clone();
                         self.set_peer_info(&pi);
                         self.setup_video_feedback(&pi);
+                        self.setup_gdr(&pi);
                         if self.handler.is_view_camera() {
                             if !self.check_view_camera_support(&peer_version, &peer_platform) {
                                 self.handler.lc.write().unwrap().handle_peer_info(&pi);
@@ -2698,6 +3031,17 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 Some(message::Union::Misc(misc)) => match misc.union {
                     Some(misc::Union::PointerCaptured(captured)) => {
+                        // The peer sends it on each change; the throttle only bounds a flood.
+                        hbb_common::throttled_log!(
+                            Duration::from_millis(50),
+                            info,
+                            "pointer captured rx: {captured}"
+                        );
+                        if self.pointer_captured && !captured {
+                            self.capture_released_at = Some(Instant::now());
+                        }
+                        self.pointer_captured = captured;
+                        self.sync_playout();
                         self.handler.on_pointer_captured(captured);
                     }
                     Some(misc::Union::TextInputFocus(state)) => {
@@ -2721,6 +3065,13 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.microphone_request = None;
                                 self.microphone_active = true;
                                 self.handler.on_microphone_forwarding("active", "");
+                            } else if self.stop_voice_call_sender.is_none()
+                                && crate::microphone_forwarding::default_input_is_forwarded_sink()
+                            {
+                                self.microphone_request = None;
+                                self.microphone_id = None;
+                                self.handler.on_microphone_forwarding("error", crate::microphone_forwarding::SINK_AS_INPUT);
+                                allow_err!(peer.send(&crate::microphone_forwarding::message(0, false, false, "")).await);
                             } else if self.stop_voice_call_sender.is_none() {
                                 self.stop_voice_call_sender = self.start_microphone_capture(response.request_id);
                                 if self.stop_voice_call_sender.is_some() {
@@ -2947,6 +3298,11 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
+                    if !t.from_client && t.last_delay > 0 {
+                        let rtt = t.last_delay;
+                        let min = self.playout_rtt_min.map_or(rtt, |m| m.min(rtt));
+                        self.playout_rtt_min = Some(min);
+                    }
                     client::latency::on_test_delay(
                         self.video_threads.values().map(|v| client::latency::stream_key(&v.video_queue)),
                         &t,
@@ -3094,6 +3450,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 .flatten()
                 .unwrap_or(false);
         }
+        self.peer_info.vdisplay_follow =
+            crate::client::host_vdisplay_follow(&pi.platform_additions);
     }
 
     async fn handle_back_notification(&mut self, notification: BackNotification) -> bool {
@@ -3369,6 +3727,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let counters: Arc<client::VideoCounters> = Default::default();
         counters.feedback.set_on(self.video_feedback.is_some());
         let pacing = Arc::new(client::PresentPacing::new());
+        pacing.playout.store(self.playout_wanted(), Ordering::Relaxed);
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
@@ -3725,9 +4084,292 @@ const GENTLE_CAP_ALPHA: f64 = 0.3;
 const GENTLE_CAP_MIN_FRAMES: usize = 5;
 // Last-resort refresh: queue_max above gentle_refresh_queue() for this many ticks in a row.
 const GENTLE_REFRESH_TICKS: usize = 3;
+// Game policy (`viewer-game-fps-policy`): it stays on this long after the host's pointer was
+// released, so a buy menu or a short alt-tab does not bring the desktop rules back. The floor is
+// 3/4 of the custom fps; an increase needs GAME_INCREASE_TICKS calm ticks and
+// GAME_INCREASE_GAP_MS since the last change, and goes to min(custom, capacity / headroom).
+const GAME_CAPTURE_HOLD: Duration = Duration::from_secs(120);
+// Smooth playout: a session whose smallest round trip is at least this counts as internet even
+// when it is direct (a VPN, or a direct connection through the rendezvous).
+const PLAYOUT_INTERNET_RTT_MS: u32 = 8;
+const GAME_INCREASE_TICKS: usize = 2;
+const GAME_INCREASE_GAP_MS: u64 = 2000;
+const GAME_CALM_QUEUE_P50: usize = 2;
 
 fn gentle_refresh_queue() -> usize {
     std::cmp::max(30, client::VIDEO_QUEUE_SIZE / 4)
+}
+
+// b30 `h`, client part (B30-SPEC 1.3): while CAP_HOLD is active on a live lane, the lane and the
+// session stream both silent this long show "Connecting..." ...
+const DEAD_PATH_SHOW: std::time::Duration = std::time::Duration::from_secs(2);
+// ... and this long reconnect (the host holds the lane for 5 s as well).
+const DEAD_PATH_RECONNECT: std::time::Duration = std::time::Duration::from_secs(5);
+// b30: a live lane sends a Tick every 50 ms (also while the host is silent); none for this long
+// means the lane ended.
+const LANE_LIVE_GAP: std::time::Duration = std::time::Duration::from_secs(1);
+// The msgbox the dead path shows (Flutter's dialog tag is `<type>-<title>-<text>-<link>`).
+const DEAD_PATH_MSG: (&str, &str, &str) = (
+    "connecting",
+    "Connecting...",
+    "Connection in progress. Please wait.",
+);
+
+/// b30 `h`, client part: what the dead-path rule asks for at one check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadPathStep {
+    Quiet,
+    /// Show "Connecting..." (both silent `DEAD_PATH_SHOW`).
+    Show,
+    /// Traffic is back: take the message down.
+    Hide,
+    /// Both silent `DEAD_PATH_RECONNECT`: reconnect.
+    Reconnect,
+}
+
+/// b30 `h`, client part: the lane and the session stream both silent for 2 s show
+/// "Connecting..."; for 5 s, the round reconnects. Armed only while CAP_HOLD is active on a live
+/// lane (otherwise the b27 rules alone); once shown it stays armed until traffic is back.
+#[derive(Clone, Copy, Debug, Default)]
+struct DeadPath {
+    shown: bool,
+}
+
+impl DeadPath {
+    /// `tcp_at`: the last bytes from the session stream; `lane_at`: the last lane traffic seen.
+    fn step(
+        &mut self,
+        armed: bool,
+        tcp_at: std::time::Instant,
+        lane_at: Option<std::time::Instant>,
+        now: std::time::Instant,
+    ) -> DeadPathStep {
+        if !armed && !self.shown {
+            return DeadPathStep::Quiet;
+        }
+        let heard = lane_at.map_or(tcp_at, |l| l.max(tcp_at));
+        let silent = now.saturating_duration_since(heard);
+        if silent >= DEAD_PATH_RECONNECT {
+            self.shown = false;
+            DeadPathStep::Reconnect
+        } else if silent >= DEAD_PATH_SHOW {
+            if self.shown {
+                DeadPathStep::Quiet
+            } else {
+                self.shown = true;
+                DeadPathStep::Show
+            }
+        } else if self.shown {
+            self.shown = false;
+            DeadPathStep::Hide
+        } else {
+            DeadPathStep::Quiet
+        }
+    }
+
+    /// When `step` must run again if nothing arrives (None: not armed).
+    fn next_check(
+        &self,
+        armed: bool,
+        tcp_at: std::time::Instant,
+        lane_at: Option<std::time::Instant>,
+    ) -> Option<std::time::Instant> {
+        if !armed && !self.shown {
+            return None;
+        }
+        let heard = lane_at.map_or(tcp_at, |l| l.max(tcp_at));
+        Some(heard + if self.shown { DEAD_PATH_RECONNECT } else { DEAD_PATH_SHOW })
+    }
+}
+
+/// b30: what the io_loop follows of a live lane from its events: the 1 ms timer held while it is
+/// live (`windows_net_priority::viewer_timer_guard`, B30-SPEC 1.4, with `rx_timeout_over_p95_us`
+/// logged before and after), and the last lane traffic for the dead path.
+#[derive(Default)]
+struct LaneTrack {
+    /// The last Tick or live frame of a live lane.
+    live_at: Option<std::time::Instant>,
+    /// The last lane traffic the io_loop sees: a live frame, or video datagrams in the counts.
+    heard_at: Option<std::time::Instant>,
+    timer: Option<crate::platform::windows_net_priority::TimerGuard>,
+    /// The guard was asked for on this live lane (it is not asked again until the lane ends).
+    timer_asked: bool,
+    /// The option dropped the guard on this live lane (asked again when it is back on).
+    timer_dropped: bool,
+    /// `rx_timeout_over` p95 (µs) of the last lane window without the timer.
+    over_p95_without: Option<i64>,
+    /// The first window with the timer is still to be logged.
+    after_pending: bool,
+    dead: DeadPath,
+}
+
+impl LaneTrack {
+    /// A lane event, before `ViewerLane::on_event` takes it.
+    fn on_event(&mut self, ev: &crate::udp_video::viewer::ViewerEvent, now: std::time::Instant) {
+        use crate::udp_video::viewer::ViewerEvent;
+        match ev {
+            ViewerEvent::Live(_) => {
+                self.heard_at = Some(now);
+                self.on_live(now);
+            }
+            ViewerEvent::Tick => self.on_live(now),
+            ViewerEvent::Counts(c) if c.datagrams_received > 0 => self.heard_at = Some(now),
+            ViewerEvent::Window(w) => {
+                let p95 = w
+                    .rx_timeout_over
+                    .clone()
+                    .summary()
+                    .map(|(_, p95, _, _)| p95);
+                self.on_window(p95);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_live(&mut self, now: std::time::Instant) {
+        self.live_at = Some(now);
+        if self.timer_asked {
+            return;
+        }
+        self.timer_asked = true;
+        self.timer = crate::platform::windows_net_priority::viewer_timer_guard();
+        let held = self.timer.as_ref().map_or(false, |t| t.is_held());
+        self.after_pending = held;
+        log::info!(
+            "LATENCY net_priority side=viewer lane=live tmr={} rx_timeout_over_p95_us_before={}",
+            match &self.timer {
+                Some(t) if t.is_held() => "on",
+                Some(_) => "failed",
+                None => "off",
+            },
+            p95_text(self.over_p95_without)
+        );
+    }
+
+    fn on_window(&mut self, p95: Option<i64>) {
+        if self.timer.as_ref().map_or(false, |t| t.is_held()) {
+            if self.after_pending && p95.is_some() {
+                self.after_pending = false;
+                log::info!(
+                    "LATENCY net_priority side=viewer tmr=on rx_timeout_over_p95_us_before={} rx_timeout_over_p95_us_after={}",
+                    p95_text(self.over_p95_without),
+                    p95_text(p95)
+                );
+            }
+        } else if p95.is_some() {
+            self.over_p95_without = p95;
+        }
+    }
+
+    /// A live lane now (a Tick within `LANE_LIVE_GAP`).
+    fn live(&self, now: std::time::Instant) -> bool {
+        self.live_at
+            .map_or(false, |t| now.saturating_duration_since(t) < LANE_LIVE_GAP)
+    }
+
+    /// Every status tick: the lane ended (no Tick for `LANE_LIVE_GAP`): the timer goes. Review
+    /// (B30-SPEC 4.3): `enable-viewer-timer-1ms=N` releases a held timer at once; back on, the
+    /// next live event of the lane takes it again.
+    fn on_status_tick(&mut self, now: std::time::Instant) {
+        if self.live_at.is_some() && !self.live(now) {
+            self.lane_ended();
+            return;
+        }
+        self.follow_timer_option(crate::platform::windows_net_priority::viewer_timer_option_on());
+    }
+
+    fn follow_timer_option(&mut self, on: bool) {
+        if !on {
+            if let Some(t) = self.timer.take() {
+                self.after_pending = false;
+                self.timer_dropped = true;
+                log::info!(
+                    "LATENCY net_priority side=viewer tmr={} (option)",
+                    if t.is_held() { "released" } else { "off" }
+                );
+            }
+        } else if std::mem::take(&mut self.timer_dropped) {
+            // Asked again on the next live event of the lane.
+            self.timer_asked = false;
+        }
+    }
+
+    fn lane_ended(&mut self) {
+        self.live_at = None;
+        self.timer_asked = false;
+        self.timer_dropped = false;
+        self.after_pending = false;
+        if let Some(t) = self.timer.take() {
+            log::info!(
+                "LATENCY net_priority side=viewer lane=ended tmr={}",
+                if t.is_held() { "released" } else { "failed" }
+            );
+        }
+    }
+
+    /// The session round ended.
+    fn end_round(&mut self) {
+        self.lane_ended();
+        self.heard_at = None;
+        self.dead = DeadPath::default();
+    }
+}
+
+/// b30 `i`: one outgoing message through the round's lane input: whether it goes on the
+/// session stream itself (false: the lane took it, or it waits in the replay of a fallback),
+/// and the switch messages to send right after it. Without a lane input: TCP, nothing after.
+fn route_input(
+    lane_input: Option<&crate::udp_video::input::LaneInput>,
+    msg: &Message,
+    now: std::time::Instant,
+) -> (Vec<Message>, bool, Vec<Message>) {
+    use crate::udp_video::input::{is_input_barrier, InputRoute};
+    let Some(li) = lane_input else {
+        return (Vec::new(), true, Vec::new());
+    };
+    // Review: a message later input depends on (clipboard, display, resolution) goes after
+    // the lane input sent before it has moved to TCP (marker and replay first), so a paste or
+    // click on the lane never overtakes it.
+    let before = if is_input_barrier(msg) && li.barrier(now) {
+        li.poll(now).map(input_switch_messages).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let on_tcp = li.offer_at(msg, now) == InputRoute::Tcp;
+    let after = li.poll(now).map(input_switch_messages).unwrap_or_default();
+    (before, on_tcp, after)
+}
+
+fn p95_text(p95: Option<i64>) -> String {
+    p95.map_or_else(|| "-".to_owned(), |v| v.to_string())
+}
+
+/// b30 `i`: the messages a lane input switch puts on the session stream, in this order:
+/// `UdpVideoControl{KindInputTcp, input_seq}` and then the replay (unacked lane events and those
+/// offered since the fallback, oldest first), or `UdpVideoControl{KindInputUdp, input_seq}`.
+/// The input state is per connection, so `lane_id` is 0.
+fn input_switch_messages(switch: crate::udp_video::input::InputSwitch) -> Vec<Message> {
+    use crate::udp_video::input::InputSwitch;
+    let (kind, input_seq, replay) = match switch {
+        InputSwitch::ToTcp { first_seq, replay } => {
+            (udp_video_control::Kind::KindInputTcp, first_seq, replay)
+        }
+        InputSwitch::ToUdp { first_seq } => {
+            (udp_video_control::Kind::KindInputUdp, first_seq, Vec::new())
+        }
+    };
+    let mut misc = Misc::new();
+    misc.set_udp_video_control(UdpVideoControl {
+        kind: kind.into(),
+        input_seq,
+        ..Default::default()
+    });
+    let mut marker = Message::new();
+    marker.set_misc(misc);
+    let mut out = Vec::with_capacity(1 + replay.len());
+    out.push(marker);
+    out.extend(replay);
+    out
 }
 
 /// Per-display state of `GentleFpsControl`.
@@ -3766,6 +4408,8 @@ struct GentleFpsControl {
     below_floor_ticks: usize,
     present_low_ticks: usize,
     present_low_shown_sum: f64,
+    // The game policy was on at the last tick past warm-up.
+    game: bool,
 }
 
 /// What one `GentleFpsControl::tick` saw and decided.
@@ -3774,6 +4418,7 @@ struct GentleTick {
     custom: usize,
     target: usize,
     floor: usize,
+    game: bool,
     cap: Option<f64>,
     overload_ticks: usize,
     calm_ticks: usize,
@@ -3788,15 +4433,20 @@ struct GentleTick {
 impl GentleTick {
     fn summary(&self) -> String {
         format!(
-            "custom={} target={} floor={} cap={} overload={}/{} calm={}/{} below_floor={}/{} present_low={}/{} since_change_ms={} decision={} sent={}",
+            "custom={} target={} floor={} game={} cap={} overload={}/{} calm={}/{} below_floor={}/{} present_low={}/{} since_change_ms={} decision={} sent={}",
             self.custom,
             self.target,
             self.floor,
+            self.game as u8,
             self.cap.map_or("-".to_owned(), |c| format!("{:.1}", c)),
             self.overload_ticks,
             GENTLE_DECREASE_TICKS,
             self.calm_ticks,
-            GENTLE_INCREASE_TICKS,
+            if self.game {
+                GAME_INCREASE_TICKS
+            } else {
+                GENTLE_INCREASE_TICKS
+            },
             self.below_floor_ticks,
             GENTLE_BELOW_FLOOR_TICKS,
             self.present_low_ticks,
@@ -3822,6 +4472,7 @@ impl GentleFpsControl {
             below_floor_ticks: 0,
             present_low_ticks: 0,
             present_low_shown_sum: 0.0,
+            game: false,
         }
     }
 
@@ -3847,12 +4498,14 @@ impl GentleFpsControl {
     }
 
     /// One status tick of `tick_ms` with each display's counters. `custom` is the user's fps
-    /// (already defaulted to 30 like the legacy controller).
+    /// (already defaulted to 30 like the legacy controller). `game`: the game policy
+    /// (`viewer-game-fps-policy`) applies this tick.
     fn tick(
         &mut self,
         custom: usize,
         tick_ms: u64,
         counts: &[(usize, client::VideoCountersTick)],
+        game: bool,
     ) -> GentleTick {
         self.ticks += 1;
         self.since_change_ms = self.since_change_ms.saturating_add(tick_ms);
@@ -3867,8 +4520,13 @@ impl GentleFpsControl {
             self.custom = Some(custom);
         }
         let target = self.target.unwrap_or(custom).min(custom);
-        let floor = GENTLE_FLOOR.min(custom);
+        let floor = if game {
+            (custom * 3 / 4).max(GENTLE_FLOOR).min(custom)
+        } else {
+            GENTLE_FLOOR.min(custom)
+        };
         let hard_floor = GENTLE_HARD_FLOOR.min(custom);
+        let calm_queue_p50 = if game { GAME_CALM_QUEUE_P50 } else { 1 };
         let secs = tick_ms.max(1) as f64 / 1000.0;
         let target_f = target as f64;
         let refresh_queue = gentle_refresh_queue();
@@ -3935,8 +4593,13 @@ impl GentleFpsControl {
             let shown = c.displayed() as f64 / secs;
             st.overloaded = c.decoded >= 2 && (st.busy > GENTLE_BUSY_OVERLOAD || backlog);
             // Frames arrive (not a static screen) but most of them are not shown.
-            st.present_low =
-                rx >= target_f * 0.5 && shown < GENTLE_PRESENT_LOW * target_f.min(rx);
+            st.present_low = if game {
+                // Frames the pacer skipped for a newer one are a bursty network, not a slow
+                // display: only the soft renderer's losses count.
+                c.shown >= 2 && (c.displayed() as f64) < GENTLE_PRESENT_LOW * c.shown as f64
+            } else {
+                rx >= target_f * 0.5 && shown < GENTLE_PRESENT_LOW * target_f.min(rx)
+            };
             overloaded |= st.overloaded;
             if st.present_low {
                 shown_min = Some(shown_min.map_or(shown, |m: f64| m.min(shown)));
@@ -3948,8 +4611,8 @@ impl GentleFpsControl {
                 let calm = !st.overloaded
                     && !st.present_low
                     && st.busy < GENTLE_BUSY_CALM
-                    && c.queue_p50 <= 1
-                    && shown >= rx * 0.9
+                    && c.queue_p50 <= calm_queue_p50
+                    && (game || shown >= rx * 0.9)
                     && st
                         .cap
                         .map_or(false, |cap| cap >= target_f * GENTLE_CALM_HEADROOM);
@@ -3962,6 +4625,7 @@ impl GentleFpsControl {
             custom,
             target,
             floor,
+            game,
             cap: cap_min,
             decision: "keep",
             refresh,
@@ -3973,6 +4637,8 @@ impl GentleFpsControl {
             out.since_change_ms = self.since_change_ms;
             return out;
         }
+        let game_entry = game && !self.game;
+        self.game = game;
         self.overload_ticks = if overloaded { self.overload_ticks + 1 } else { 0 };
         self.calm_ticks = if calm { self.calm_ticks + 1 } else { 0 };
         self.below_floor_ticks = match cap_min {
@@ -4028,6 +4694,21 @@ impl GentleFpsControl {
             } else {
                 out.decision = "present-at-floor";
             }
+        } else if let Some(fps) = cap_min
+            .map(|cap| custom.min((cap / GENTLE_CALM_HEADROOM) as usize))
+            .filter(|fps| game_entry && !overloaded && *fps > target)
+        {
+            new = Some(fps);
+            out.decision = "game-entry";
+        } else if game
+            && self.calm_ticks >= GAME_INCREASE_TICKS
+            && self.since_change_ms >= GAME_INCREASE_GAP_MS
+            && target < custom
+        {
+            self.calm_ticks = 0;
+            let by_cap = cap_min.map_or(0, |cap| (cap / GENTLE_CALM_HEADROOM) as usize);
+            new = Some(custom.min(by_cap.max(target + GENTLE_INCREASE_MIN)));
+            out.decision = "increase";
         } else if self.calm_ticks >= GENTLE_INCREASE_TICKS
             && self.since_change_ms >= GENTLE_INCREASE_GAP_MS
             && target < custom
@@ -4329,12 +5010,23 @@ mod gentle_fps_tests {
         ctl: &mut GentleFpsControl,
         custom: usize,
         n: usize,
+        f: impl FnMut(usize) -> client::VideoCountersTick,
+    ) -> Vec<(usize, usize)> {
+        run_as(ctl, custom, n, false, f)
+    }
+
+    // `run` with the game policy on or off.
+    fn run_as(
+        ctl: &mut GentleFpsControl,
+        custom: usize,
+        n: usize,
+        game: bool,
         mut f: impl FnMut(usize) -> client::VideoCountersTick,
     ) -> Vec<(usize, usize)> {
         let mut sent = Vec::new();
         for i in 0..n {
             let fps = ctl.target.unwrap_or(custom);
-            let out = ctl.tick(custom, 1000, &[(0, f(fps))]);
+            let out = ctl.tick(custom, 1000, &[(0, f(fps))], game);
             if let Some(fps) = out.send {
                 sent.push((i, fps));
             }
@@ -4449,7 +5141,7 @@ mod gentle_fps_tests {
         let mut refreshes = Vec::new();
         for i in 0..6 {
             let qmax = if i < 4 { 100 } else { 10 };
-            let out = ctl.tick(60, 1000, &[(0, tick(60, 60, 60, 500, 0, qmax))]);
+            let out = ctl.tick(60, 1000, &[(0, tick(60, 60, 60, 500, 0, qmax))], false);
             refreshes.push(out.refresh.len());
         }
         // Three ticks in a row above the threshold, then the count starts again.
@@ -4461,7 +5153,7 @@ mod gentle_fps_tests {
         let mut ctl = GentleFpsControl::new(true);
         run(&mut ctl, 60, 4, |fps| tick(fps, fps, fps, 950, 0, 1));
         assert_eq!(ctl.target, Some(51));
-        let out = ctl.tick(30, 1000, &[(0, tick(30, 30, 30, 300, 0, 1))]);
+        let out = ctl.tick(30, 1000, &[(0, tick(30, 30, 30, 300, 0, 1))], false);
         assert_eq!(ctl.target, None);
         assert_eq!(out.target, 30);
         assert_eq!(out.send, None);
@@ -4497,7 +5189,12 @@ mod gentle_fps_tests {
             if lift.is_some() {
                 auto = lift;
             }
-            let out = ctl.tick(custom, 1000, &[(0, tick(custom, custom, custom, 300, 0, 1))]);
+            let out = ctl.tick(
+                custom,
+                1000,
+                &[(0, tick(custom, custom, custom, 300, 0, 1))],
+                false,
+            );
             assert_eq!(host(custom, auto), out.target, "custom {custom}");
         }
         // A custom fps at or below the cap needs no lift: the host takes the lower one.
@@ -4524,5 +5221,415 @@ mod gentle_fps_tests {
         let mut ctl = GentleFpsControl::new(true);
         let sent = run(&mut ctl, 60, 40, |_| tick(2, 2, 2, 30, 0, 1));
         assert!(sent.is_empty(), "{:?}", sent);
+    }
+
+    // Test B over a phone hotspot: frames arrive in clumps, so the pacer shows 35 of 60 while
+    // the decoder is 30 % busy.
+    fn pacer_skips(fps: usize) -> client::VideoCountersTick {
+        tick(fps, fps, 35, 300, 0, 1)
+    }
+
+    #[test]
+    fn game_ignores_pacer_skips() {
+        let mut ctl = GentleFpsControl::new(true);
+        let sent = run_as(&mut ctl, 60, 30, true, pacer_skips);
+        assert!(sent.is_empty(), "{:?}", sent);
+    }
+
+    #[test]
+    fn non_game_unchanged() {
+        // Outside a game the same skips still make a lasting present overload after 10 ticks.
+        let mut ctl = GentleFpsControl::new(true);
+        let sent = run(&mut ctl, 60, 30, pacer_skips);
+        assert_eq!(sent, vec![(11, 42)]);
+    }
+
+    #[test]
+    fn game_recovers_within_seconds() {
+        let mut ctl = GentleFpsControl::new(true);
+        ctl.target = Some(33);
+        ctl.game = true;
+        // Ready at tick 2, two calm ticks: straight to the custom fps, not +10 % steps.
+        let sent = run_as(&mut ctl, 60, 10, true, |fps| limited(130, fps));
+        assert_eq!(sent, vec![(3, 60)]);
+    }
+
+    #[test]
+    fn game_entry_bumps_to_custom() {
+        let mut ctl = GentleFpsControl::new(true);
+        ctl.target = Some(50);
+        assert!(run(&mut ctl, 60, 4, |fps| limited(130, fps)).is_empty());
+        let out = ctl.tick(60, 1000, &[(0, limited(130, 50))], true);
+        assert_eq!((out.decision, out.send), ("game-entry", Some(60)));
+        assert!(out.summary().contains(" game=1 "));
+    }
+
+    #[test]
+    fn game_floor_holds_on_busy_overload() {
+        let mut ctl = GentleFpsControl::new(true);
+        let sent = run_as(&mut ctl, 60, 30, true, |fps| tick(fps, fps, fps, 950, 0, 1));
+        // 3/4 of the custom fps, where outside a game it goes on down to 24.
+        assert_eq!(sent, vec![(3, 51), (5, 45)]);
+    }
+
+    #[test]
+    fn game_ui_lost_still_cuts() {
+        // Soft render: half of the frames handed to the UI never reach the screen.
+        let mut ctl = GentleFpsControl::new(true);
+        let sent = run_as(&mut ctl, 60, 30, true, |fps| client::VideoCountersTick {
+            ui_lost: fps / 2,
+            ..tick(fps, fps, fps, 500, 0, 1)
+        });
+        assert_eq!(sent, vec![(11, 45)]);
+    }
+}
+
+/// b30 client (area 4): lane input routing on the session stream, the dead path, the lane
+/// timer tracking.
+#[cfg(test)]
+mod b30_client_tests {
+    use super::*;
+    use crate::udp_video::input::{InputLink, LaneInput};
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            atomic::{AtomicBool, Ordering as AtOrd},
+            Mutex,
+        },
+        time::{Duration as StdDuration, Instant as StdInstant},
+    };
+
+    #[derive(Default)]
+    struct FakeLink {
+        active: AtomicBool,
+        sent: Mutex<Vec<(u32, Vec<Vec<u8>>)>>,
+    }
+
+    impl InputLink for FakeLink {
+        fn active(&self) -> bool {
+            self.active.load(AtOrd::Relaxed)
+        }
+        fn max_inner(&self) -> usize {
+            998
+        }
+        fn send(&self, first_seq: u32, events: &[Vec<u8>]) {
+            self.sent.lock().unwrap().push((first_seq, events.to_vec()));
+        }
+    }
+
+    impl FakeLink {
+        fn take(&self) -> Vec<(u32, Vec<Vec<u8>>)> {
+            std::mem::take(&mut *self.sent.lock().unwrap())
+        }
+    }
+
+    fn mouse(x: i32) -> Message {
+        let mut m = Message::new();
+        m.set_mouse_event(MouseEvent {
+            x,
+            ..Default::default()
+        });
+        m
+    }
+
+    fn clipboard() -> Message {
+        let mut m = Message::new();
+        m.set_clipboard(Clipboard::default());
+        m
+    }
+
+    /// (kind, input_seq) of a switch marker, None for any other message.
+    fn marker(m: &Message) -> Option<(udp_video_control::Kind, u32)> {
+        match &m.union {
+            Some(message::Union::Misc(misc)) => match &misc.union {
+                Some(misc::Union::UdpVideoControl(c)) => {
+                    Some((c.kind.enum_value().ok()?, c.input_seq))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn x_of(m: &Message) -> Option<i32> {
+        match &m.union {
+            Some(message::Union::MouseEvent(e)) => Some(e.x),
+            _ => None,
+        }
+    }
+
+    /// The host side as B30-SPEC 2.4 describes it (area 1b's `server::lane_input` is the real
+    /// one): TCP input applied unless skipped, lane input by seq while the lane is on.
+    #[derive(Default)]
+    struct Host {
+        lane: bool,
+        next_seq: u32,
+        skip: u32,
+        early: BTreeMap<u32, Vec<u8>>,
+        applied: Vec<i32>,
+    }
+
+    impl Host {
+        fn tcp(&mut self, m: &Message) {
+            match marker(m) {
+                Some((udp_video_control::Kind::KindInputTcp, seq)) => {
+                    self.lane = false;
+                    self.skip = self.next_seq.wrapping_sub(seq);
+                }
+                Some((udp_video_control::Kind::KindInputUdp, seq)) => {
+                    self.lane = true;
+                    self.next_seq = seq;
+                    for (s, e) in std::mem::take(&mut self.early) {
+                        if s == self.next_seq {
+                            self.apply(&e);
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(x) = x_of(m) {
+                        if self.skip > 0 {
+                            self.skip -= 1;
+                        } else {
+                            self.applied.push(x);
+                            self.next_seq = self.next_seq.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn apply(&mut self, e: &[u8]) {
+            let m = Message::parse_from_bytes(e).unwrap();
+            self.applied.push(x_of(&m).unwrap());
+            self.next_seq = self.next_seq.wrapping_add(1);
+        }
+
+        fn lane(&mut self, first: u32, events: &[Vec<u8>]) {
+            for (k, e) in events.iter().enumerate() {
+                let seq = first.wrapping_add(k as u32);
+                if !self.lane {
+                    self.early.insert(seq, e.clone());
+                } else if seq == self.next_seq {
+                    self.apply(e);
+                }
+            }
+        }
+    }
+
+    /// What the io_loop does for one outgoing message: the message itself on TCP (or not),
+    /// then the switch messages.
+    fn send(li: &LaneInput, m: &Message, now: StdInstant, tcp: &mut Vec<Message>) {
+        let (before, on_tcp, after) = route_input(Some(li), m, now);
+        tcp.extend(before);
+        if on_tcp {
+            tcp.push(m.clone());
+        }
+        tcp.extend(after);
+    }
+
+    /// The loop-pass poll.
+    fn pass(li: &LaneInput, now: StdInstant, tcp: &mut Vec<Message>) {
+        if let Some(s) = li.poll(now) {
+            tcp.extend(input_switch_messages(s));
+        }
+    }
+
+    #[test]
+    fn b30_client_input_switch_messages_order() {
+        use crate::udp_video::input::InputSwitch;
+        let out = input_switch_messages(InputSwitch::ToTcp {
+            first_seq: 7,
+            replay: vec![mouse(1), mouse(2)],
+        });
+        assert_eq!(out.len(), 3);
+        assert_eq!(marker(&out[0]), Some((udp_video_control::Kind::KindInputTcp, 7)));
+        assert_eq!((x_of(&out[1]), x_of(&out[2])), (Some(1), Some(2)));
+        let out = input_switch_messages(InputSwitch::ToUdp { first_seq: 9 });
+        assert_eq!(out.len(), 1);
+        assert_eq!(marker(&out[0]), Some((udp_video_control::Kind::KindInputUdp, 9)));
+        // Without a lane input everything goes on TCP as before.
+        assert_eq!(
+            route_input(None, &mouse(0), StdInstant::now()),
+            (Vec::new(), true, Vec::new())
+        );
+    }
+
+    /// Switch sequences: TCP, to the lane, lane death with events in flight (replayed after
+    /// the marker), the 2 s minimum on TCP, back to the lane, and non-input messages always on
+    /// TCP. The host applies every event exactly once and in order.
+    #[test]
+    fn b30_client_input_routing_switch_sequences() {
+        let t0 = StdInstant::now();
+        let ms = |n: u64| t0 + StdDuration::from_millis(n);
+        let link = Arc::new(FakeLink::default());
+        let li = LaneInput::new();
+        li.set_link(Some(link.clone()));
+        let mut tcp = Vec::new();
+        let mut host = Host::default();
+        let mut x = 0;
+        let mut next = |li: &LaneInput, now, tcp: &mut Vec<Message>| {
+            let m = mouse(x);
+            x += 1;
+            send(li, &m, now, tcp);
+        };
+        // No lane yet: TCP, no marker.
+        next(&li, ms(0), &mut tcp);
+        pass(&li, ms(0), &mut tcp);
+        assert_eq!(tcp.len(), 1);
+        // A clipboard is never offered to the lane.
+        send(&li, &clipboard(), ms(1), &mut tcp);
+        assert_eq!(tcp.len(), 2);
+        // The lane comes up: the next pass announces it, exactly once.
+        link.active.store(true, AtOrd::Relaxed);
+        pass(&li, ms(5), &mut tcp);
+        pass(&li, ms(6), &mut tcp);
+        assert_eq!(tcp.len(), 3);
+        assert_eq!(marker(&tcp[2]), Some((udp_video_control::Kind::KindInputUdp, 1)));
+        // Lane events: not on TCP.
+        next(&li, ms(10), &mut tcp);
+        next(&li, ms(20), &mut tcp);
+        assert_eq!(tcp.len(), 3);
+        for t in tcp.drain(..) {
+            host.tcp(&t);
+        }
+        // Only the first lane datagram arrives; the second is lost with the lane.
+        let dg = link.take();
+        host.lane(dg[0].0, &dg[0].1[..1]);
+        // The lane dies with events 1 and 2 unacked (no ack came) and event 3 offered: the
+        // marker says seq 1, the replay is 1, 2, 3; the host applied 1 from the lane already and
+        // skips its replay copy.
+        link.active.store(false, AtOrd::Relaxed);
+        next(&li, ms(30), &mut tcp);
+        assert_eq!(marker(&tcp[0]), Some((udp_video_control::Kind::KindInputTcp, 1)));
+        assert_eq!(
+            tcp[1..].iter().map(|m| x_of(m).unwrap()).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        // On TCP now; a pass while it waits out the 2 s gives nothing.
+        link.active.store(true, AtOrd::Relaxed);
+        next(&li, ms(40), &mut tcp);
+        pass(&li, ms(1_000), &mut tcp);
+        assert_eq!(x_of(tcp.last().unwrap()), Some(4));
+        // After 2 s: back on the lane at seq 5.
+        pass(&li, ms(2_100), &mut tcp);
+        assert_eq!(
+            marker(tcp.last().unwrap()),
+            Some((udp_video_control::Kind::KindInputUdp, 5))
+        );
+        for t in tcp.drain(..) {
+            host.tcp(&t);
+        }
+        next(&li, ms(2_200), &mut tcp);
+        for (first, events) in link.take() {
+            host.lane(first, &events);
+        }
+        assert!(tcp.is_empty());
+        // Review: a clipboard while input is on the lane: the marker and the unacked lane
+        // events (5, applied from the lane, and 6, whose datagram is lost) go on TCP before
+        // it, the input after it on TCP too (no lane event overtakes it); not a fallback
+        // toward the latch.
+        next(&li, ms(2_210), &mut tcp);
+        let lost = link.take();
+        assert_eq!(lost.len(), 1);
+        send(&li, &clipboard(), ms(2_211), &mut tcp);
+        assert_eq!(marker(&tcp[0]), Some((udp_video_control::Kind::KindInputTcp, 5)));
+        assert_eq!((x_of(&tcp[1]), x_of(&tcp[2])), (Some(5), Some(6)));
+        assert!(matches!(
+            tcp[3].union,
+            Some(base::message_proto::message::Union::Clipboard(_))
+        ));
+        assert_eq!(tcp.len(), 4);
+        next(&li, ms(2_212), &mut tcp);
+        assert_eq!(x_of(tcp.last().unwrap()), Some(7));
+        assert!(!li.latched());
+        for t in tcp.drain(..) {
+            host.tcp(&t);
+        }
+        // Every event once, in order.
+        assert_eq!(host.applied, (0..x).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn b30_client_dead_path_timing() {
+        let t0 = StdInstant::now();
+        let ms = |n: u64| t0 + StdDuration::from_millis(n);
+        let mut d = DeadPath::default();
+        // Not armed (no CAP_HOLD, no live lane): the b27 rules alone.
+        assert_eq!(d.step(false, t0, Some(t0), ms(60_000)), DeadPathStep::Quiet);
+        assert_eq!(d.next_check(false, t0, Some(t0)), None);
+        // Armed: both silent from 0.
+        assert_eq!(d.next_check(true, t0, Some(t0)), Some(ms(2_000)));
+        assert_eq!(d.step(true, t0, Some(t0), ms(1_999)), DeadPathStep::Quiet);
+        assert_eq!(d.step(true, t0, Some(t0), ms(2_000)), DeadPathStep::Show);
+        assert_eq!(d.step(true, t0, Some(t0), ms(2_500)), DeadPathStep::Quiet);
+        assert_eq!(d.next_check(true, t0, Some(t0)), Some(ms(5_000)));
+        // The session stream speaks at 3 s: the message goes.
+        assert_eq!(d.step(true, ms(3_000), Some(t0), ms(3_001)), DeadPathStep::Hide);
+        // The lane alone keeps it quiet too (a static screen with TCP stalled is not covered).
+        assert_eq!(d.step(true, t0, Some(ms(4_000)), ms(5_500)), DeadPathStep::Quiet);
+        // Silent from 3 s: shown at 5 s, reconnect at 8 s.
+        assert_eq!(d.step(true, ms(3_000), Some(t0), ms(4_999)), DeadPathStep::Quiet);
+        assert_eq!(d.step(true, ms(3_000), Some(t0), ms(5_000)), DeadPathStep::Show);
+        // Once shown it stays armed (the lane may have stopped meanwhile).
+        assert_eq!(d.step(false, ms(3_000), Some(t0), ms(7_999)), DeadPathStep::Quiet);
+        assert_eq!(d.next_check(false, ms(3_000), Some(t0)), Some(ms(8_000)));
+        assert_eq!(d.step(false, ms(3_000), Some(t0), ms(8_000)), DeadPathStep::Reconnect);
+        // After a reconnect the rule starts over.
+        assert_eq!(d.step(false, ms(3_000), Some(t0), ms(9_000)), DeadPathStep::Quiet);
+        // A long outage checked late reconnects at once, without a Show first.
+        let mut d = DeadPath::default();
+        assert_eq!(d.step(true, t0, None, ms(6_000)), DeadPathStep::Reconnect);
+    }
+
+    #[test]
+    fn b30_client_lane_track_timer_and_heard() {
+        use crate::udp_video::viewer::{RecvWindow, ViewerEvent};
+        let t0 = StdInstant::now();
+        let ms = |n: u64| t0 + StdDuration::from_millis(n);
+        let mut lt = LaneTrack::default();
+        // A window before the lane is live: the "before" value.
+        let mut w = RecvWindow::default();
+        w.rx_timeout_over.push(900);
+        lt.on_event(&ViewerEvent::Window(Box::new(w)), ms(0));
+        assert_eq!(lt.over_p95_without, Some(900));
+        assert!(!lt.live(ms(0)));
+        lt.on_event(&ViewerEvent::Tick, ms(10));
+        assert!(lt.live(ms(10)) && lt.timer_asked);
+        // Asked once per live lane.
+        let held = lt.timer.as_ref().map_or(false, |t| t.is_held());
+        lt.on_event(&ViewerEvent::Tick, ms(60));
+        assert_eq!(lt.timer.as_ref().map_or(false, |t| t.is_held()), held);
+        // A Tick is no traffic; video datagrams are.
+        assert_eq!(lt.heard_at, None);
+        lt.on_event(&ViewerEvent::Counts(Default::default()), ms(70));
+        assert_eq!(lt.heard_at, None);
+        lt.on_event(
+            &ViewerEvent::Counts(crate::video_feedback::viewer::UdpCounts {
+                datagrams_received: 3,
+                ..Default::default()
+            }),
+            ms(80),
+        );
+        assert_eq!(lt.heard_at, Some(ms(80)));
+        // Review: the option turned "N" drops the guard at once; back on, the next live event
+        // asks again.
+        let had = lt.timer.is_some();
+        lt.follow_timer_option(false);
+        assert!(lt.timer.is_none() && lt.timer_asked);
+        lt.on_event(&ViewerEvent::Tick, ms(60));
+        assert!(lt.timer.is_none());
+        lt.follow_timer_option(true);
+        assert_eq!(lt.timer_asked, !had, "asked again only after a guard was dropped");
+        lt.on_event(&ViewerEvent::Tick, ms(60));
+        assert!(lt.timer_asked);
+        assert_eq!(lt.timer.as_ref().map_or(false, |t| t.is_held()), held);
+        // No Tick for 1 s: the lane ended, the timer goes.
+        lt.on_status_tick(ms(1_000));
+        assert!(lt.live(ms(1_000)) || lt.live_at.is_none());
+        lt.on_status_tick(ms(1_061));
+        assert!(lt.live_at.is_none() && lt.timer.is_none() && !lt.timer_asked);
+        lt.end_round();
+        assert_eq!(lt.heard_at, None);
     }
 }

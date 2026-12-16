@@ -15,7 +15,8 @@ use windows::{
         },
     },
 };
-const ROLES: [ERole; 3] = [eConsole, eMultimedia, eCommunications];
+use super::record::{previous_for, real_default, roles_to_recover, RouteRecord, ROLES as ROLE_COUNT};
+const ROLES: [ERole; ROLE_COUNT] = [eConsole, eMultimedia, eCommunications];
 const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
     pid: 14,
@@ -80,8 +81,21 @@ fn set_default(policy: &PolicyConfig, id: &str, role: ERole) -> ResultType<()> {
     }
     Ok(())
 }
+fn record_path() -> std::path::PathBuf {
+    hbb_common::config::Config::path(super::record::FILE_NAME)
+}
+fn save_record(record: &RouteRecord) {
+    if let Err(error) = super::record::save(&record_path(), record) {
+        log::warn!("Could not save the forwarded microphone route record: {error}");
+    }
+}
+fn current_defaults(devices: &IMMDeviceEnumerator) -> [Option<String>; ROLE_COUNT] {
+    ROLES.map(|role| default_id(devices, role).ok())
+}
 pub struct Route {
-    previous: [String; 3],
+    // Per role: the endpoint to put back. None when the role was already on the cable and no
+    // real device is known for it (no interrupted route to take it from, no other role on one).
+    previous: [Option<String>; ROLE_COUNT],
     target: String,
     restored: bool,
 }
@@ -113,18 +127,37 @@ impl Route {
         let target = target.ok_or_else(|| {
             anyhow!("Install VB-CABLE: no active CABLE Output recording endpoint")
         })?;
+        let remembered = super::record::load(&record_path()).unwrap_or_default();
+        let mut current = Vec::with_capacity(ROLE_COUNT);
+        for role in ROLES.iter() {
+            current.push(default_id(&devices, *role)?);
+        }
+        let other_role = real_default(&current, &target);
+        let mut previous: [Option<String>; ROLE_COUNT] = Default::default();
+        for (index, role) in ROLES.iter().enumerate() {
+            previous[index] = previous_for(
+                &current[index],
+                &target,
+                remembered.remembered(&target, index),
+                other_role,
+            );
+            if previous[index].is_none() {
+                log::warn!(
+                    "Default microphone role {} is already the VB-CABLE output and no real microphone is known; it stays there when forwarding stops. Choose a real default recording device in Windows Sound settings",
+                    role.0
+                );
+            }
+        }
         let route = Self {
-            previous: [
-                default_id(&devices, ROLES[0])?,
-                default_id(&devices, ROLES[1])?,
-                default_id(&devices, ROLES[2])?,
-            ],
+            previous,
             target,
             restored: false,
         };
+        // On disk before the switch, so a crash from here on can still be undone at startup.
+        save_record(&route.record(true));
         let switch = || -> ResultType<()> {
-            for (role, previous) in ROLES.iter().zip(&route.previous) {
-                if previous != &route.target {
+            for role in ROLES.iter() {
+                if default_id(&devices, *role)? != route.target {
                     set_default(&policy, &route.target, *role)?;
                 }
                 if default_id(&devices, *role)? != route.target {
@@ -134,7 +167,8 @@ impl Route {
             Ok(())
         };
         if let Err(error) = switch() {
-            route.restore_roles(&devices, &policy);
+            let restored = route.restore_roles(&devices, &policy);
+            save_record(&route.record(!restored));
             return Err(error);
         }
         Ok(route)
@@ -142,8 +176,20 @@ impl Route {
     pub fn output(&self) -> &str {
         "CABLE Input"
     }
-    fn restore_roles(&self, devices: &IMMDeviceEnumerator, policy: &PolicyConfig) {
+    fn record(&self, open: bool) -> RouteRecord {
+        RouteRecord {
+            open,
+            target: self.target.clone(),
+            previous: self.previous.clone(),
+        }
+    }
+    /// False when a role that should go back could not be checked or switched.
+    fn restore_roles(&self, devices: &IMMDeviceEnumerator, policy: &PolicyConfig) -> bool {
+        let mut all = true;
         for (role, previous) in ROLES.iter().zip(&self.previous) {
+            let Some(previous) = previous else {
+                continue;
+            };
             let restore = || -> ResultType<()> {
                 if default_id(devices, *role)? == self.target && previous != &self.target {
                     set_default(policy, previous, *role)?;
@@ -152,25 +198,88 @@ impl Route {
             };
             if let Err(error) = restore() {
                 log::warn!("Could not restore microphone role {}: {error}", role.0);
+                all = false;
             }
         }
+        all
     }
     pub fn restore(&mut self) {
         if self.restored {
             return;
         }
-        let restore = || -> ResultType<()> {
+        let restore = || -> ResultType<bool> {
             let _apartment = Apartment::enter()?;
             let devices: IMMDeviceEnumerator =
                 unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
             let policy: PolicyConfig =
                 unsafe { CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL)? };
-            self.restore_roles(&devices, &policy);
-            Ok(())
+            Ok(self.restore_roles(&devices, &policy))
         };
-        if let Err(error) = restore() {
-            log::warn!("Could not restore forwarded microphone: {error}");
-        }
+        let done = match restore() {
+            Ok(done) => done,
+            Err(error) => {
+                log::warn!("Could not restore forwarded microphone: {error}");
+                false
+            }
+        };
+        // Left open when a role could not go back, so the next server start retries it (the
+        // device may be back by then).
+        save_record(&self.record(!done));
         self.restored = true;
+    }
+}
+
+/// Puts back the default microphone roles a route left on the cable when the process died
+/// before restoring them. Call only while no route is open. Returns false when it should be
+/// tried again later (audio service not ready yet, a device not present yet); the record then
+/// stays open.
+pub fn recover() -> bool {
+    let path = record_path();
+    let Some(record) = super::record::load(&path) else {
+        return true;
+    };
+    if !record.open {
+        return true;
+    }
+    let recover = || -> ResultType<bool> {
+        let _apartment = Apartment::enter()?;
+        let devices: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+        let policy: PolicyConfig = unsafe { CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL)? };
+        let current = current_defaults(&devices);
+        if current.iter().any(Option::is_none) {
+            return Ok(false);
+        }
+        let mut done = true;
+        for (index, previous) in roles_to_recover(&record, &current) {
+            match set_default(&policy, &previous, ROLES[index]) {
+                Ok(()) => log::info!(
+                    "Restored default microphone role {} left on the VB-CABLE output by an interrupted forwarding",
+                    ROLES[index].0
+                ),
+                Err(error) => {
+                    log::warn!(
+                        "Could not restore default microphone role {} after an interrupted forwarding: {error}",
+                        ROLES[index].0
+                    );
+                    done = false;
+                }
+            }
+        }
+        Ok(done)
+    };
+    match recover() {
+        Ok(true) => {
+            save_record(&RouteRecord {
+                open: false,
+                ..record
+            });
+            true
+        }
+        Ok(false) => false,
+        Err(error) => {
+            log::warn!("Could not recover the forwarded microphone route: {error}");
+            false
+        }
     }
 }
