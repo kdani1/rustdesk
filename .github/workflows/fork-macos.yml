@@ -20,7 +20,10 @@ permissions:
   contents: read
 
 env:
-  MAC_RUST_VERSION: "1.81"
+  # The fork's Android-only openxr-sys 0.14 has an edition-2024 manifest, which cargo < 1.85 cannot
+  # even parse while resolving, so the build and the codegen's `cargo metadata` use the toolchain
+  # the fork is built with locally. The codegen tools themselves still install with 1.75.
+  MAC_RUST_VERSION: "1.100"
   BRIDGE_RUST_VERSION: "1.75"
   FLUTTER_MACOS_ARM_VERSION: "3.44.9"
   CARGO_EXPAND_VERSION: "1.0.95"
@@ -67,6 +70,8 @@ jobs:
 
       - name: Run flutter rust bridge
         run: |
+          rustup toolchain install ${{ env.MAC_RUST_VERSION }} --profile minimal --component rustfmt
+          export RUSTUP_TOOLCHAIN=${{ env.MAC_RUST_VERSION }}
           ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
