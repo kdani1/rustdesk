@@ -3078,6 +3078,21 @@ pub fn main_set_common(_key: String, _value: String) {
         }
     }
 
+    #[cfg(target_os = "android")]
+    if _key == "fork-download-apk" {
+        let build = _value.clone();
+        std::thread::spawn(move || {
+            let data = match crate::fork_feed::download_offered_apk(&build) {
+                Ok(p) => serde_json::json!({ "name": "fork_apk_ready", "path": p.to_string_lossy() }),
+                Err(e) => {
+                    log::warn!("fork feed: APK download failed: {e:#}");
+                    serde_json::json!({ "name": "fork_apk_ready", "error": format!("{e:#}") })
+                }
+            };
+            let _ = flutter::push_global_event(flutter::APP_TYPE_MAIN, data.to_string());
+        });
+    }
+
     if _key == "remove-downloader" {
         crate::hbbs_http::downloader::remove(&_value);
     } else if _key == "cancel-downloader" {

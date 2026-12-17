@@ -30,9 +30,11 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.webkit.MimeTypeMap
 import android.util.DisplayMetrics
 import androidx.annotation.RequiresApi
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import com.hjq.permissions.XXPermissions
@@ -857,10 +859,54 @@ class MainActivity : FlutterActivity() {
                     (call.arguments as? Int)?.let { videoTextures?.dispose(it) }
                     result.success(true)
                 }
+                "fork_install_apk" -> {
+                    result.success(installForkApk(call.arguments as? String ?: ""))
+                }
                 else -> {
                     result.error("-1", "No such method", null)
                 }
             }
+        }
+    }
+
+    /**
+     * Fork feed: opens the system installer for the APK src/fork_feed.rs downloaded into
+     * files/fork-update (the folder res/xml/fork_update_paths.xml shares). Only an APK of this
+     * very package is accepted, so the ".latency" variant never installs the normal app beside it.
+     * Returns "ok", "need-permission", "other-package" or "error:<message>".
+     */
+    private fun installForkApk(path: String): String {
+        return try {
+            val dir = File(filesDir, "fork-update").canonicalFile
+            val file = File(path).canonicalFile
+            if (file.parentFile != dir || !file.isFile) {
+                return "error:not a downloaded update"
+            }
+            val info = packageManager.getPackageArchiveInfo(file.path, 0)
+                ?: return "error:cannot read the APK"
+            if (info.packageName != packageName) {
+                return "other-package"
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                !packageManager.canRequestPackageInstalls()
+            ) {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+                return "need-permission"
+            }
+            val uri = FileProvider.getUriForFile(this, "$packageName.forkupdate", file)
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+            "ok"
+        } catch (e: Exception) {
+            Log.e(logTag, "fork_install_apk failed", e)
+            "error:${e.message ?: e.javaClass.simpleName}"
         }
     }
 

@@ -57,6 +57,12 @@ static OFFERED_BUILD: AtomicU32 = AtomicU32::new(0);
 /// not hash it again while the file is still there, and the Install button knows what to verify.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 static DOWNLOADED: std::sync::Mutex<Option<(String, u64, std::path::PathBuf)>> = std::sync::Mutex::new(None);
+/// Android: the offered build, downloaded only when the user taps the notice (a phone may be on
+/// mobile data, so the refresh never downloads it).
+#[cfg(target_os = "android")]
+static ANDROID_OFFER: std::sync::Mutex<Option<Manifest>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "android")]
+static APK_DOWNLOADING: AtomicBool = AtomicBool::new(false);
 const PERIOD_PENDING: Duration = Duration::from_secs(30);
 /// Pending polls at PERIOD_PENDING before slowing down to PERIOD_APPROVED (30 minutes), so a
 /// revoked or forgotten device does not enroll every 30 s for as long as the process lives.
@@ -389,7 +395,7 @@ fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> Resu
         return Ok(());
     }
     // Desktop: download into Downloads/RustDesk-fork, verify size and SHA-256, then offer it.
-    // Android: only the notice; the APK is installed by the owner.
+    // Android: only the notice; the APK is downloaded when the user taps it (download_offered_apk).
     // Every refresh announces the build again (a new UI, or one that missed the first event, then
     // still shows it); only the download and its hash are not repeated while the file is there.
     let mut path = String::new();
@@ -412,6 +418,10 @@ fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> Resu
         };
         path = dst.to_string_lossy().to_string();
     }
+    #[cfg(target_os = "android")]
+    if let Ok(mut o) = ANDROID_OFFER.lock() {
+        *o = Some(m.clone());
+    }
     let url = format!("{UPDATE_URL_PREFIX}{}:{}:{}", m.build, m.version, path);
     *crate::common::SOFTWARE_UPDATE_URL.lock().unwrap() = url.clone();
     #[cfg(feature = "flutter")]
@@ -429,13 +439,16 @@ fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> Resu
     Ok(())
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(target_os = "ios"))]
 fn download(
     get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder,
     m: &Manifest,
 ) -> ResultType<std::path::PathBuf> {
     use hbb_common::sha2::{Digest, Sha256};
     use std::io::{Read, Write};
+    #[cfg(target_os = "android")]
+    let dir = android_update_dir()?;
+    #[cfg(not(target_os = "android"))]
     let dir = hbb_common::directories_next::UserDirs::new()
         .and_then(|u| u.download_dir().map(|d| d.to_path_buf()))
         .unwrap_or_else(std::env::temp_dir)
@@ -501,6 +514,10 @@ fn withdraw_offer() {
     if let Ok(mut d) = DOWNLOADED.lock() {
         *d = None;
     }
+    #[cfg(target_os = "android")]
+    if let Ok(mut o) = ANDROID_OFFER.lock() {
+        *o = None;
+    }
     #[cfg(feature = "flutter")]
     {
         let data = r#"{"name":"check_software_update_finish","url":""}"#.to_owned();
@@ -523,12 +540,67 @@ pub fn install_offered() -> ResultType<()> {
     crate::platform::update_to_verified(path, &sha256, size)
 }
 
+/// `<app data>/files/fork-update`, the only folder res/xml/fork_update_paths.xml (`files-path`)
+/// shares with the package installer. Config::path is under path_provider's documents folder,
+/// `getDir("flutter")` = `<app data>/app_flutter`, which no FileProvider tag can name, so the
+/// APK goes into its sibling `files` (Context.getFilesDir()).
+#[cfg(target_os = "android")]
+fn android_update_dir() -> ResultType<std::path::PathBuf> {
+    let app_dir = Config::path("");
+    let Some(data) = app_dir.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        bail!("no app data folder");
+    };
+    Ok(data.join("files").join("fork-update"))
+}
+
+/// Android, on the user's tap: downloads the offered APK (size and SHA-256 verified) and returns
+/// its path for the installer. `build` is the one the notice showed; a changed offer fails.
+#[cfg(target_os = "android")]
+pub fn download_offered_apk(build: &str) -> ResultType<std::path::PathBuf> {
+    struct Busy;
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            APK_DOWNLOADING.store(false, Ordering::SeqCst);
+        }
+    }
+    if APK_DOWNLOADING.swap(true, Ordering::SeqCst) {
+        bail!("download already running");
+    }
+    let _busy = Busy;
+    let Some(m) = ANDROID_OFFER.lock().ok().and_then(|o| o.clone()) else {
+        bail!("no update offered");
+    };
+    if parse_build(build) != m.build {
+        bail!("the offered build changed, try again");
+    }
+    let (client, base, id, key) = history_feed()?;
+    let get = |path: &str| {
+        client
+            .get(format!("{base}{path}"))
+            .header("X-Device-Id", &id)
+            .header("Authorization", format!("Bearer {key}"))
+    };
+    let dst = download(&get, &m)?;
+    // Older APKs are no longer needed once the offered one is verified.
+    if let (Some(dir), Some(name)) = (dst.parent(), dst.file_name()) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                if e.file_name() != name {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+    log::info!("fork feed: APK of build {} ready", m.build);
+    Ok(dst)
+}
+
 fn sha256_hex(data: &[u8]) -> String {
     use hbb_common::sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(data))
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(target_os = "ios"))]
 fn file_matches(p: &std::path::Path, m: &Manifest) -> bool {
     use hbb_common::sha2::{Digest, Sha256};
     use std::io::Read;

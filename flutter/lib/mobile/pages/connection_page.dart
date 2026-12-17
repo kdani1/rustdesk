@@ -128,9 +128,24 @@ class _ConnectionPageState extends State<ConnectionPage> {
   /// UI for software update.
   /// If _updateUrl] is not empty, shows a button to update the software.
   Widget _buildUpdateUI(String updateUrl) {
-    // Fork feed: notice only, the APK is installed by the owner.
+    // Fork feed: on Android a tap downloads the APK and opens the installer; elsewhere a notice.
     if (updateUrl.startsWith('fork-build:')) {
       final parts = updateUrl.substring('fork-build:'.length).split(':');
+      if (isAndroid) {
+        final build = parts.isNotEmpty ? parts[0] : '';
+        return InkWell(
+            onTap: () => _installForkBuild(build),
+            child: Container(
+                alignment: AlignmentDirectional.center,
+                width: double.infinity,
+                color: Colors.pinkAccent,
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Text(
+                    "${translate('fork-new-build-tip')} b$build${parts.length > 1 ? ' (${parts[1]})' : ''}\n${translate('fork-tap-to-install-tip')}",
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        color: Colors.white, fontWeight: FontWeight.bold))));
+      }
       return Container(
           alignment: AlignmentDirectional.center,
           width: double.infinity,
@@ -164,6 +179,54 @@ class _ConnectionPageState extends State<ConnectionPage> {
                 child: Text(translate('Download new version'),
                     style: const TextStyle(
                         color: Colors.white, fontWeight: FontWeight.bold))));
+  }
+
+  /// Static so a rebuilt page does not start a second download.
+  static bool _forkApkBusy = false;
+
+  /// Fork feed (Android): src/fork_feed.rs downloads the offered APK, then
+  /// MainActivity's "fork_install_apk" opens the system installer.
+  Future<void> _installForkBuild(String build) async {
+    if (_forkApkBusy) return;
+    _forkApkBusy = true;
+    const event = 'fork_apk_ready';
+    const handler = 'fork-install';
+    platformFFI.registerEventHandler(event, handler, (evt) async {
+      platformFFI.unregisterEventHandler(event, handler);
+      try {
+        final error = evt['error'];
+        if (error != null) {
+          showToast('${translate('Failed')}: $error');
+          return;
+        }
+        final res = await gFFI.invokeMethodWithResult<String>(
+            'fork_install_apk', evt['path'] ?? '');
+        if (res == 'need-permission') {
+          showToast(translate('fork-install-permission-tip'),
+              timeout: const Duration(seconds: 6));
+        } else if (res == 'other-package') {
+          showToast(translate('fork-other-package-tip'),
+              timeout: const Duration(seconds: 6));
+        } else if (res != 'ok') {
+          final msg = (res ?? '').startsWith('error:')
+              ? res!.substring('error:'.length)
+              : (res ?? '');
+          showToast('${translate('Failed')}: $msg');
+        }
+      } catch (e) {
+        showToast('${translate('Failed')}: $e');
+      } finally {
+        _forkApkBusy = false;
+      }
+    }, replace: true);
+    showToast(translate('fork-downloading-tip'));
+    try {
+      await bind.mainSetCommon(key: 'fork-download-apk', value: build);
+    } catch (e) {
+      platformFFI.unregisterEventHandler(event, handler);
+      _forkApkBusy = false;
+      showToast('${translate('Failed')}: $e');
+    }
   }
 
   /// UI for the remote ID TextField.

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only <app data>/files/fork-update, where src/fork_feed.rs (android_update_dir) writes the APK. -->
+<paths>
+    <files-path
+        name="fork_update"
+        path="fork-update/" />
+</paths>

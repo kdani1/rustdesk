@@ -20,6 +20,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Fork feed: one-tap update from the APK downloaded into files/fork-update. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Quest game mode (XrActivity): head tracking is used but not required, the 2D panel
          stays the app's main surface. The OpenXR loader AAR merges in its own permissions
@@ -160,6 +162,19 @@
         <service
             android:name=".FloatingWindowService"
             android:enabled="true" />
+
+        <!-- Fork feed: hands the downloaded update APK to the package installer
+             (MainActivity.installForkApk). The authority follows applicationId, so the
+             ".latency" variant has its own and both can be installed side by side. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.forkupdate"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/fork_update_paths" />
+        </provider>
 
         <!--
  Don't delete the meta-data below.
