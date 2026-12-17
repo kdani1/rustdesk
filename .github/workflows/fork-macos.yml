@@ -1,0 +1,282 @@
+# Fork: macOS arm64 build signed with the fork's self-signed identity, uploaded only encrypted
+# (the repository is public and the build carries the self-hosted server values).
+# Modelled on build-for-macOS (aarch64) in flutter-build.yml and its bridge in bridge.yml.
+name: Fork macOS arm64
+
+on:
+  push:
+    branches: [ci/fork-macos]
+  workflow_dispatch:
+    inputs:
+      fork-build:
+        description: FORK_BUILD baked into the app
+        default: "45"
+
+concurrency:
+  group: fork-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  MAC_RUST_VERSION: "1.81"
+  BRIDGE_RUST_VERSION: "1.75"
+  FLUTTER_MACOS_ARM_VERSION: "3.44.9"
+  CARGO_EXPAND_VERSION: "1.0.95"
+  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VERSION: "1.5.5"
+  FORK_BUILD: ${{ inputs.fork-build || '45' }}
+
+jobs:
+  bridge:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang cmake curl gcc git g++ libclang-dev libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.BRIDGE_RUST_VERSION }}
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: fork-bridge
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_MACOS_ARM_VERSION }}
+          cache: true
+
+      - name: Install flutter rust bridge deps
+        run: |
+          cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
+          cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+          cd flutter && flutter pub get --enforce-lockfile
+
+      - name: Run flutter rust bridge
+        run: |
+          ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fork-bridge
+          retention-days: 1
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+            ./flutter/macos/Runner/bridge_generated.h
+
+  macos-arm64:
+    runs-on: macos-26
+    needs: [bridge]
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install build runtime
+        run: |
+          brew install create-dmg gnu-sed
+          command -v pkg-config &>/dev/null || brew install pkg-config
+
+      - name: Install NASM
+        run: |
+          wget -q https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          echo "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm-2.16.03-macosx.zip" | shasum -a 256 -c -
+          unzip -q nasm-2.16.03-macosx.zip
+          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+          nasm --version
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_MACOS_ARM_VERSION }}
+          cache: true
+
+      - name: Keep CocoaPods for Flutter 3.44
+        run: flutter config --no-enable-swift-package-manager
+
+      - name: Workaround for flutter issue
+        run: |
+          cd "$(dirname "$(which flutter)")"
+          # https://github.com/flutter/flutter/issues/133533
+          sed -i '' -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' ../packages/flutter/lib/src/scheduler/binding.dart
+
+      - name: Patch RustDesk sources for Flutter 3.44
+        run: |
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.MAC_RUST_VERSION }}
+          targets: aarch64-apple-darwin
+          components: "rustfmt"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: fork-bridge
+          path: ./
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: fork-aarch64-apple-darwin
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+        run: |
+          if ! $VCPKG_ROOT/vcpkg install --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do echo "$_1:"; cat "$_1"; done
+            exit 1
+          fi
+
+      - name: Save vcpkg binary cache
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: fork-aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: fork-macos-arm64
+
+      - name: Build rustdesk
+        env:
+          RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
+          RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+          RELAY_SERVER: ${{ secrets.RELAY_SERVER }}
+          FORK_FEED_URL: ${{ secrets.FORK_FEED_URL }}
+          FORK_FEED_CERT_B64: ${{ secrets.FORK_FEED_CERT_B64 }}
+        run: |
+          set +x
+          MIN_MACOS_VERSION="12.3"
+          sed -i '' -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+          sed -i '' -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+          sed -i '' -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+          sed -i '' -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
+          export MACOSX_DEPLOYMENT_TARGET="${MIN_MACOS_VERSION}"
+          # The fork commits Cargo.toml changes without their Cargo.lock update; let cargo add the
+          # missing entries here (existing ones stay pinned) so build.py's --locked build passes.
+          cargo metadata --format-version 1 > /dev/null
+          ./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit
+          for v in RENDEZVOUS_SERVER FORK_FEED_URL; do
+            if ! LC_ALL=C grep -qF -- "${!v}" target/release/liblibrustdesk.dylib; then
+              echo "::error::$v is not baked into liblibrustdesk.dylib"
+              exit 1
+            fi
+          done
+
+      - name: Sign the app with the fork identity
+        timeout-minutes: 15
+        env:
+          MACI_P12_B64: ${{ secrets.MACI_P12_B64 }}
+          MACI_P12_PASSWORD: ${{ secrets.MACI_P12_PASSWORD }}
+        run: |
+          set +x
+          set -euo pipefail
+          app=./flutter/build/macos/Build/Products/Release/RustDesk.app
+          kc="$RUNNER_TEMP/fork-signing.keychain-db"
+          p12="$RUNNER_TEMP/fork-signing.p12"
+          kc_pass="$(openssl rand -hex 24)"
+          printf '%s' "$MACI_P12_B64" | base64 --decode > "$p12"
+          security create-keychain -p "$kc_pass" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kc_pass" "$kc"
+          security import "$p12" -k "$kc" -P "$MACI_P12_PASSWORD" -T /usr/bin/codesign -f pkcs12
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          openssl pkcs12 -in "$p12" -clcerts -nokeys -passin env:MACI_P12_PASSWORD -legacy -out "$RUNNER_TEMP/fork-signing.crt" 2>/dev/null \
+            || openssl pkcs12 -in "$p12" -clcerts -nokeys -passin env:MACI_P12_PASSWORD -out "$RUNNER_TEMP/fork-signing.crt"
+          rm -f "$p12"
+          # Trust only matters for Gatekeeper/`spctl`; codesign signs with an untrusted identity too.
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/fork-signing.crt" || echo "::warning::could not mark the cert trusted on the runner"
+          identity="$(openssl x509 -in "$RUNNER_TEMP/fork-signing.crt" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')"
+          echo "Signing identity SHA-1: $identity"
+          security find-identity -p codesigning "$kc"
+
+          sign_all() {
+            local args=(--force --sign "$identity" "$@")
+            while IFS= read -r -d '' code; do
+              if file -b "$code" | grep -q 'Mach-O'; then codesign "${args[@]}" "$code"; fi
+            done < <(find "$app/Contents/Frameworks" -type f -print0)
+            while IFS= read -r -d '' fw; do codesign "${args[@]}" "$fw"; done \
+              < <(find "$app/Contents/Frameworks" -depth -type d -name '*.framework' -print0)
+            if [ -f "$app/Contents/MacOS/service" ]; then codesign "${args[@]}" "$app/Contents/MacOS/service"; fi
+            codesign "${args[@]}" --generate-entitlement-der --entitlements ./flutter/macos/Runner/Release.entitlements "$app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+          }
+
+          mode="hardened runtime"
+          sign_all --options runtime
+          if ! reported="$("$app/Contents/MacOS/RustDesk" --version 2>&1)"; then
+            echo "::warning::app does not start with hardened runtime under the self-signed identity ($reported); re-signing without --options runtime"
+            mode="no hardened runtime"
+            sign_all
+            reported="$("$app/Contents/MacOS/RustDesk" --version 2>&1)"
+          fi
+          echo "RustDesk --version: $reported"
+          codesign -dvv "$app" 2>&1 | grep -E 'Authority|TeamIdentifier|flags|Identifier=' || true
+          echo "### Signed ($mode) with SHA-1 $identity, version $reported, FORK_BUILD $FORK_BUILD" >> "$GITHUB_STEP_SUMMARY"
+          security delete-keychain "$kc" || true
+
+      - name: Create dmg
+        run: |
+          CREATE_DMG="$(readlink -f "$(command -v create-dmg)")"
+          sed -i '' -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
+          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 "rustdesk-${VERSION}-b${FORK_BUILD}-aarch64.dmg" ./flutter/build/macos/Build/Products/Release/RustDesk.app
+
+      - name: Encrypt dmg
+        env:
+          MACI_ARTIFACT_PASS: ${{ secrets.MACI_ARTIFACT_PASS }}
+        run: |
+          set +x
+          set -euo pipefail
+          dmg="rustdesk-${VERSION}-b${FORK_BUILD}-aarch64.dmg"
+          mkdir -p out
+          shasum -a 256 "$dmg" | tee out/dmg.sha256
+          "$(brew --prefix openssl@3)/bin/openssl" enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -pass env:MACI_ARTIFACT_PASS -in "$dmg" -out "out/$dmg.enc"
+          rm -f "$dmg"
+          ls -la out
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fork-macos-arm64-b${{ env.FORK_BUILD }}-enc
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            out/*.enc
+            out/dmg.sha256
