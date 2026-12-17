@@ -2566,9 +2566,12 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 
 /// Self-hosted server built in at compile time, for private builds that must not carry the
 /// address in the source: environment variables `RENDEZVOUS_SERVER`, `RS_PUB_KEY` and
-/// optionally `RELAY_SERVER` (empty or unset: none). They become default settings
-/// (`custom-rendezvous-server`, `key`, `relay-server`): used while the user has not set the
-/// option, overridden by a custom client config, and the user can still change them.
+/// optionally `RELAY_SERVER` (empty or unset: none). Each is written into the config
+/// (`custom-rendezvous-server`, `key`, `relay-server`) when the config has no value for it, so
+/// the user can still change them. They are stored rather than kept as default settings:
+/// saving the options drops every value equal to its default, and other programs that read the
+/// same config without these values built in (the rustdesk-agent MCP, older builds) then fell
+/// back to the public server.
 pub fn apply_build_time_server() {
     fn non_empty(v: Option<&'static str>) -> Option<&'static str> {
         v.map(str::trim).filter(|v| !v.is_empty())
@@ -2576,13 +2579,17 @@ pub fn apply_build_time_server() {
     let Some(server) = non_empty(option_env!("RENDEZVOUS_SERVER")) else {
         return;
     };
-    let mut defaults = config::DEFAULT_SETTINGS.write().unwrap();
-    defaults.insert("custom-rendezvous-server".to_owned(), server.to_owned());
+    let mut values = vec![("custom-rendezvous-server", server)];
     if let Some(key) = non_empty(option_env!("RS_PUB_KEY")) {
-        defaults.insert("key".to_owned(), key.to_owned());
+        values.push(("key", key));
     }
     if let Some(relay) = non_empty(option_env!("RELAY_SERVER")) {
-        defaults.insert("relay-server".to_owned(), relay.to_owned());
+        values.push(("relay-server", relay));
+    }
+    for (k, v) in values {
+        if Config::get_option(k).is_empty() {
+            Config::set_option(k.to_owned(), v.to_owned());
+        }
     }
 }
 
