@@ -51,10 +51,16 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(900);
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static LOOP_STARTED: AtomicBool = AtomicBool::new(false);
-/// The build last offered to the UI, so the periodic refresh does not re-hash the download or
-/// re-send the update event every few minutes.
+/// The build last offered to the UI (only for logging a new offer once).
 static OFFERED_BUILD: AtomicU32 = AtomicU32::new(0);
+/// Desktop: the verified download of the offered build, so the periodic refresh does not hash
+/// it again while the file is still there.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static DOWNLOADED: std::sync::Mutex<Option<(u32, std::path::PathBuf)>> = std::sync::Mutex::new(None);
 const PERIOD_PENDING: Duration = Duration::from_secs(30);
+/// Pending polls at PERIOD_PENDING before slowing down to PERIOD_APPROVED (30 minutes), so a
+/// revoked or forgotten device does not enroll every 30 s for as long as the process lives.
+const FAST_PENDING_POLLS: u32 = 60;
 const PERIOD_ERROR: Duration = Duration::from_secs(60);
 const PERIOD_APPROVED: Duration = Duration::from_secs(300);
 
@@ -250,14 +256,19 @@ fn refresh_now() {
     }
 }
 
-/// How long the periodic loop waits before the next refresh, by the last stored status.
-pub fn next_period(status: &str) -> Duration {
-    if status == "approved" {
+/// How long the periodic loop waits before the next refresh, by the last stored status and the
+/// number of pending polls in a row so far.
+pub fn next_period(status: &str, pending_polls: u32) -> Duration {
+    if status == "pending" {
+        if pending_polls < FAST_PENDING_POLLS {
+            PERIOD_PENDING
+        } else {
+            PERIOD_APPROVED
+        }
+    } else if status == "approved" {
         PERIOD_APPROVED
-    } else if status.is_empty() || status.starts_with("error") {
-        PERIOD_ERROR
     } else {
-        PERIOD_PENDING
+        PERIOD_ERROR
     }
 }
 
@@ -265,10 +276,18 @@ fn start_loop() {
     if LOOP_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| loop {
-        std::thread::sleep(next_period(&LocalConfig::get_option(OPTION_STATUS)));
-        if !RUNNING.swap(true, Ordering::SeqCst) {
-            refresh_now();
+    std::thread::spawn(|| {
+        let mut pending_polls = 0u32;
+        loop {
+            let status = LocalConfig::get_option(OPTION_STATUS);
+            pending_polls = if status == "pending" { pending_polls.saturating_add(1) } else { 0 };
+            std::thread::sleep(next_period(&status, pending_polls));
+            if !RUNNING.swap(true, Ordering::SeqCst) {
+                // A panic in one refresh must not end the loop (RUNNING is reset by its guard).
+                if std::panic::catch_unwind(refresh_now).is_err() {
+                    log::warn!("fork feed: refresh panicked");
+                }
+            }
         }
     });
 }
@@ -354,21 +373,28 @@ fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> Resu
     if !offer(&m, fork_build()) {
         return Ok(());
     }
-    let marker = format!("{UPDATE_URL_PREFIX}{}:", m.build);
-    if OFFERED_BUILD.load(Ordering::SeqCst) == m.build
-        && crate::common::SOFTWARE_UPDATE_URL
-            .lock()
-            .unwrap()
-            .starts_with(&marker)
-    {
-        return Ok(()); // already offered by this process
-    }
     // Desktop: download into Downloads/RustDesk-fork, verify size and SHA-256, then offer it.
     // Android: only the notice; the APK is installed by the owner.
+    // Every refresh announces the build again (a new UI, or one that missed the first event, then
+    // still shows it); only the download and its hash are not repeated while the file is there.
     let mut path = String::new();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let dst = download(get, &m)?;
+        let cached = DOWNLOADED
+            .lock()
+            .ok()
+            .and_then(|d| d.clone())
+            .filter(|(b, p)| *b == m.build && p.is_file());
+        let dst = match cached {
+            Some((_, p)) => p,
+            None => {
+                let p = download(get, &m)?;
+                if let Ok(mut d) = DOWNLOADED.lock() {
+                    *d = Some((m.build, p.clone()));
+                }
+                p
+            }
+        };
         path = dst.to_string_lossy().to_string();
     }
     let url = format!("{UPDATE_URL_PREFIX}{}:{}:{}", m.build, m.version, path);
@@ -382,8 +408,9 @@ fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> Resu
             let _ = crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, data);
         }
     }
-    OFFERED_BUILD.store(m.build, Ordering::SeqCst);
-    log::info!("fork feed: build {} ({}) offered", m.build, m.version);
+    if OFFERED_BUILD.swap(m.build, Ordering::SeqCst) != m.build {
+        log::info!("fork feed: build {} ({}) offered", m.build, m.version);
+    }
     Ok(())
 }
 
@@ -518,10 +545,13 @@ mod tests {
 
     #[test]
     fn refresh_period_follows_the_status() {
-        assert_eq!(next_period("approved"), PERIOD_APPROVED);
-        assert_eq!(next_period("pending"), PERIOD_PENDING);
-        assert_eq!(next_period("error: enroll: HTTP 500"), PERIOD_ERROR);
-        assert_eq!(next_period(""), PERIOD_ERROR);
+        assert_eq!(next_period("approved", 0), PERIOD_APPROVED);
+        assert_eq!(next_period("pending", 1), PERIOD_PENDING);
+        assert_eq!(next_period("pending", FAST_PENDING_POLLS - 1), PERIOD_PENDING);
+        assert_eq!(next_period("pending", FAST_PENDING_POLLS), PERIOD_APPROVED);
+        assert_eq!(next_period("error: enroll: HTTP 500", 0), PERIOD_ERROR);
+        assert_eq!(next_period("", 0), PERIOD_ERROR);
+        assert_eq!(next_period("revoked", 0), PERIOD_ERROR);
     }
 
     #[test]
