@@ -849,5 +849,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("fork-feed-pending-tip", "Ez az eszköz jóváhagyásra vár. A szerveren futtasd:"),
         ("fork-new-build-tip", "Új saját build érhető el:"),
         ("fork-recent-delete-local-only-tip", "Csak ezen az eszközön törölve. A közös előzményekből csak admin eszközről vagy az otthoni hálózatról lehet törölni."),
+        ("fork-tap-to-install-tip", "Koppints a letöltéshez és telepítéshez"),
+        ("fork-downloading-tip", "A frissítés letöltése ..."),
+        ("fork-install-permission-tip", "A most megnyílt beállításokban engedélyezd, hogy a RustDesk alkalmazásokat telepítsen, majd koppints újra az értesítésre."),
+        ("fork-other-package-tip", "Ez az alkalmazásváltozat nem a saját csatornáról frissül, telepítsd kézzel."),
     ].iter().cloned().collect();
 }

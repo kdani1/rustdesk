@@ -299,5 +299,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("fork-feed-pending-tip", "This device is waiting for approval. On your server run:"),
         ("fork-new-build-tip", "New fork build ready:"),
         ("fork-recent-delete-local-only-tip", "Deleted on this device only. Only an admin device or a device on the home network can delete from the shared history."),
+        ("fork-tap-to-install-tip", "Tap to download and install"),
+        ("fork-downloading-tip", "Downloading the update ..."),
+        ("fork-install-permission-tip", "Allow RustDesk to install apps in the settings that just opened, then tap the notice again."),
+        ("fork-other-package-tip", "This app variant is not updated from the feed; install it manually."),
     ].iter().cloned().collect();
 }
