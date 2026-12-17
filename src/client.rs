@@ -4573,6 +4573,8 @@ impl LoginConfigHandler {
         }
         // no matter if change, for update file time
         self.save_config(config);
+        #[cfg(not(target_os = "ios"))]
+        crate::fork_history::on_connected(&self.id);
         self.supported_encoding = pi.encoding.clone().unwrap_or_default();
         log::info!("peer info supported_encoding:{:?}", self.supported_encoding);
     }

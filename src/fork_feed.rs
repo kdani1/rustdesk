@@ -344,6 +344,7 @@ fn refresh() -> ResultType<()> {
     let devices = parse_devices(&rsp.bytes()?, &id)?;
     LocalConfig::set_option(OPTION_DEVICES.to_owned(), serde_json::to_string(&devices)?);
     LocalConfig::set_option(OPTION_STATUS.to_owned(), "approved".to_owned());
+    crate::fork_history::sync_after_refresh(&client, &base, &id, &key);
 
     // The update check must not turn a working device list into an error banner.
     let update = check_update(&get);
@@ -358,6 +359,16 @@ fn refresh() -> ResultType<()> {
         },
     );
     Ok(())
+}
+
+/// The feed connection of an approved device for src/fork_history.rs: client, base URL, ID, key.
+pub(crate) fn history_feed() -> ResultType<(reqwest::blocking::Client, String, String, String)> {
+    let id = own_id();
+    if id.is_empty() {
+        bail!("no ID yet");
+    }
+    let base = FEED_URL.unwrap_or_default().trim_end_matches('/').to_owned();
+    Ok((client()?, base, id, device_key()?))
 }
 
 fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> ResultType<()> {

@@ -848,5 +848,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Native stream resolution", "Natív stream-felbontás"),
         ("fork-feed-pending-tip", "Ez az eszköz jóváhagyásra vár. A szerveren futtasd:"),
         ("fork-new-build-tip", "Új saját build érhető el:"),
+        ("fork-recent-delete-local-only-tip", "Csak ezen az eszközön törölve. A közös előzményekből csak admin eszközről vagy az otthoni hálózatról lehet törölni."),
     ].iter().cloned().collect();
 }

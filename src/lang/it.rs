@@ -846,5 +846,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Smooth", ""),
         ("Low latency", ""),
         ("Native stream resolution", ""),
+        ("fork-recent-delete-local-only-tip", ""),
    ].iter().cloned().collect();
 }

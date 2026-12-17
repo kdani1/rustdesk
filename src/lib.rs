@@ -19,6 +19,9 @@ mod lan;
 /// Fork-only: own device list and update channel (see src/fork_feed.rs).
 #[cfg(not(target_os = "ios"))]
 pub mod fork_feed;
+/// Fork-only: Recent sessions shared through the feed (see src/fork_history.rs).
+#[cfg(not(target_os = "ios"))]
+pub mod fork_history;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;
 #[cfg(not(any(target_os = "ios")))]
