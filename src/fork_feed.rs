@@ -53,10 +53,10 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static LOOP_STARTED: AtomicBool = AtomicBool::new(false);
 /// The build last offered to the UI (only for logging a new offer once).
 static OFFERED_BUILD: AtomicU32 = AtomicU32::new(0);
-/// Desktop: the verified download of the offered file (keyed by its published SHA-256), so the periodic refresh does not hash
-/// it again while the file is still there.
+/// Desktop: the verified download of the offered file (published SHA-256, size, local path), so the periodic refresh does
+/// not hash it again while the file is still there, and the Install button knows what to verify.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-static DOWNLOADED: std::sync::Mutex<Option<(String, std::path::PathBuf)>> = std::sync::Mutex::new(None);
+static DOWNLOADED: std::sync::Mutex<Option<(String, u64, std::path::PathBuf)>> = std::sync::Mutex::new(None);
 const PERIOD_PENDING: Duration = Duration::from_secs(30);
 /// Pending polls at PERIOD_PENDING before slowing down to PERIOD_APPROVED (30 minutes), so a
 /// revoked or forgotten device does not enroll every 30 s for as long as the process lives.
@@ -322,6 +322,7 @@ fn refresh() -> ResultType<()> {
         // Pending, or revoked: the device sees no list until it is approved (again).
         LocalConfig::set_option(OPTION_DEVICES.to_owned(), String::new());
         LocalConfig::set_option(OPTION_STATUS.to_owned(), if st.is_empty() { "error: bad answer".to_owned() } else { st });
+        withdraw_offer();
         return Ok(());
     }
     let get = |path: &str| {
@@ -334,6 +335,7 @@ fn refresh() -> ResultType<()> {
     if rsp.status().as_u16() == 403 {
         LocalConfig::set_option(OPTION_DEVICES.to_owned(), String::new());
         LocalConfig::set_option(OPTION_STATUS.to_owned(), "pending".to_owned());
+        withdraw_offer();
         return Ok(());
     }
     if !rsp.status().is_success() {
@@ -364,6 +366,7 @@ fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> Resu
     }
     let rsp = get(&format!("/v1/update/{}", platform())).send()?;
     if rsp.status().as_u16() == 404 {
+        withdraw_offer();
         return Ok(()); // no channel for this platform
     }
     if !rsp.status().is_success() {
@@ -371,6 +374,7 @@ fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> Resu
     }
     let m: Manifest = serde_json::from_slice(&rsp.bytes()?).unwrap_or_default();
     if !offer(&m, fork_build()) {
+        withdraw_offer();
         return Ok(());
     }
     // Desktop: download into Downloads/RustDesk-fork, verify size and SHA-256, then offer it.
@@ -384,13 +388,13 @@ fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> Resu
             .lock()
             .ok()
             .and_then(|d| d.clone())
-            .filter(|(h, p)| h.eq_ignore_ascii_case(&m.sha256) && p.is_file());
+            .filter(|(h, n, p)| h.eq_ignore_ascii_case(&m.sha256) && *n == m.size && p.is_file());
         let dst = match cached {
-            Some((_, p)) => p,
+            Some((_, _, p)) => p,
             None => {
                 let p = download(get, &m)?;
                 if let Ok(mut d) = DOWNLOADED.lock() {
-                    *d = Some((m.sha256.clone(), p.clone()));
+                    *d = Some((m.sha256.clone(), m.size, p.clone()));
                 }
                 p
             }
@@ -430,10 +434,6 @@ fn download(
     if file_matches(&dst, m) {
         return Ok(dst);
     }
-    if dst.exists() {
-        // Never overwrite a file that is not the published one.
-        bail!("download: {} exists with other content", dst.display());
-    }
     let tmp = dir.join(format!(".{}.{}.part", m.file, std::process::id()));
     let result = (|| -> ResultType<()> {
         let mut rsp = get(&format!("/v1/files/{}", m.file))
@@ -466,6 +466,8 @@ fn download(
         if total != m.size || hex::encode(hasher.finalize()) != m.sha256.to_lowercase() {
             bail!("download: size or SHA-256 mismatch for {}", m.file);
         }
+        // Replaces an older file under the same name (the build was published again) only now,
+        // after the new one is verified.
         std::fs::rename(&tmp, &dst)?;
         Ok(())
     })();
@@ -473,6 +475,41 @@ fn download(
         let _ = std::fs::remove_file(&tmp);
     }
     result.map(|_| dst)
+}
+
+/// Removes a fork offer the feed no longer makes (withdrawn, or this build is already as new).
+fn withdraw_offer() {
+    let mut url = crate::common::SOFTWARE_UPDATE_URL.lock().unwrap();
+    if !url.starts_with(UPDATE_URL_PREFIX) {
+        return;
+    }
+    url.clear();
+    drop(url);
+    OFFERED_BUILD.store(0, Ordering::SeqCst);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Ok(mut d) = DOWNLOADED.lock() {
+        *d = None;
+    }
+    #[cfg(feature = "flutter")]
+    {
+        let data = r#"{"name":"check_software_update_finish","url":""}"#.to_owned();
+        let _ = crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, data);
+    }
+}
+
+/// Windows Install button: updates in place from the verified download. The file is checked
+/// again (SHA-256 and size) after it is copied to a protected folder, then started elevated
+/// (one UAC prompt) with `--update`, which keeps the service, the settings and the shortcuts.
+#[cfg(windows)]
+pub fn install_offered() -> ResultType<()> {
+    let Some((sha256, size, path)) = DOWNLOADED.lock().ok().and_then(|d| d.clone()) else {
+        bail!("no verified download");
+    };
+    let Some(path) = path.to_str() else {
+        bail!("invalid download path");
+    };
+    log::info!("fork feed: installing {path}");
+    crate::platform::update_to_verified(path, &sha256, size)
 }
 
 fn sha256_hex(data: &[u8]) -> String {

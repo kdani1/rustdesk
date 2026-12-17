@@ -2899,6 +2899,11 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
         };
         return SyncReturn(response.to_string());
     }
+    // Fork: this build's number (FORK_BUILD at compile time, "42" for b42), empty without it.
+    if key == "fork-build" {
+        let build = option_env!("FORK_BUILD").unwrap_or_default().trim();
+        return SyncReturn(build.trim_start_matches(['b', 'B']).to_owned());
+    }
     // Metadata verification performs blocking network requests. Keep this key on
     // the asynchronous FFI path to avoid blocking the calling Flutter isolate.
     // Fork: whether this build has the own device list / update feed (src/fork_feed.rs).
@@ -3060,6 +3065,14 @@ pub fn main_set_common(_key: String, _value: String) {
                     push_update_me_error(error);
                 }
             }
+        }
+    }
+
+    #[cfg(windows)]
+    if _key == "fork-update-me" {
+        if let Err(e) = crate::fork_feed::install_offered() {
+            log::error!("fork feed: install failed: {e:#}");
+            push_update_me_error(format!("Failed to update to new version, {e:#}"));
         }
     }
 

@@ -43,6 +43,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   var systemError = '';
   StreamSubscription? _uniLinksSubscription;
   var svcStopped = false.obs;
+  // Fork: the Install button started an in-place update that has not returned yet.
+  bool _forkInstallBusy = false;
   var watchIsCanScreenRecording = false;
   var watchIsProcessTrust = false;
   var watchIsInputMonitoring = false;
@@ -125,6 +127,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         ).marginOnly(bottom: 6, right: 6)
       ]);
     }
+    if (isIncomingOnly) children.add(buildVersionCaption(context));
     final textColor = Theme.of(context).textTheme.titleLarge?.color;
     return ChangeNotifierProvider.value(
       value: gFFI.serverModel,
@@ -142,7 +145,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                     children: children,
                   ),
                 ),
-                Expanded(child: Container())
+                Expanded(child: Container()),
+                if (!isIncomingOnly) buildVersionCaption(context),
               ],
             ),
             if (isOutgoingOnly)
@@ -176,6 +180,14 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         ),
       ),
     );
+  }
+
+  /// Fork: the app version with the fork build, always visible at the bottom of the left pane.
+  Widget buildVersionCaption(BuildContext context) {
+    return Text(
+      versionWithForkBuild(),
+      style: TextStyle(fontSize: 11, color: Theme.of(context).hintColor),
+    ).marginOnly(top: 4, bottom: 8);
   }
 
   buildRightPane(BuildContext context) {
@@ -455,6 +467,24 @@ class _DesktopHomePageState extends State<DesktopHomePage>
             if (!File(path).existsSync()) {
               showToast(translate('Failed'));
               bind.mainGetSoftwareUpdateUrl(); // downloads it again
+              return;
+            }
+            if (isWindows) {
+              // In-place update (src/fork_feed.rs install_offered): one UAC prompt, the
+              // service and settings stay. On success this process is closed by the updater.
+              if (_forkInstallBusy) return;
+              _forkInstallBusy = true;
+              platformFFI.registerEventHandler('update-me', 'fork-install',
+                  (evt) async {
+                _forkInstallBusy = false;
+                platformFFI.unregisterEventHandler('update-me', 'fork-install');
+                showToast('${translate('Failed')}: ${evt['error'] ?? ''}');
+              });
+              showToast(translate('Installing ...'));
+              await bind.mainSetCommon(key: 'fork-update-me', value: build);
+              // Handed to the elevated updater (or failed, reported above); if this
+              // process is still alive later, the button works again.
+              _forkInstallBusy = false;
               return;
             }
             try {

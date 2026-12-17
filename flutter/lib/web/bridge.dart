@@ -1935,6 +1935,7 @@ class RustdeskImpl {
       return js.context
           .callMethod('getByName', ['api_server', key.substring(prefix.length)]);
     }
+    if (key == 'fork-build') return '';
     throw UnimplementedError("mainGetCommonSync");
   }
 
