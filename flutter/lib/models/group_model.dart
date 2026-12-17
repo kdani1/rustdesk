@@ -104,6 +104,9 @@ class GroupModel {
         // Sent by the native side when a refresh has finished.
         platformFFI.registerEventHandler('fork_feed_updated', 'group_model',
             (Map<String, dynamic> evt) async {
+          // The native side refreshes periodically; after an account login the tab shows the
+          // account's groups, which the feed list must not replace.
+          if (!forkFeed) return;
           await _pullForkFeed();
           groupLoading.value = false;
         });
