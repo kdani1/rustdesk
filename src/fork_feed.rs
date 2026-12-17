@@ -15,6 +15,11 @@
 //! device list holds IDs, names and OS only: passwords are still entered per connection.
 //! The list is stored as JSON in the local option `fork-feed-devices`; `fork-feed-status` holds
 //! `pending` / `approved` / an enroll error, `fork-feed-update-status` the last update error.
+//!
+//! After the first refresh a background loop keeps refreshing while the process lives: every
+//! 30 s while the device waits for approval, every minute after an error, every 5 minutes once
+//! approved. So a device approved later, a newly enrolled device and a newly published build show
+//! up without restarting the app.
 
 use hbb_common::serde_derive::{Deserialize, Serialize};
 use hbb_common::{
@@ -23,7 +28,7 @@ use hbb_common::{
     log, ResultType,
 };
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
 
@@ -45,6 +50,13 @@ pub const EVENT_UPDATED: &str = "fork_feed_updated";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(900);
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static LOOP_STARTED: AtomicBool = AtomicBool::new(false);
+/// The build last offered to the UI, so the periodic refresh does not re-hash the download or
+/// re-send the update event every few minutes.
+static OFFERED_BUILD: AtomicU32 = AtomicU32::new(0);
+const PERIOD_PENDING: Duration = Duration::from_secs(30);
+const PERIOD_ERROR: Duration = Duration::from_secs(60);
+const PERIOD_APPROVED: Duration = Duration::from_secs(300);
 
 pub fn enabled() -> bool {
     FEED_URL.map_or(false, |u| u.starts_with("https://"))
@@ -209,23 +221,54 @@ fn own_id() -> String {
 }
 
 /// Starts one background refresh (enroll, device list, update check); a refresh already
-/// running is not doubled. Called from the UI's update check.
+/// running is not doubled. Called from the UI's update check. The first call also starts the
+/// periodic refresh loop of this process.
 pub fn refresh_in_background() {
-    if !enabled() || RUNNING.swap(true, Ordering::SeqCst) {
+    if !enabled() {
         return;
     }
-    std::thread::spawn(|| {
-        struct Done;
-        impl Drop for Done {
-            fn drop(&mut self) {
-                RUNNING.store(false, Ordering::SeqCst);
-                notify_ui();
-            }
+    start_loop();
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(refresh_now);
+}
+
+/// One refresh on the calling thread; the caller has set RUNNING.
+fn refresh_now() {
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            RUNNING.store(false, Ordering::SeqCst);
+            notify_ui();
         }
-        let _done = Done;
-        if let Err(e) = refresh() {
-            log::warn!("fork feed: {e}");
-            LocalConfig::set_option(OPTION_STATUS.to_owned(), format!("error: {e}"));
+    }
+    let _done = Done;
+    if let Err(e) = refresh() {
+        log::warn!("fork feed: {e}");
+        LocalConfig::set_option(OPTION_STATUS.to_owned(), format!("error: {e}"));
+    }
+}
+
+/// How long the periodic loop waits before the next refresh, by the last stored status.
+pub fn next_period(status: &str) -> Duration {
+    if status == "approved" {
+        PERIOD_APPROVED
+    } else if status.is_empty() || status.starts_with("error") {
+        PERIOD_ERROR
+    } else {
+        PERIOD_PENDING
+    }
+}
+
+fn start_loop() {
+    if LOOP_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| loop {
+        std::thread::sleep(next_period(&LocalConfig::get_option(OPTION_STATUS)));
+        if !RUNNING.swap(true, Ordering::SeqCst) {
+            refresh_now();
         }
     });
 }
@@ -311,6 +354,15 @@ fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> Resu
     if !offer(&m, fork_build()) {
         return Ok(());
     }
+    let marker = format!("{UPDATE_URL_PREFIX}{}:", m.build);
+    if OFFERED_BUILD.load(Ordering::SeqCst) == m.build
+        && crate::common::SOFTWARE_UPDATE_URL
+            .lock()
+            .unwrap()
+            .starts_with(&marker)
+    {
+        return Ok(()); // already offered by this process
+    }
     // Desktop: download into Downloads/RustDesk-fork, verify size and SHA-256, then offer it.
     // Android: only the notice; the APK is installed by the owner.
     let mut path = String::new();
@@ -330,6 +382,7 @@ fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> Resu
             let _ = crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, data);
         }
     }
+    OFFERED_BUILD.store(m.build, Ordering::SeqCst);
     log::info!("fork feed: build {} ({}) offered", m.build, m.version);
     Ok(())
 }
@@ -461,6 +514,14 @@ mod tests {
         assert!(!offer(&Manifest { sha256: "abc".into(), ..good() }, 40));
         assert!(!offer(&Manifest { sha256: "z".repeat(64), ..good() }, 40));
         assert!(!offer(&Manifest::default(), 1));
+    }
+
+    #[test]
+    fn refresh_period_follows_the_status() {
+        assert_eq!(next_period("approved"), PERIOD_APPROVED);
+        assert_eq!(next_period("pending"), PERIOD_PENDING);
+        assert_eq!(next_period("error: enroll: HTTP 500"), PERIOD_ERROR);
+        assert_eq!(next_period(""), PERIOD_ERROR);
     }
 
     #[test]
