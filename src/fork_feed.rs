@@ -53,10 +53,10 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static LOOP_STARTED: AtomicBool = AtomicBool::new(false);
 /// The build last offered to the UI (only for logging a new offer once).
 static OFFERED_BUILD: AtomicU32 = AtomicU32::new(0);
-/// Desktop: the verified download of the offered build, so the periodic refresh does not hash
+/// Desktop: the verified download of the offered file (keyed by its published SHA-256), so the periodic refresh does not hash
 /// it again while the file is still there.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-static DOWNLOADED: std::sync::Mutex<Option<(u32, std::path::PathBuf)>> = std::sync::Mutex::new(None);
+static DOWNLOADED: std::sync::Mutex<Option<(String, std::path::PathBuf)>> = std::sync::Mutex::new(None);
 const PERIOD_PENDING: Duration = Duration::from_secs(30);
 /// Pending polls at PERIOD_PENDING before slowing down to PERIOD_APPROVED (30 minutes), so a
 /// revoked or forgotten device does not enroll every 30 s for as long as the process lives.
@@ -384,13 +384,13 @@ fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> Resu
             .lock()
             .ok()
             .and_then(|d| d.clone())
-            .filter(|(b, p)| *b == m.build && p.is_file());
+            .filter(|(h, p)| h.eq_ignore_ascii_case(&m.sha256) && p.is_file());
         let dst = match cached {
             Some((_, p)) => p,
             None => {
                 let p = download(get, &m)?;
                 if let Ok(mut d) = DOWNLOADED.lock() {
-                    *d = Some((m.build, p.clone()));
+                    *d = Some((m.sha256.clone(), p.clone()));
                 }
                 p
             }
