@@ -618,7 +618,19 @@ _registerEventHandler() {
       });
     });
   }
+  if (!isDesktop || desktopType == DesktopType.main) {
+    platformFFI.registerEventHandler(
+        'fork_recent_delete_refused', 'fork_recent_delete_refused', (_) async {
+      final now = DateTime.now();
+      if (now.difference(_forkDeleteRefusedToastAt).inSeconds >= 3) {
+        _forkDeleteRefusedToastAt = now;
+        showToast(translate('fork-recent-delete-local-only-tip'));
+      }
+    });
+  }
 }
+
+DateTime _forkDeleteRefusedToastAt = DateTime.fromMillisecondsSinceEpoch(0);
 
 Widget keyListenerBuilder(BuildContext context, Widget? child) {
   return RawKeyboardListener(

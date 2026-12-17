@@ -1938,6 +1938,8 @@ pub fn main_device_name(name: String) {
 }
 
 pub fn main_remove_peer(id: String) {
+    #[cfg(not(target_os = "ios"))]
+    crate::fork_history::on_local_remove(&id);
     PeerConfig::remove(&id);
 }
 

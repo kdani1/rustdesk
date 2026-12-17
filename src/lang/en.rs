@@ -298,5 +298,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("unicode-input-tip", "Capture Unicode text sent by tools such as KeePassXC Auto-Type. Requires input source 1."),
         ("fork-feed-pending-tip", "This device is waiting for approval. On your server run:"),
         ("fork-new-build-tip", "New fork build ready:"),
+        ("fork-recent-delete-local-only-tip", "Deleted on this device only. Only an admin device or a device on the home network can delete from the shared history."),
     ].iter().cloned().collect();
 }
