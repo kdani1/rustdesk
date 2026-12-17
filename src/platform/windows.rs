@@ -4482,6 +4482,16 @@ taskkill /F /IM {app_name}.exe{filter}
         b: true,
         f: Box::new(move || {
             let is_root = is_root();
+            // Fork: after the elevated in-place update (src/fork_feed.rs install_offered) the
+            // spawns below would inherit the admin token. Start the main window through the
+            // shell instead, unelevated; it starts the tray itself while the service runs.
+            if !is_root {
+                if !tray_sessions.is_empty() || !main_window_sessions.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(2000));
+                    allow_err!(std::process::Command::new("explorer.exe").arg(&exe).spawn());
+                }
+                return;
+            }
             if tray_sessions.is_empty() {
                 log::info!("No tray process found.");
             } else {

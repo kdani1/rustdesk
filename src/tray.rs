@@ -64,9 +64,11 @@ fn make_tray() -> hbb_common::ResultType<()> {
     let mut event_loop = EventLoopBuilder::new().build();
 
     let tray_menu = Menu::new();
+    // Fork builds: "Stop service" removed the service on unattended machines (taken for "quit").
     let hide_stop_service = crate::ui_interface::get_builtin_option(
         keys::OPTION_HIDE_STOP_SERVICE,
-    ) == "Y";
+    ) == "Y"
+        || crate::fork_feed::enabled();
     // The tray icon is only shown when the service is running, so we don't need to check
     // the `stop-service` option here.
     let quit_i = if !hide_stop_service {

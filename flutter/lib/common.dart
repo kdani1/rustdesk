@@ -73,6 +73,12 @@ int androidVersion = 0;
 String withBuildNumber(String v) =>
     buildNumber.isEmpty ? v : '$v (build $buildNumber)';
 
+/// Fork: [version] with the fork build baked in at compile time (FORK_BUILD), as "1.5.5 (b42)".
+String versionWithForkBuild() {
+  final build = bind.mainGetCommonSync(key: 'fork-build');
+  return build.isEmpty ? version : '$version (b$build)';
+}
+
 // Only used on Linux.
 // `windowManager.setResizable(false)` will reset the window size to the default size on Linux.
 // https://stackoverflow.com/questions/8193613/gtk-window-resize-disable-without-going-back-to-default

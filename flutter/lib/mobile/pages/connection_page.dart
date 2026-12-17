@@ -87,6 +87,14 @@ class _ConnectionPageState extends State<ConnectionPage> {
           if (!bind.isCustomClient() && !isIOS)
             Obx(() => _buildUpdateUI(stateGlobal.updateUrl.value)),
           _buildRemoteIDTextField(),
+          Align(
+            alignment: Alignment.centerRight,
+            child: Text(
+              versionWithForkBuild(),
+              style:
+                  TextStyle(fontSize: 11, color: Theme.of(context).hintColor),
+            ).marginOnly(right: 4),
+          ),
         ])),
         SliverFillRemaining(
           hasScrollBody: true,
