@@ -22,8 +22,9 @@
 //! up without restarting the app.
 //!
 //! Next to it, an approved device long-polls `/v1/wait` with the last `<history>.<devices>.<update>`
-//! token and reacts to the changes the server names; while that works the periodic refresh is only
-//! a 30-minute safety net. A server without `/v1/wait` (404) leaves the 5-minute refresh in charge.
+//! token and reacts to the changes the server names. The 5-minute refresh keeps running next to it,
+//! so a change the long poll missed still arrives; a server without `/v1/wait` (404) leaves it in
+//! charge alone.
 //!
 //! Desktop: one process per user runs that loop, the long poll and the history exchange: the one
 //! holding the exclusive lock file `fork_feed.lock`. The always-running tray process
@@ -33,7 +34,7 @@
 //! (`<feed>.<recent>.<refused>`, each the time of its last change). A UI that does not hold the
 //! lock checks that file every 15 s: on a feed change it runs its own one-shot refresh (enroll,
 //! list, update offer; no history), on a Recent change it reloads Recent, and it takes the lock
-//! over once the tray is gone.
+//! over once the tray is gone. Every 5 minutes it does both without a signal.
 //!
 //! Android updates come from the `android` channel, or `android-latency` for the side-by-side
 //! `.latency` package, so each package is offered its own APK.
@@ -86,13 +87,12 @@ const PERIOD_PENDING: Duration = Duration::from_secs(30);
 const FAST_PENDING_POLLS: u32 = 60;
 const PERIOD_ERROR: Duration = Duration::from_secs(60);
 const PERIOD_APPROVED: Duration = Duration::from_secs(300);
-const PERIOD_LONG_POLL: Duration = Duration::from_secs(1800);
+/// How often a server without `/v1/wait` is asked again whether it has it.
+const PERIOD_WAIT_RECHECK: Duration = Duration::from_secs(1800);
 /// Above the server's 50 s hold, so a held wait is not cut off as a network error.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(70);
 const WAIT_BACKOFF_MIN: Duration = Duration::from_secs(5);
 const WAIT_BACKOFF_MAX: Duration = Duration::from_secs(300);
-/// The last `/v1/wait` answered; the periodic refresh then slows down to PERIOD_LONG_POLL.
-static LONG_POLL_OK: AtomicBool = AtomicBool::new(false);
 /// A refresh asked for by `/v1/wait` is waiting for the running one to finish.
 static REFRESH_QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -106,6 +106,9 @@ pub(crate) const SIGNAL_REFUSED: usize = 2;
 const OWNER_RETRY: Duration = Duration::from_secs(30);
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const FOLLOW_PERIOD: Duration = Duration::from_secs(15);
+/// After this many of those checks a follower refreshes without a signal (5 minutes).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const FOLLOW_FORCED_EVERY: u32 = 20;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const EVENTS_POLL: Duration = Duration::from_secs(5);
 /// Desktop: this process holds `fork_feed.lock` (Android and iOS have one process and always run
@@ -438,6 +441,7 @@ fn start_follow() {
     log::info!("fork feed: another process runs the feed refresh");
     std::thread::spawn(|| {
         let mut seen = read_signal();
+        let mut ticks = 0u32;
         loop {
             std::thread::sleep(FOLLOW_PERIOD);
             if try_own() {
@@ -446,8 +450,14 @@ fn start_follow() {
                 return;
             }
             let now = read_signal();
-            let changed = signal_changes(&seen, &now);
+            let mut changed = signal_changes(&seen, &now);
             seen = now;
+            ticks += 1;
+            if ticks >= FOLLOW_FORCED_EVERY {
+                ticks = 0;
+                changed[SIGNAL_FEED] = true;
+                changed[SIGNAL_RECENT] = true;
+            }
             if changed[SIGNAL_FEED] {
                 queue_refresh();
             }
@@ -582,11 +592,7 @@ fn start_loop() {
         loop {
             let status = status();
             pending_polls = if status == "pending" { pending_polls.saturating_add(1) } else { 0 };
-            let mut period = next_period(&status, pending_polls);
-            if status == "approved" && LONG_POLL_OK.load(Ordering::SeqCst) {
-                period = PERIOD_LONG_POLL;
-            }
-            sleep_period(period);
+            std::thread::sleep(next_period(&status, pending_polls));
             if !RUNNING.swap(true, Ordering::SeqCst) {
                 // A panic in one refresh must not end the loop (RUNNING is reset by its guard).
                 if std::panic::catch_unwind(refresh_now).is_err() {
@@ -595,26 +601,6 @@ fn start_loop() {
             }
         }
     });
-}
-
-/// Sleeps `period`, in slices; a long-poll period ends early once the long poll has stopped
-/// working and PERIOD_APPROVED has passed, so the periodic refresh takes over again.
-fn sleep_period(period: Duration) {
-    const SLICE: Duration = Duration::from_secs(30);
-    let start = std::time::Instant::now();
-    loop {
-        let elapsed = start.elapsed();
-        if elapsed >= period {
-            return;
-        }
-        if period == PERIOD_LONG_POLL
-            && elapsed >= PERIOD_APPROVED
-            && !LONG_POLL_OK.load(Ordering::SeqCst)
-        {
-            return;
-        }
-        std::thread::sleep((period - elapsed).min(SLICE));
-    }
 }
 
 enum Wait {
@@ -679,7 +665,6 @@ fn wait_loop() {
     let mut feed = None;
     loop {
         if status() != "approved" {
-            LONG_POLL_OK.store(false, Ordering::SeqCst);
             resync |= !token.is_empty();
             token.clear();
             std::thread::sleep(PERIOD_PENDING);
@@ -702,7 +687,6 @@ fn wait_loop() {
         match wait_once(f, &token) {
             Ok(Wait::Answer(w)) => {
                 backoff = WAIT_BACKOFF_MIN;
-                LONG_POLL_OK.store(true, Ordering::SeqCst);
                 if std::mem::take(&mut resync) {
                     queue_refresh();
                 } else {
@@ -711,13 +695,11 @@ fn wait_loop() {
                 token = w.token;
             }
             Ok(Wait::Unsupported) => {
-                LONG_POLL_OK.store(false, Ordering::SeqCst);
                 resync |= !token.is_empty();
                 token.clear();
-                std::thread::sleep(PERIOD_LONG_POLL);
+                std::thread::sleep(PERIOD_WAIT_RECHECK);
             }
             Ok(Wait::NotApproved) => {
-                LONG_POLL_OK.store(false, Ordering::SeqCst);
                 resync |= !token.is_empty();
                 token.clear();
                 std::thread::sleep(backoff);
@@ -725,7 +707,6 @@ fn wait_loop() {
             }
             Err(e) => {
                 hbb_common::throttled_log!(Duration::from_secs(600), warn, "fork feed wait: {e}");
-                LONG_POLL_OK.store(false, Ordering::SeqCst);
                 feed = None;
                 std::thread::sleep(backoff);
                 backoff = next_backoff(backoff);
