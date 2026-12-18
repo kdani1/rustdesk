@@ -1512,7 +1512,9 @@ pub fn main_set_peer_option_sync(id: String, key: String, value: String) -> Sync
 }
 
 pub fn main_set_peer_alias(id: String, alias: String) {
-    set_peer_option(id, "alias".to_owned(), alias)
+    set_peer_option(id.clone(), "alias".to_owned(), alias.clone());
+    #[cfg(not(target_os = "ios"))]
+    crate::fork_history::on_local_alias(&id, &alias);
 }
 
 pub fn main_get_new_stored_peers() -> String {

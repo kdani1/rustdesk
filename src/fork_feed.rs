@@ -20,6 +20,13 @@
 //! 30 s while the device waits for approval, every minute after an error, every 5 minutes once
 //! approved. So a device approved later, a newly enrolled device and a newly published build show
 //! up without restarting the app.
+//!
+//! Next to it, an approved device long-polls `/v1/wait` with the last `<history>.<devices>.<update>`
+//! token and reacts to the changes the server names; while that works the periodic refresh is only
+//! a 30-minute safety net. A server without `/v1/wait` (404) leaves the 5-minute refresh in charge.
+//!
+//! Android updates come from the `android` channel, or `android-latency` for the side-by-side
+//! `.latency` package, so each package is offered its own APK.
 
 use hbb_common::serde_derive::{Deserialize, Serialize};
 use hbb_common::{
@@ -69,6 +76,15 @@ const PERIOD_PENDING: Duration = Duration::from_secs(30);
 const FAST_PENDING_POLLS: u32 = 60;
 const PERIOD_ERROR: Duration = Duration::from_secs(60);
 const PERIOD_APPROVED: Duration = Duration::from_secs(300);
+const PERIOD_LONG_POLL: Duration = Duration::from_secs(1800);
+/// Above the server's 50 s hold, so a held wait is not cut off as a network error.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(70);
+const WAIT_BACKOFF_MIN: Duration = Duration::from_secs(5);
+const WAIT_BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// The last `/v1/wait` answered; the periodic refresh then slows down to PERIOD_LONG_POLL.
+static LONG_POLL_OK: AtomicBool = AtomicBool::new(false);
+/// A refresh asked for by `/v1/wait` is waiting for the running one to finish.
+static REFRESH_QUEUED: AtomicBool = AtomicBool::new(false);
 
 pub fn enabled() -> bool {
     FEED_URL.map_or(false, |u| u.starts_with("https://"))
@@ -96,6 +112,14 @@ pub struct Device {
     pub os: String,
     #[serde(default)]
     pub last_seen: i64,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq)]
+pub struct WaitAnswer {
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub changed: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +218,28 @@ fn platform() -> &'static str {
     }
 }
 
+/// The update channel; differs from platform() only for the `.latency` Android package, whose
+/// enroll OS stays `android` (the device tab picks the icon by it).
+fn update_channel() -> &'static str {
+    #[cfg(target_os = "android")]
+    return channel_for_cmdline(&std::fs::read("/proc/self/cmdline").unwrap_or_default());
+    #[cfg(not(target_os = "android"))]
+    return platform();
+}
+
+/// `/proc/self/cmdline` starts with the package name, NUL-terminated, with `:<name>` for a
+/// secondary process.
+#[cfg(any(target_os = "android", test))]
+fn channel_for_cmdline(cmdline: &[u8]) -> &'static str {
+    let first = cmdline.split(|&b| b == 0).next().unwrap_or_default();
+    let package = first.split(|&b| b == b':').next().unwrap_or_default();
+    if package.ends_with(b".latency") {
+        "android-latency"
+    } else {
+        "android"
+    }
+}
+
 /// Only plain file names (as the server publishes them) may become a local path.
 fn safe_file_name(name: &str) -> bool {
     !name.is_empty()
@@ -282,18 +328,185 @@ fn start_loop() {
     if LOOP_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
+    std::thread::spawn(wait_loop);
     std::thread::spawn(|| {
         let mut pending_polls = 0u32;
         loop {
             let status = LocalConfig::get_option(OPTION_STATUS);
             pending_polls = if status == "pending" { pending_polls.saturating_add(1) } else { 0 };
-            std::thread::sleep(next_period(&status, pending_polls));
+            let mut period = next_period(&status, pending_polls);
+            if status == "approved" && LONG_POLL_OK.load(Ordering::SeqCst) {
+                period = PERIOD_LONG_POLL;
+            }
+            sleep_period(period);
             if !RUNNING.swap(true, Ordering::SeqCst) {
                 // A panic in one refresh must not end the loop (RUNNING is reset by its guard).
                 if std::panic::catch_unwind(refresh_now).is_err() {
                     log::warn!("fork feed: refresh panicked");
                 }
             }
+        }
+    });
+}
+
+/// Sleeps `period`, in slices; a long-poll period ends early once the long poll has stopped
+/// working and PERIOD_APPROVED has passed, so the periodic refresh takes over again.
+fn sleep_period(period: Duration) {
+    const SLICE: Duration = Duration::from_secs(30);
+    let start = std::time::Instant::now();
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= period {
+            return;
+        }
+        if period == PERIOD_LONG_POLL
+            && elapsed >= PERIOD_APPROVED
+            && !LONG_POLL_OK.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        std::thread::sleep((period - elapsed).min(SLICE));
+    }
+}
+
+enum Wait {
+    Answer(WaitAnswer),
+    /// The server has no `/v1/wait` (404).
+    Unsupported,
+    NotApproved,
+}
+
+/// `<history>.<devices>.<update>` revisions; anything else is never sent back.
+fn valid_token(t: &str) -> bool {
+    !t.is_empty() && t.len() <= 64 && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+pub fn parse_wait(body: &[u8]) -> ResultType<WaitAnswer> {
+    let mut w: WaitAnswer = serde_json::from_slice(body)?;
+    if !valid_token(&w.token) {
+        bail!("wait: bad token");
+    }
+    w.changed.retain(|c| matches!(c.as_str(), "history" | "devices" | "update"));
+    Ok(w)
+}
+
+fn next_backoff(d: Duration) -> Duration {
+    (d * 2).min(WAIT_BACKOFF_MAX)
+}
+
+fn wait_once(
+    feed: &(reqwest::blocking::Client, String, String, String),
+    token: &str,
+) -> ResultType<Wait> {
+    let (client, base, id, key) = feed;
+    let url = if valid_token(token) {
+        format!("{base}/v1/wait?since={token}")
+    } else {
+        format!("{base}/v1/wait")
+    };
+    let rsp = client
+        .get(url)
+        .header("X-Device-Id", id.as_str())
+        .header("Authorization", format!("Bearer {key}"))
+        .timeout(WAIT_TIMEOUT)
+        .send()?;
+    match rsp.status().as_u16() {
+        404 => return Ok(Wait::Unsupported),
+        403 => return Ok(Wait::NotApproved),
+        _ => {}
+    }
+    if !rsp.status().is_success() {
+        bail!("wait: HTTP {}", rsp.status());
+    }
+    Ok(Wait::Answer(parse_wait(&rsp.bytes()?)?))
+}
+
+/// The long-poll thread of the process that runs the refresh loop.
+fn wait_loop() {
+    let mut token = String::new();
+    // The token was dropped after a pause: changes in between are in no diff, so the first
+    // answer afterwards triggers one full refresh.
+    let mut resync = false;
+    let mut backoff = WAIT_BACKOFF_MIN;
+    let mut feed = None;
+    loop {
+        if LocalConfig::get_option(OPTION_STATUS) != "approved" {
+            LONG_POLL_OK.store(false, Ordering::SeqCst);
+            resync |= !token.is_empty();
+            token.clear();
+            std::thread::sleep(PERIOD_PENDING);
+            continue;
+        }
+        if feed.is_none() {
+            match history_feed() {
+                Ok(f) => feed = Some(f),
+                Err(e) => {
+                    hbb_common::throttled_log!(Duration::from_secs(600), warn, "fork feed wait: {e}");
+                    std::thread::sleep(backoff);
+                    backoff = next_backoff(backoff);
+                    continue;
+                }
+            }
+        }
+        let Some(f) = feed.as_ref() else {
+            continue;
+        };
+        match wait_once(f, &token) {
+            Ok(Wait::Answer(w)) => {
+                backoff = WAIT_BACKOFF_MIN;
+                LONG_POLL_OK.store(true, Ordering::SeqCst);
+                if std::mem::take(&mut resync) {
+                    queue_refresh();
+                } else {
+                    on_wait_changes(&w.changed);
+                }
+                token = w.token;
+            }
+            Ok(Wait::Unsupported) => {
+                LONG_POLL_OK.store(false, Ordering::SeqCst);
+                resync |= !token.is_empty();
+                token.clear();
+                std::thread::sleep(PERIOD_LONG_POLL);
+            }
+            Ok(Wait::NotApproved) => {
+                LONG_POLL_OK.store(false, Ordering::SeqCst);
+                resync |= !token.is_empty();
+                token.clear();
+                std::thread::sleep(backoff);
+                backoff = next_backoff(backoff);
+            }
+            Err(e) => {
+                hbb_common::throttled_log!(Duration::from_secs(600), warn, "fork feed wait: {e}");
+                LONG_POLL_OK.store(false, Ordering::SeqCst);
+                feed = None;
+                std::thread::sleep(backoff);
+                backoff = next_backoff(backoff);
+            }
+        }
+    }
+}
+
+fn on_wait_changes(changed: &[String]) {
+    if changed.iter().any(|c| c == "devices" || c == "update") {
+        // The refresh also exchanges the history.
+        queue_refresh();
+    } else if changed.iter().any(|c| c == "history") {
+        crate::fork_history::push_now();
+    }
+}
+
+/// A refresh after the running one: one that is already running may have read the old state.
+fn queue_refresh() {
+    if REFRESH_QUEUED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        while RUNNING.swap(true, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        REFRESH_QUEUED.store(false, Ordering::SeqCst);
+        if std::panic::catch_unwind(refresh_now).is_err() {
+            log::warn!("fork feed: refresh panicked");
         }
     });
 }
@@ -381,7 +594,7 @@ fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> Resu
     if fork_build() == 0 {
         return Ok(());
     }
-    let rsp = get(&format!("/v1/update/{}", platform())).send()?;
+    let rsp = get(&format!("/v1/update/{}", update_channel())).send()?;
     if rsp.status().as_u16() == 404 {
         withdraw_offer();
         return Ok(()); // no channel for this platform
@@ -681,6 +894,28 @@ mod tests {
         assert_eq!(parse_build("B7"), 7);
         assert_eq!(parse_build("b40a"), 0);
         assert_eq!(parse_build(""), 0);
+    }
+
+    #[test]
+    fn android_channel_follows_the_package() {
+        assert_eq!(channel_for_cmdline(b"com.example.app.latency\0"), "android-latency");
+        assert_eq!(channel_for_cmdline(b"com.example.app.latency:service\0"), "android-latency");
+        assert_eq!(channel_for_cmdline(b"com.example.app\0"), "android");
+        assert_eq!(channel_for_cmdline(b"com.example.app:latency\0"), "android");
+        assert_eq!(channel_for_cmdline(b"com.example.app\0x.latency\0"), "android");
+        assert_eq!(channel_for_cmdline(b""), "android");
+    }
+
+    #[test]
+    fn wait_answer_keeps_known_changes_and_needs_a_token() {
+        let w = parse_wait(br#"{"token":"12.3.4","changed":["history","update","other"]}"#).unwrap();
+        assert_eq!(w.token, "12.3.4");
+        assert_eq!(w.changed, vec!["history".to_owned(), "update".to_owned()]);
+        assert!(parse_wait(br#"{"token":"1.2.3"}"#).unwrap().changed.is_empty());
+        assert!(parse_wait(br#"{"changed":[]}"#).is_err());
+        assert!(parse_wait(br#"{"token":"1.2.3&x=1"}"#).is_err());
+        assert_eq!(next_backoff(WAIT_BACKOFF_MIN), Duration::from_secs(10));
+        assert_eq!(next_backoff(Duration::from_secs(200)), WAIT_BACKOFF_MAX);
     }
 
     #[test]

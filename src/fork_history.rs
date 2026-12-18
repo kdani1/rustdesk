@@ -12,6 +12,12 @@
 //! connection time) and `local_deleted` (local deletions an older server entry must not undo).
 //! All times are this device's unix seconds; server times are shifted by the offset between the
 //! server's `now` and ours.
+//!
+//! Aliases: a rename here (`on_local_alias`) is reported with its time (`alias_pending`, in the own
+//! entry or in `aliases` for a peer this device never connected to); the server keeps the newest
+//! per peer and a newer server alias replaces the local one. `alias_at` holds the time of the alias
+//! last set or applied here. An own entry that is not a pending rename carries no `alias_at`, so it
+//! never overrides the server's alias.
 
 use hbb_common::{
     bail,
@@ -36,6 +42,7 @@ const MAX_REPORT: usize = 500;
 const MAX_DELETE: usize = 100;
 const MAX_PLATFORM: usize = 32;
 const MAX_TEXT: usize = 64;
+const MAX_ID_LEN: usize = 100;
 /// The server refuses history bodies over 256 KiB; stay below with some room.
 const MAX_BODY: usize = 240 * 1024;
 /// Our own report comes back with the server's clock offset applied; a file time this close is
@@ -51,6 +58,7 @@ static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 enum Event {
     Connected(String, i64),
     Removed(String, i64),
+    Alias(String, String, i64),
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
@@ -65,6 +73,10 @@ struct State {
     known: HashMap<String, i64>,
     #[serde(default)]
     local_deleted: HashMap<String, i64>,
+    #[serde(default)]
+    alias_at: HashMap<String, i64>,
+    #[serde(default)]
+    alias_pending: HashMap<String, String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
@@ -81,6 +93,19 @@ struct Entry {
     alias: String,
     #[serde(default)]
     last_connected: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    alias_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct AliasReport {
+    id: String,
+    alias: String,
+    alias_at: i64,
+}
+
+fn is_zero(t: &i64) -> bool {
+    *t == 0
 }
 
 #[derive(Debug, Default, Clone, Deserialize, PartialEq)]
@@ -108,6 +133,7 @@ struct Plan {
     create: Vec<Entry>,
     touch: Vec<(String, i64)>,
     known: Vec<(String, i64)>,
+    alias: Vec<(String, String, i64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +147,11 @@ struct Feed<'a> {
 /// After a new connection's peer info is saved to its Recent entry.
 pub fn on_connected(id: &str) {
     queue(Event::Connected(id.to_owned(), unix_now()));
+}
+
+/// After the user renamed a peer (its PeerConfig alias is already stored).
+pub fn on_local_alias(id: &str, alias: &str) {
+    queue(Event::Alias(id.to_owned(), clip(alias, MAX_TEXT), unix_now()));
 }
 
 /// After the user deleted a Recent entry.
@@ -241,18 +272,40 @@ fn exchange(feed: Feed<'_>, state: &mut State) -> ResultType<()> {
             entry_for(id, t, exists)
         })
         .collect();
-    let mut body = serde_json::json!({ "now": unix_now(), "entries": entries });
-    while body.to_string().len() > MAX_BODY && !entries.is_empty() {
-        let keep = entries.len() * 3 / 4;
-        entries.truncate(keep);
-        body = serde_json::json!({ "now": unix_now(), "entries": entries });
+    add_aliases(&mut entries, state);
+    let mut aliases = alias_report(state, &entries);
+    let mut body = history_body(&entries, &aliases);
+    while body.to_string().len() > MAX_BODY && !(entries.is_empty() && aliases.is_empty()) {
+        if entries.is_empty() {
+            aliases.truncate(aliases.len() * 3 / 4);
+        } else {
+            let keep = entries.len() * 3 / 4;
+            entries.truncate(keep);
+        }
+        body = history_body(&entries, &aliases);
     }
     let rsp = post("/v1/history").json(&body).send()?;
     let status = rsp.status();
     if !status.is_success() {
         bail!("history: HTTP {status}");
     }
+    let alias_sync = rsp
+        .headers()
+        .get(reqwest::header::SERVER)
+        .and_then(|v| v.to_str().ok())
+        .map_or(false, server_syncs_aliases);
     let history = parse_history(&rsp.bytes()?)?;
+    let sent_aliases = entries
+        .iter()
+        .map(|e| &e.id)
+        .chain(aliases.iter().map(|a| &a.id));
+    for id in sent_aliases {
+        // A v4 server answers 200 but drops renames: keep them pending until one is taken.
+        if alias_sync || answer_has_alias_at(&history, id) {
+            state.alias_pending.remove(id);
+        }
+    }
+    save_state(state)?;
 
     // 2) A delete made while offline must not hide connections other devices made after it:
     // where the server already has a newer connection, the delete stays local only.
@@ -304,6 +357,56 @@ fn exchange(feed: Feed<'_>, state: &mut State) -> ResultType<()> {
         crate::flutter_ffi::main_load_recent_peers();
     }
     Ok(())
+}
+
+/// `fork-feed/5` and later take the `aliases` and `alias_at` of a report.
+fn server_syncs_aliases(server: &str) -> bool {
+    server
+        .strip_prefix("fork-feed/")
+        .map(|v| v.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+        .and_then(|v| v.parse::<u32>().ok())
+        .map_or(false, |v| v >= 5)
+}
+
+fn answer_has_alias_at(h: &History, id: &str) -> bool {
+    h.entries.iter().any(|e| e.id == id && e.alias_at > 0)
+}
+
+fn history_body(entries: &[Entry], aliases: &[AliasReport]) -> serde_json::Value {
+    let mut body = serde_json::json!({ "now": unix_now(), "entries": entries });
+    if !aliases.is_empty() {
+        body["aliases"] = serde_json::json!(aliases);
+    }
+    body
+}
+
+/// A pending rename rides in the own entry with its time.
+fn add_aliases(entries: &mut [Entry], state: &State) {
+    for e in entries.iter_mut() {
+        if let Some(alias) = state.alias_pending.get(&e.id) {
+            e.alias = alias.clone();
+            e.alias_at = state.alias_at.get(&e.id).copied().unwrap_or(0);
+        }
+    }
+}
+
+/// Pending renames of peers not in the own entries, newest first.
+fn alias_report(state: &State, entries: &[Entry]) -> Vec<AliasReport> {
+    let own: HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+    let mut v: Vec<AliasReport> = state
+        .alias_pending
+        .iter()
+        .filter(|(id, _)| valid_id(id) && !own.contains(id.as_str()))
+        .map(|(id, alias)| AliasReport {
+            id: id.clone(),
+            alias: alias.clone(),
+            alias_at: state.alias_at.get(id).copied().unwrap_or(0),
+        })
+        .filter(|a| a.alias_at > 0)
+        .collect();
+    v.sort_unstable_by(|a, b| b.alias_at.cmp(&a.alias_at).then_with(|| a.id.cmp(&b.id)));
+    v.truncate(MAX_REPORT);
+    v
 }
 
 fn entry_for(id: String, t: i64, exists: bool) -> Entry {
@@ -373,7 +476,37 @@ fn apply(plan: &Plan, state: &mut State, files: &HashMap<String, (i64, PathBuf)>
     for (id, t) in &plan.known {
         state.known.insert(id.clone(), *t);
     }
+    for (id, alias, t) in &plan.alias {
+        if PeerConfig::exists(id) && set_alias(id, alias) {
+            changed = true;
+        }
+        let at = state.alias_at.entry(id.clone()).or_insert(*t);
+        *at = (*at).max(*t);
+    }
     changed
+}
+
+/// Stores the alias without moving the peer in Recent (ordered by the file time).
+fn set_alias(id: &str, alias: &str) -> bool {
+    let mut c = PeerConfig::load(id);
+    if c.options.get("alias").map_or("", |s| s.as_str()) == alias {
+        return false;
+    }
+    let path = PeerConfig::get_vec_id_modified_time_path(&Some(vec![id.to_owned()]))
+        .into_iter()
+        .next();
+    if alias.is_empty() {
+        c.options.remove("alias");
+    } else {
+        c.options.insert("alias".to_owned(), alias.to_owned());
+    }
+    c.store(id);
+    if let Some((_, t, p)) = path {
+        if let Err(err) = set_mtime(&p, unix_secs(t)) {
+            log::warn!("fork history: cannot keep the time of {id}: {err}");
+        }
+    }
+    true
 }
 
 fn set_mtime(p: &std::path::Path, t: i64) -> std::io::Result<()> {
@@ -414,11 +547,17 @@ fn apply_event(state: &mut State, ev: Event) {
         Event::Removed(id, t) => {
             state.own.remove(&id);
             state.known.remove(&id);
+            state.alias_at.remove(&id);
+            state.alias_pending.remove(&id);
             state.synced.retain(|x| x != &id);
             if !state.pending_deletes.contains(&id) {
                 state.pending_deletes.push(id.clone());
             }
             state.local_deleted.insert(id, t);
+        }
+        Event::Alias(id, alias, t) => {
+            state.alias_at.insert(id.clone(), t);
+            state.alias_pending.insert(id, alias);
         }
     }
 }
@@ -525,17 +664,66 @@ fn plan(
             p.known.push((e.id.clone(), t));
         }
     }
+    for e in &h.entries {
+        if e.alias_at <= 0
+            || !valid_id(&e.id)
+            || e.id == own_id
+            || gone.contains(e.id.as_str())
+            || state.pending_deletes.contains(&e.id)
+            || state.alias_pending.contains_key(&e.id)
+            || !(local.contains_key(&e.id) || p.create.iter().any(|c| c.id == e.id))
+        {
+            continue;
+        }
+        let at = (e.alias_at - offset).min(local_now);
+        // The alias already applied is planned again (set_alias skips an unchanged file): an
+        // open session may have stored its cached config with the old alias over it.
+        if at + SAME_TIME_SLACK >= state.alias_at.get(&e.id).copied().unwrap_or(0) {
+            p.alias.push((e.id.clone(), clip(&e.alias, MAX_TEXT), at));
+        }
+    }
     p
 }
 
-/// Peer IDs as RustDesk uses them (numeric IDs, `id@server`, host names or addresses).
+/// Peer IDs as RustDesk uses them (numeric IDs, `id@server`, host names or addresses, or a
+/// bracketed IPv6 address with an optional zone and port). Brackets only as a whole bracketed
+/// IPv6 literal. fork_feed.py valid_peer_id (PEER_ID_RE / IPV6_ID_RE) is the same rule.
 fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && !id.starts_with('.')
+    if id.len() > MAX_ID_LEN {
+        return false;
+    }
+    if id.starts_with('[') {
+        return valid_ipv6_id(id);
+    }
+    id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | ':'))
+}
+
+/// `[addr]`, `[addr%zone]`, optionally followed by `:port`.
+fn valid_ipv6_id(id: &str) -> bool {
+    let Some((inner, rest)) = id[1..].split_once(']') else {
+        return false;
+    };
+    let (addr, zone) = match inner.split_once('%') {
+        Some((a, z)) => (a, Some(z)),
+        None => (inner, None),
+    };
+    let port_ok = rest.is_empty()
+        || rest.strip_prefix(':').map_or(false, |p| {
+            (1..=5).contains(&p.len()) && p.chars().all(|c| c.is_ascii_digit())
+        });
+    !addr.is_empty()
+        && addr
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+        && zone.map_or(true, |z| {
+            (1..=16).contains(&z.len())
+                && z.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        })
+        && port_ok
 }
 
 fn clip(s: &str, n: usize) -> String {
@@ -543,7 +731,12 @@ fn clip(s: &str, n: usize) -> String {
 }
 
 fn bound(state: &mut State) {
-    for m in [&mut state.own, &mut state.known, &mut state.local_deleted] {
+    for m in [
+        &mut state.own,
+        &mut state.known,
+        &mut state.local_deleted,
+        &mut state.alias_at,
+    ] {
         if m.len() > MAX_IDS {
             let mut v: Vec<(i64, String)> = m.iter().map(|(k, t)| (*t, k.clone())).collect();
             v.sort_unstable_by(|a, b| b.cmp(a));
@@ -557,6 +750,8 @@ fn bound(state: &mut State) {
             v.drain(..n);
         }
     }
+    let alias_at = &state.alias_at;
+    state.alias_pending.retain(|id, _| alias_at.contains_key(id));
 }
 
 fn local_files() -> HashMap<String, (i64, PathBuf)> {
@@ -608,6 +803,7 @@ mod tests {
             platform: platform.into(),
             alias: String::new(),
             last_connected: t,
+            alias_at: 0,
         }
     }
 
@@ -741,6 +937,159 @@ mod tests {
         };
         // Same clocks: "1" was connected elsewhere after the delete, "2" before it.
         assert_eq!(stale_deletes(&h, &state, 5_000), vec!["1".to_owned()]);
+    }
+
+    fn aliased(id: &str, alias: &str, alias_at: i64) -> Entry {
+        Entry {
+            alias: alias.into(),
+            alias_at,
+            ..entry(id, "Windows", 900)
+        }
+    }
+
+    #[test]
+    fn newer_server_alias_applies_older_is_ignored_and_empty_clears() {
+        let h = History {
+            now: 1100,
+            entries: vec![
+                aliased("111111111", "Office", 1050),
+                aliased("222222222", "Old", 1050),
+                aliased("333333333", "", 1080),
+                aliased("444444444", "Legacy", 0),
+                aliased("555555555", "New", 1050),
+                aliased("666666666", "Mine", 1090),
+                aliased("888888888", "Again", 1050),
+                Entry {
+                    platform: String::new(),
+                    ..aliased("777777777", "Not here", 1050)
+                },
+            ],
+            deleted: vec![],
+        };
+        let mut state = State::default();
+        state.alias_at.insert("222222222".into(), 960);
+        state.alias_at.insert("333333333".into(), 900);
+        state.alias_at.insert("888888888".into(), 952);
+        apply_event(&mut state, Event::Alias("666666666".into(), "Local".into(), 990));
+        let local = times(&[
+            ("111111111", 800),
+            ("222222222", 800),
+            ("333333333", 800),
+            ("444444444", 800),
+            ("666666666", 800),
+            ("888888888", 800),
+        ]);
+        // The server's clock is 100 s ahead of ours.
+        let p = plan(&h, &state, &local, "", 1000);
+        assert_eq!(
+            p.alias,
+            vec![
+                ("111111111".to_owned(), "Office".to_owned(), 950),
+                ("333333333".to_owned(), String::new(), 980),
+                ("555555555".to_owned(), "New".to_owned(), 950),
+                ("888888888".to_owned(), "Again".to_owned(), 950),
+            ]
+        );
+        assert_eq!(p.create.len(), 1);
+    }
+
+    #[test]
+    fn local_rename_is_reported_once_with_its_time() {
+        let mut state = seed(&times(&[("111111111", 300)]));
+        apply_event(&mut state, Event::Alias("111111111".into(), "Desk".into(), 400));
+        apply_event(&mut state, Event::Alias("[fe80::1%wlan0]:21118".into(), "Phone".into(), 500));
+        let mut entries: Vec<Entry> = report(&state)
+            .into_iter()
+            .map(|(id, t)| entry_for(id, t, false))
+            .collect();
+        add_aliases(&mut entries, &state);
+        assert_eq!((entries[0].alias.as_str(), entries[0].alias_at), ("Desk", 400));
+        assert_eq!(
+            alias_report(&state, &entries),
+            vec![AliasReport {
+                id: "[fe80::1%wlan0]:21118".into(),
+                alias: "Phone".into(),
+                alias_at: 500,
+            }]
+        );
+        let body = history_body(&entries, &[]).to_string();
+        assert!(!body.contains("\"aliases\""));
+        // Without a pending rename an own entry carries no alias_at.
+        let body = history_body(&[entry("111111111", "Windows", 300)], &[]).to_string();
+        assert!(!body.contains("alias_at"));
+    }
+
+    #[test]
+    fn ipv6_peer_ids_are_valid() {
+        for id in [
+            "123456789",
+            "pc.lan",
+            "123@rs.example.org",
+            "192.168.0.3:21118",
+            "[::1]",
+            "[fe80::1%wlan0]",
+            "[2001:db8::7]:21118",
+            "[::ffff:192.168.0.3]:5",
+        ] {
+            assert!(valid_id(id), "{id}");
+        }
+        let long = format!("[{}]", "a".repeat(99));
+        for id in [
+            "",
+            ".x",
+            "-x",
+            "a/b",
+            "a[b]",
+            "1]",
+            "x[::1]:5",
+            "host]",
+            "[]",
+            "[::1",
+            "[::g]",
+            "[::1%]",
+            "[::1%eth0/1]",
+            "[::1%abcdefghijklmnopq]",
+            "[::1]:",
+            "[::1]:123456",
+            "[::1]x",
+            "[::1]:80:80",
+            "[::1%a%b]",
+            long.as_str(),
+        ] {
+            assert!(!valid_id(id), "{id}");
+        }
+        assert!(valid_id(&"1".repeat(100)));
+        assert!(!valid_id(&"1".repeat(101)));
+    }
+
+    #[test]
+    fn renames_stay_pending_until_the_server_takes_aliases() {
+        assert!(server_syncs_aliases("fork-feed/5 Python/3.12.3"));
+        assert!(server_syncs_aliases("fork-feed/12"));
+        assert!(!server_syncs_aliases("fork-feed/4 Python/3.12.3"));
+        assert!(!server_syncs_aliases("nginx"));
+        assert!(!server_syncs_aliases(""));
+        let h = History {
+            now: 1000,
+            entries: vec![aliased("111111111", "Office", 900), aliased("222222222", "Old", 0)],
+            deleted: vec![],
+        };
+        assert!(answer_has_alias_at(&h, "111111111"));
+        assert!(!answer_has_alias_at(&h, "222222222"));
+        assert!(!answer_has_alias_at(&h, "333333333"));
+    }
+
+    #[test]
+    fn base64_file_names_decode_to_the_peer_id() {
+        // PeerConfig stores IDs with ':' etc. as `base64_<standard base64>`; a '/' or '+' in it
+        // would make the file unreachable, so valid IDs must never produce one.
+        use hbb_common::sodiumoxide::base64::{decode, encode, Variant};
+        for id in ["[fe80::1%wlan0]:21118", "[::ffff:192.168.0.3]", "pc.lan:21118", "1@a:b"] {
+            assert!(valid_id(id));
+            let name = encode(id, Variant::Original);
+            assert!(!name.contains('/') && !name.contains('+'), "{id}");
+            assert_eq!(decode(&name, Variant::Original).unwrap(), id.as_bytes());
+        }
     }
 
     #[test]
