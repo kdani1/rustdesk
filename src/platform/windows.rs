@@ -4548,6 +4548,7 @@ taskkill /F /IM {app_name}.exe{filter}
         }),
     };
 
+    let _fork_update_guard = crate::fork_update_guard::arm(&path, is_service_running);
     run_cmds(cmds, debug, "update")?;
 
     std::thread::sleep(std::time::Duration::from_millis(2000));

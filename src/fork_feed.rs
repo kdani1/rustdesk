@@ -25,6 +25,16 @@
 //! token and reacts to the changes the server names; while that works the periodic refresh is only
 //! a 30-minute safety net. A server without `/v1/wait` (404) leaves the 5-minute refresh in charge.
 //!
+//! Desktop: one process per user runs that loop, the long poll and the history exchange: the one
+//! holding the exclusive lock file `fork_feed.lock`. The always-running tray process
+//! (`start_in_tray`) takes it, so a PC whose window is closed still syncs; a UI started without a
+//! tray takes it itself. The tray keeps the feed options in memory (writing LocalConfig there would
+//! store its stale copy of the whole local config over the UI's) and writes `fork_feed.signal`
+//! (`<feed>.<recent>.<refused>`, each the time of its last change). A UI that does not hold the
+//! lock checks that file every 15 s: on a feed change it runs its own one-shot refresh (enroll,
+//! list, update offer; no history), on a Recent change it reloads Recent, and it takes the lock
+//! over once the tray is gone.
+//!
 //! Android updates come from the `android` channel, or `android-latency` for the side-by-side
 //! `.latency` package, so each package is offered its own APK.
 
@@ -85,6 +95,32 @@ const WAIT_BACKOFF_MAX: Duration = Duration::from_secs(300);
 static LONG_POLL_OK: AtomicBool = AtomicBool::new(false);
 /// A refresh asked for by `/v1/wait` is waiting for the running one to finish.
 static REFRESH_QUEUED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const OWNER_LOCK_FILE: &str = "fork_feed.lock";
+const SIGNAL_FILE: &str = "fork_feed.signal";
+pub(crate) const SIGNAL_FEED: usize = 0;
+pub(crate) const SIGNAL_RECENT: usize = 1;
+pub(crate) const SIGNAL_REFUSED: usize = 2;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const OWNER_RETRY: Duration = Duration::from_secs(30);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const FOLLOW_PERIOD: Duration = Duration::from_secs(15);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const EVENTS_POLL: Duration = Duration::from_secs(5);
+/// Desktop: this process holds `fork_feed.lock` (Android and iOS have one process and always run
+/// the feed).
+static OWNER: AtomicBool = AtomicBool::new(false);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static OWNER_LOCK: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static FOLLOWING: AtomicBool = AtomicBool::new(false);
+/// The tray process: feed options stay in BG_OPTIONS, changes go out through SIGNAL_FILE.
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
+static BG_OPTIONS: std::sync::Mutex<Vec<(&'static str, String)>> = std::sync::Mutex::new(Vec::new());
+/// A feed option or the offer changed in the tray since the last signal.
+static FEED_CHANGED: AtomicBool = AtomicBool::new(false);
+static SIGNAL: std::sync::Mutex<[u64; 3]> = std::sync::Mutex::new([0; 3]);
 
 pub fn enabled() -> bool {
     FEED_URL.map_or(false, |u| u.starts_with("https://"))
@@ -285,7 +321,7 @@ pub fn refresh_in_background() {
     if !enabled() {
         return;
     }
-    start_loop();
+    start_loop_or_follow();
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -299,13 +335,225 @@ fn refresh_now() {
         fn drop(&mut self) {
             RUNNING.store(false, Ordering::SeqCst);
             notify_ui();
+            if FEED_CHANGED.swap(false, Ordering::SeqCst) {
+                bump_signal(SIGNAL_FEED);
+            }
         }
     }
     let _done = Done;
     if let Err(e) = refresh() {
         log::warn!("fork feed: {e}");
-        LocalConfig::set_option(OPTION_STATUS.to_owned(), format!("error: {e}"));
+        set_opt(OPTION_STATUS, format!("error: {e}"));
     }
+}
+
+/// Desktop: runs the loop when this process gets the per-user lock, else follows its holder.
+fn start_loop_or_follow() {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if !try_own() {
+        start_follow();
+        return;
+    }
+    start_loop();
+}
+
+pub(crate) fn is_owner() -> bool {
+    cfg!(any(target_os = "android", target_os = "ios")) || OWNER.load(Ordering::SeqCst)
+}
+
+/// LocalConfig, except in the tray (see BACKGROUND).
+fn set_opt(k: &'static str, v: String) {
+    if !BACKGROUND.load(Ordering::SeqCst) {
+        LocalConfig::set_option(k.to_owned(), v);
+        return;
+    }
+    let mut o = BG_OPTIONS.lock().unwrap();
+    match o.iter_mut().find(|(n, _)| *n == k) {
+        Some((_, old)) if *old == v => return,
+        Some((_, old)) => *old = v,
+        None => o.push((k, v)),
+    }
+    FEED_CHANGED.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn status() -> String {
+    if !BACKGROUND.load(Ordering::SeqCst) {
+        return LocalConfig::get_option(OPTION_STATUS);
+    }
+    BG_OPTIONS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(n, _)| *n == OPTION_STATUS)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+/// Called by the tray process (src/tray.rs): runs the feed for this user whenever no other
+/// process holds the lock (a UI started before the tray keeps it until it exits).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn start_in_tray() {
+    // A tray of root (Linux login screen, macOS login window) would enroll root's own key.
+    if !enabled() || crate::platform::is_root() {
+        return;
+    }
+    BACKGROUND.store(true, Ordering::SeqCst);
+    std::thread::spawn(|| {
+        while !try_own() {
+            std::thread::sleep(OWNER_RETRY);
+        }
+        start_loop();
+        queue_refresh();
+    });
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn try_own() -> bool {
+    if OWNER.load(Ordering::SeqCst) {
+        return true;
+    }
+    let Ok(f) = open_locked(&Config::path(OWNER_LOCK_FILE), false) else {
+        return false;
+    };
+    // Kept open for the life of the process; the OS releases it when the process ends.
+    *OWNER_LOCK.lock().unwrap() = Some(f);
+    OWNER.store(true, Ordering::SeqCst);
+    log::info!("fork feed: this process runs the feed refresh");
+    std::thread::spawn(|| loop {
+        std::thread::sleep(EVENTS_POLL);
+        if crate::fork_history::has_queued_events() {
+            crate::fork_history::push_now();
+        }
+    });
+    true
+}
+
+/// A UI while another process (the tray) holds the lock: takes the signalled changes over and
+/// the lock once it is free.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn start_follow() {
+    if FOLLOWING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    log::info!("fork feed: another process runs the feed refresh");
+    std::thread::spawn(|| {
+        let mut seen = read_signal();
+        loop {
+            std::thread::sleep(FOLLOW_PERIOD);
+            if try_own() {
+                start_loop();
+                queue_refresh();
+                return;
+            }
+            let now = read_signal();
+            let changed = signal_changes(&seen, &now);
+            seen = now;
+            if changed[SIGNAL_FEED] {
+                queue_refresh();
+            }
+            #[cfg(feature = "flutter")]
+            if changed[SIGNAL_RECENT] {
+                crate::flutter_ffi::main_load_recent_peers();
+            }
+            if changed[SIGNAL_REFUSED] {
+                crate::fork_history::notify_refused();
+            }
+        }
+    });
+}
+
+/// Opens (creating) `path` for this process alone: Windows without sharing, elsewhere with an
+/// exclusive `flock`. Either is released when the file is closed or the process ends. `wait`
+/// waits for a short-lived holder; otherwise a held file fails at once.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn open_locked(path: &std::path::Path, wait: bool) -> std::io::Result<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0);
+        let mut tries = 0;
+        loop {
+            match opts.open(path) {
+                // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+                Err(e) if wait && tries < 40 && matches!(e.raw_os_error(), Some(32 | 33)) => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                r => return r,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use hbb_common::libc;
+        use std::os::unix::io::AsRawFd;
+        let f = opts.open(path)?;
+        let op = if wait {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_EX | libc::LOCK_NB
+        };
+        if unsafe { libc::flock(f.as_raw_fd(), op) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(f)
+    }
+}
+
+/// Tray only: records a change for an open UI (SIGNAL_FEED, SIGNAL_RECENT or SIGNAL_REFUSED).
+pub(crate) fn bump_signal(i: usize) {
+    if !BACKGROUND.load(Ordering::SeqCst) {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let mut s = SIGNAL.lock().unwrap();
+    let Some(v) = s.get_mut(i) else {
+        return;
+    };
+    *v = next_signal(*v, now);
+    let path = Config::path(SIGNAL_FILE);
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, format_signal(&s)).and_then(|_| std::fs::rename(&tmp, &path)) {
+        log::warn!("fork feed: cannot write the signal file: {e}");
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn read_signal() -> [u64; 3] {
+    std::fs::read_to_string(Config::path(SIGNAL_FILE))
+        .map(|t| parse_signal(&t))
+        .unwrap_or_default()
+}
+
+fn next_signal(prev: u64, now: u64) -> u64 {
+    now.max(prev.saturating_add(1))
+}
+
+fn format_signal(s: &[u64; 3]) -> String {
+    format!("{}.{}.{}", s[0], s[1], s[2])
+}
+
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+fn parse_signal(t: &str) -> [u64; 3] {
+    let mut s = [0; 3];
+    for (v, p) in s.iter_mut().zip(t.trim().split('.')) {
+        *v = p.parse().unwrap_or(0);
+    }
+    s
+}
+
+/// Which parts changed since `seen`; a part the tray has not set since it started (0) is no
+/// change.
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+fn signal_changes(seen: &[u64; 3], now: &[u64; 3]) -> [bool; 3] {
+    std::array::from_fn(|i| now[i] != 0 && now[i] != seen[i])
 }
 
 /// How long the periodic loop waits before the next refresh, by the last stored status and the
@@ -332,7 +580,7 @@ fn start_loop() {
     std::thread::spawn(|| {
         let mut pending_polls = 0u32;
         loop {
-            let status = LocalConfig::get_option(OPTION_STATUS);
+            let status = status();
             pending_polls = if status == "pending" { pending_polls.saturating_add(1) } else { 0 };
             let mut period = next_period(&status, pending_polls);
             if status == "approved" && LONG_POLL_OK.load(Ordering::SeqCst) {
@@ -430,7 +678,7 @@ fn wait_loop() {
     let mut backoff = WAIT_BACKOFF_MIN;
     let mut feed = None;
     loop {
-        if LocalConfig::get_option(OPTION_STATUS) != "approved" {
+        if status() != "approved" {
             LONG_POLL_OK.store(false, Ordering::SeqCst);
             resync |= !token.is_empty();
             token.clear();
@@ -526,7 +774,7 @@ fn refresh() -> ResultType<()> {
         bail!("no ID yet");
     }
     let key = device_key()?;
-    LocalConfig::set_option(OPTION_FINGERPRINT.to_owned(), fingerprint(&key));
+    set_opt(OPTION_FINGERPRINT, fingerprint(&key));
     let client = client()?;
     let name = crate::common::hostname();
     let body = serde_json::json!({ "id": id, "name": name, "os": platform(), "key": key });
@@ -539,8 +787,8 @@ fn refresh() -> ResultType<()> {
     let st = v["status"].as_str().unwrap_or_default().to_owned();
     if st != "approved" {
         // Pending, or revoked: the device sees no list until it is approved (again).
-        LocalConfig::set_option(OPTION_DEVICES.to_owned(), String::new());
-        LocalConfig::set_option(OPTION_STATUS.to_owned(), if st.is_empty() { "error: bad answer".to_owned() } else { st });
+        set_opt(OPTION_DEVICES, String::new());
+        set_opt(OPTION_STATUS, if st.is_empty() { "error: bad answer".to_owned() } else { st });
         withdraw_offer();
         return Ok(());
     }
@@ -552,8 +800,8 @@ fn refresh() -> ResultType<()> {
     };
     let rsp = get("/v1/devices").send()?;
     if rsp.status().as_u16() == 403 {
-        LocalConfig::set_option(OPTION_DEVICES.to_owned(), String::new());
-        LocalConfig::set_option(OPTION_STATUS.to_owned(), "pending".to_owned());
+        set_opt(OPTION_DEVICES, String::new());
+        set_opt(OPTION_STATUS, "pending".to_owned());
         withdraw_offer();
         return Ok(());
     }
@@ -561,14 +809,14 @@ fn refresh() -> ResultType<()> {
         bail!("devices: HTTP {}", rsp.status());
     }
     let devices = parse_devices(&rsp.bytes()?, &id)?;
-    LocalConfig::set_option(OPTION_DEVICES.to_owned(), serde_json::to_string(&devices)?);
-    LocalConfig::set_option(OPTION_STATUS.to_owned(), "approved".to_owned());
+    set_opt(OPTION_DEVICES, serde_json::to_string(&devices)?);
+    set_opt(OPTION_STATUS, "approved".to_owned());
     crate::fork_history::sync_after_refresh(&client, &base, &id, &key);
 
     // The update check must not turn a working device list into an error banner.
     let update = check_update(&get);
-    LocalConfig::set_option(
-        OPTION_UPDATE_STATUS.to_owned(),
+    set_opt(
+        OPTION_UPDATE_STATUS,
         match &update {
             Ok(()) => String::new(),
             Err(e) => {
@@ -647,6 +895,7 @@ fn check_update(get: &dyn Fn(&str) -> reqwest::blocking::RequestBuilder) -> Resu
         }
     }
     if OFFERED_BUILD.swap(m.build, Ordering::SeqCst) != m.build {
+        FEED_CHANGED.store(true, Ordering::SeqCst);
         log::info!("fork feed: build {} ({}) offered", m.build, m.version);
     }
     Ok(())
@@ -723,6 +972,7 @@ fn withdraw_offer() {
     url.clear();
     drop(url);
     OFFERED_BUILD.store(0, Ordering::SeqCst);
+    FEED_CHANGED.store(true, Ordering::SeqCst);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if let Ok(mut d) = DOWNLOADED.lock() {
         *d = None;
@@ -916,6 +1166,33 @@ mod tests {
         assert!(parse_wait(br#"{"token":"1.2.3&x=1"}"#).is_err());
         assert_eq!(next_backoff(WAIT_BACKOFF_MIN), Duration::from_secs(10));
         assert_eq!(next_backoff(Duration::from_secs(200)), WAIT_BACKOFF_MAX);
+    }
+
+    #[test]
+    fn signal_reports_only_parts_the_tray_changed() {
+        let seen = parse_signal("100.200.300\n");
+        assert_eq!(seen, [100, 200, 300]);
+        assert_eq!(format_signal(&seen), "100.200.300");
+        assert_eq!(signal_changes(&seen, &[150, 200, 300]), [true, false, false]);
+        assert_eq!(signal_changes(&seen, &parse_signal("100.250.301")), [false, true, true]);
+        // A restarted tray starts from 0: parts it has not set yet are no change.
+        assert_eq!(signal_changes(&seen, &[400, 0, 0]), [true, false, false]);
+        assert_eq!(parse_signal(""), [0, 0, 0]);
+        assert_eq!(parse_signal("x.5"), [0, 5, 0]);
+        // Two changes in the same millisecond still differ.
+        assert_eq!(next_signal(1000, 1000), 1001);
+        assert_eq!(next_signal(1000, 2000), 2000);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn feed_lock_has_one_holder_at_a_time() {
+        let path = std::env::temp_dir().join(format!("fork_feed_lock_test_{}", std::process::id()));
+        let first = open_locked(&path, false).unwrap();
+        assert!(open_locked(&path, false).is_err());
+        drop(first);
+        assert!(open_locked(&path, false).is_ok());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

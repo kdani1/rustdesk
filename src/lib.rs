@@ -24,6 +24,9 @@ pub mod fork_feed;
 pub mod fork_history;
 /// Fork-only: the user-visible app name (see src/fork_brand.rs).
 pub mod fork_brand;
+/// Fork-only: rollback watchdog of the in-place Windows update (see src/fork_update_guard.rs).
+#[cfg(any(windows, test))]
+pub mod fork_update_guard;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;
 #[cfg(not(any(target_os = "ios")))]
