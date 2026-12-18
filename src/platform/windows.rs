@@ -2253,6 +2253,7 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
         version_build = versions[2];
     }
     let app_name = crate::get_app_name();
+    let display_name = crate::fork_brand::display_app_name();
 
     let current_exe = std::env::current_exe()?;
     let cur_exe = current_exe
@@ -2380,7 +2381,7 @@ md \"{path}\"
 {copy_exe}
 reg add {subkey} /f
 reg add {subkey} /f /v DisplayIcon /t REG_SZ /d \"{display_icon}\"
-reg add {subkey} /f /v DisplayName /t REG_SZ /d \"{app_name}\"
+reg add {subkey} /f /v DisplayName /t REG_SZ /d \"{display_name}\"
 reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
 reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
 reg add {subkey} /f /v BuildDate /t REG_SZ /d \"{build_date}\"
@@ -4425,6 +4426,8 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
         };
         format!("{}{}", reg_cmd_main, reg_cmd_msi)
     };
+    let reg_cmd =
+        reg_cmd + &crate::fork_brand::reg_display_name_cmd(&subkey, is_msi.unwrap_or(false));
 
     let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
     let restore_service_cmd = if is_service_running {
