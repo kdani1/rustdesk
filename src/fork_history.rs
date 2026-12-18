@@ -18,10 +18,15 @@
 //! per peer and a newer server alias replaces the local one. `alias_at` holds the time of the alias
 //! last set or applied here. An own entry that is not a pending rename carries no `alias_at`, so it
 //! never overrides the server's alias.
+//!
+//! Desktop: only the process that runs the feed (src/fork_feed.rs, `is_owner`) reads and writes
+//! the state file. Other processes (a UI while the tray runs the feed) append their events to
+//! `fork_history.events`, one JSON line each, under an exclusive file lock; the owner drains that
+//! file into the state at its next sync and checks it every 5 s.
 
 use hbb_common::{
     bail,
-    config::{Config, LocalConfig, PeerConfig, PeerInfoSerde},
+    config::{Config, PeerConfig, PeerInfoSerde},
     log,
     serde_derive::{Deserialize, Serialize},
     ResultType,
@@ -53,8 +58,14 @@ pub const EVENT_DELETE_REFUSED: &str = "fork_recent_delete_refused";
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const EVENTS_FILE: &str = "fork_history.events";
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_EVENTS_FILE: u64 = 256 * 1024;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static FLUSHING: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum Event {
     Connected(String, i64),
     Removed(String, i64),
@@ -163,17 +174,124 @@ fn queue(ev: Event) {
     if !crate::fork_feed::enabled() {
         return;
     }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let removed = matches!(ev, Event::Removed(..));
     if let Ok(mut q) = EVENTS.lock() {
         if q.len() < MAX_IDS {
             q.push(ev);
         }
     }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if !crate::fork_feed::is_owner() {
+        // The caller deletes the peer file right after this, and the owner lists the files before
+        // it takes the events: a delete must be on disk first, or the owner recreates the entry.
+        if removed {
+            flush_now();
+        }
+        flush_to_owner();
+        return;
+    }
     push_now();
+}
+
+/// Writes the queued events on the calling thread (the FFI thread of a delete), unless a
+/// background flush is running, which then takes them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn flush_now() {
+    if FLUSHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let events = match EVENTS.lock() {
+        Ok(mut q) => std::mem::take(&mut *q),
+        Err(_) => Vec::new(),
+    };
+    if !events.is_empty() {
+        if let Err(e) = append_events(&events) {
+            log::warn!("fork history: cannot queue {} events: {e}", events.len());
+        }
+    }
+    FLUSHING.store(false, Ordering::SeqCst);
+}
+
+/// Moves the queued events to the events file in the background, in their order.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn flush_to_owner() {
+    if FLUSHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| loop {
+        let events = match EVENTS.lock() {
+            Ok(mut q) => std::mem::take(&mut *q),
+            Err(_) => Vec::new(),
+        };
+        if !events.is_empty() {
+            if let Err(e) = append_events(&events) {
+                log::warn!("fork history: cannot queue {} events: {e}", events.len());
+            }
+        }
+        FLUSHING.store(false, Ordering::SeqCst);
+        let more = EVENTS.lock().map_or(false, |q| !q.is_empty());
+        if !more || FLUSHING.swap(true, Ordering::SeqCst) {
+            break;
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn append_events(events: &[Event]) -> ResultType<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = crate::fork_feed::open_locked(&Config::path(EVENTS_FILE), true)?;
+    if f.seek(SeekFrom::End(0))? > MAX_EVENTS_FILE {
+        bail!("the events file is full");
+    }
+    f.write_all(event_lines(events).as_bytes())?;
+    Ok(())
+}
+
+/// Owner: the events other processes queued, oldest first; the file is emptied.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn take_file_events() -> Vec<Event> {
+    use std::io::Read;
+    if !has_queued_events() {
+        return Vec::new();
+    }
+    let mut text = String::new();
+    let taken = crate::fork_feed::open_locked(&Config::path(EVENTS_FILE), true).and_then(|mut f| {
+        f.read_to_string(&mut text)?;
+        // Not applied unless emptied: a delete applied twice could delete a newer connection.
+        f.set_len(0)
+    });
+    if let Err(e) = taken {
+        log::warn!("fork history: cannot read the events file: {e}");
+        return Vec::new();
+    }
+    parse_event_lines(&text)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn has_queued_events() -> bool {
+    std::fs::metadata(Config::path(EVENTS_FILE)).map_or(false, |m| m.len() > 0)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn event_lines(events: &[Event]) -> String {
+    events
+        .iter()
+        .filter_map(|e| serde_json::to_string(e).ok())
+        .map(|l| l + "\n")
+        .collect()
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn parse_event_lines(text: &str) -> Vec<Event> {
+    text.lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
 }
 
 /// Starts a sync in the background; while one runs, it runs once more afterwards instead.
 pub fn push_now() {
-    if !crate::fork_feed::enabled() {
+    if !crate::fork_feed::enabled() || !crate::fork_feed::is_owner() {
         return;
     }
     DIRTY.store(true, Ordering::SeqCst);
@@ -190,6 +308,9 @@ pub(crate) fn sync_after_refresh(
     id: &str,
     key: &str,
 ) {
+    if !crate::fork_feed::is_owner() {
+        return;
+    }
     DIRTY.store(true, Ordering::SeqCst);
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
@@ -240,7 +361,7 @@ fn sync_once(feed: Option<Feed<'_>>) -> ResultType<()> {
     if let Some(feed) = feed {
         return exchange(feed, &mut state);
     }
-    if LocalConfig::get_option(crate::fork_feed::OPTION_STATUS) != "approved" {
+    if crate::fork_feed::status() != "approved" {
         return Ok(());
     }
     let (client, base, id, key) = crate::fork_feed::history_feed()?;
@@ -341,6 +462,7 @@ fn exchange(feed: Feed<'_>, state: &mut State) -> ResultType<()> {
     }
     if refused {
         notify_refused();
+        crate::fork_feed::bump_signal(crate::fork_feed::SIGNAL_REFUSED);
     }
 
     // 4) Apply the merged history. List the files before taking new events, so a delete that
@@ -353,6 +475,7 @@ fn exchange(feed: Feed<'_>, state: &mut State) -> ResultType<()> {
     bound(state);
     save_state(state)?;
     if changed {
+        crate::fork_feed::bump_signal(crate::fork_feed::SIGNAL_RECENT);
         #[cfg(feature = "flutter")]
         crate::flutter_ffi::main_load_recent_peers();
     }
@@ -516,7 +639,7 @@ fn set_mtime(p: &std::path::Path, t: i64) -> std::io::Result<()> {
         .set_modified(UNIX_EPOCH + Duration::from_secs(t.max(0) as u64))
 }
 
-fn notify_refused() {
+pub(crate) fn notify_refused() {
     #[cfg(feature = "flutter")]
     {
         let data = format!("{{\"name\":\"{EVENT_DELETE_REFUSED}\"}}");
@@ -525,6 +648,10 @@ fn notify_refused() {
 }
 
 fn drain_events(state: &mut State) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    for ev in take_file_events() {
+        apply_event(state, ev);
+    }
     let events = match EVENTS.lock() {
         Ok(mut q) => std::mem::take(&mut *q),
         Err(_) => return,
@@ -1090,6 +1217,29 @@ mod tests {
             assert!(!name.contains('/') && !name.contains('+'), "{id}");
             assert_eq!(decode(&name, Variant::Original).unwrap(), id.as_bytes());
         }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn events_from_another_process_keep_their_order() {
+        let events = vec![
+            Event::Connected("111111111".into(), 400),
+            Event::Alias("[fe80::1%wlan0]:21118".into(), "Phone \"2\"".into(), 410),
+            Event::Removed("111111111".into(), 420),
+        ];
+        let mut text = event_lines(&events);
+        // A torn or foreign line is skipped, the rest still applies.
+        text.push_str("{\"Connected\":[\"x\"\n");
+        text.push_str(&event_lines(&[Event::Connected("222222222".into(), 430)]));
+        let parsed = parse_event_lines(&text);
+        assert_eq!(parsed[..3], events[..]);
+        assert_eq!(parsed[3], Event::Connected("222222222".into(), 430));
+        let mut state = State::default();
+        for ev in parsed {
+            apply_event(&mut state, ev);
+        }
+        assert_eq!(state.pending_deletes, vec!["111111111".to_owned()]);
+        assert_eq!(report(&state), vec![("222222222".to_owned(), 430)]);
     }
 
     #[test]

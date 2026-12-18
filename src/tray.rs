@@ -39,6 +39,7 @@ fn make_tray() -> hbb_common::ResultType<()> {
         log::info!("Another tray process is already running in this session, exit");
         return Ok(());
     }
+    crate::fork_feed::start_in_tray();
 
     let icon;
     #[cfg(target_os = "macos")]
