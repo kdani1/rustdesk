@@ -1990,6 +1990,37 @@ pub fn get_install_info() -> (String, String, String, String) {
     get_install_info_with_subkey(get_valid_subkey())
 }
 
+fn is_same_dir(a: &str, b: &str) -> bool {
+    let norm = |p: &str| p.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
+    !a.is_empty() && norm(a) == norm(b)
+}
+
+fn current_exe_dir() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.to_string_lossy().to_string()))
+        .unwrap_or_default()
+}
+
+/// The install script removes the install folder before it copies the running exe's folder into
+/// it, so an install started from that folder deletes its own source and leaves only the files
+/// in use.
+fn bail_if_installing_from_install_dir(target: &str) -> ResultType<()> {
+    let src = current_exe_dir();
+    let (_, installed, _, _) = get_install_info();
+    if is_same_dir(&src, target) || is_same_dir(&src, &installed) {
+        bail!("Cannot install from the install folder itself: {src}");
+    }
+    Ok(())
+}
+
+/// The installed exe is running: a build date newer than the registered one only means the files
+/// were replaced without the installer, not that an upgrade is waiting.
+pub fn is_running_installed_exe() -> bool {
+    let (_, installed, _, _) = get_install_info();
+    is_same_dir(&current_exe_dir(), &installed)
+}
+
 fn get_default_install_info() -> (String, String, String, String) {
     get_install_info_with_subkey(get_subkey(&crate::get_app_name(), false))
 }
@@ -2239,6 +2270,7 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
     } else {
         exe = exe.replace(&_path, &path);
     }
+    bail_if_installing_from_install_dir(&path)?;
     let mut version_major = "0";
     let mut version_minor = "0";
     let mut version_build = "0";
@@ -5788,6 +5820,28 @@ pub(super) fn get_pids_with_first_arg_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
             )
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod fork_install_dir_tests {
+    use super::is_same_dir;
+
+    #[test]
+    fn the_install_folder_is_recognized_however_it_is_written() {
+        assert!(is_same_dir(
+            r"C:\Program Files\RustDesk",
+            r"c:\program files\rustdesk\"
+        ));
+        assert!(is_same_dir(
+            "C:/Program Files/RustDesk",
+            r"C:\Program Files\RustDesk"
+        ));
+        assert!(!is_same_dir(
+            r"C:\Users\me\AppData\Local\Temp\rustdesk",
+            r"C:\Program Files\RustDesk"
+        ));
+        assert!(!is_same_dir("", ""));
+    }
 }
 
 #[cfg(test)]
