@@ -661,6 +661,42 @@ pub(crate) fn clear_relative_mouse_active(conn: i32) {
     set_relative_mouse_active(conn, false);
 }
 
+/// The mouse buttons one connection holds down. Its input thread releases them when the
+/// connection ends: a button left down keeps the desktop from taking clicks outside the active
+/// window.
+#[derive(Default)]
+pub(crate) struct HeldMouseButtons(i32);
+
+impl HeldMouseButtons {
+    pub(crate) fn note(&mut self, mask: i32) {
+        let buttons = mask >> 3;
+        match mask & MOUSE_TYPE_MASK {
+            MOUSE_TYPE_DOWN => self.0 |= buttons,
+            MOUSE_TYPE_UP => self.0 &= !buttons,
+            _ => {}
+        }
+    }
+
+    /// One release per button still down.
+    pub(crate) fn take_releases(&mut self) -> Vec<MouseEvent> {
+        let held = std::mem::take(&mut self.0);
+        [
+            MOUSE_BUTTON_LEFT,
+            MOUSE_BUTTON_RIGHT,
+            MOUSE_BUTTON_WHEEL,
+            MOUSE_BUTTON_BACK,
+            MOUSE_BUTTON_FORWARD,
+        ]
+        .into_iter()
+        .filter(|button| held & button != 0)
+        .map(|button| MouseEvent {
+            mask: (button << 3) | MOUSE_TYPE_UP,
+            ..Default::default()
+        })
+        .collect()
+    }
+}
+
 static EXITING: AtomicBool = AtomicBool::new(false);
 
 const MOUSE_MOVE_PROTECTION_TIMEOUT: Duration = Duration::from_millis(1_000);
@@ -2766,6 +2802,43 @@ lazy_static::lazy_static! {
         (ControlKey::Insert, true),
         (ControlKey::Delete, true),
     ].iter().map(|(a, b)| (a.value(), b.clone())).collect();
+}
+
+#[cfg(test)]
+mod fork_held_mouse_tests {
+    use super::*;
+
+    fn masks(held: &mut HeldMouseButtons) -> Vec<i32> {
+        held.take_releases().iter().map(|e| e.mask).collect()
+    }
+
+    #[test]
+    fn a_button_still_down_is_released_once() {
+        let mut held = HeldMouseButtons::default();
+        held.note((MOUSE_BUTTON_RIGHT << 3) | MOUSE_TYPE_DOWN);
+        held.note(MOUSE_TYPE_MOVE);
+        assert_eq!(masks(&mut held), [(MOUSE_BUTTON_RIGHT << 3) | MOUSE_TYPE_UP]);
+        assert!(masks(&mut held).is_empty());
+    }
+
+    #[test]
+    fn a_finished_click_needs_no_release() {
+        let mut held = HeldMouseButtons::default();
+        held.note((MOUSE_BUTTON_LEFT << 3) | MOUSE_TYPE_DOWN);
+        held.note((MOUSE_BUTTON_LEFT << 3) | MOUSE_TYPE_UP);
+        assert!(masks(&mut held).is_empty());
+    }
+
+    #[test]
+    fn only_the_buttons_still_down_are_released() {
+        let mut held = HeldMouseButtons::default();
+        held.note((MOUSE_BUTTON_LEFT << 3) | MOUSE_TYPE_DOWN);
+        held.note((MOUSE_BUTTON_BACK << 3) | MOUSE_TYPE_DOWN);
+        held.note((MOUSE_BUTTON_LEFT << 3) | MOUSE_TYPE_UP);
+        // An unnamed change (an older viewer's chord release) says nothing about a button.
+        held.note(MOUSE_TYPE_UP);
+        assert_eq!(masks(&mut held), [(MOUSE_BUTTON_BACK << 3) | MOUSE_TYPE_UP]);
+    }
 }
 
 #[cfg(test)]
