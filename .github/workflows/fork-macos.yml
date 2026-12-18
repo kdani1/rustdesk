@@ -11,6 +11,9 @@ on:
       fork-build:
         description: FORK_BUILD baked into the app
         default: "45"
+      runner:
+        description: macOS arm64 runner label (macos-26 queues for long and was not acquired on 2026-12-18)
+        default: "macos-15"
 
 concurrency:
   group: fork-macos-${{ github.ref }}
@@ -86,7 +89,8 @@ jobs:
             ./flutter/macos/Runner/bridge_generated.h
 
   macos-arm64:
-    runs-on: macos-26
+    # macos-15 (arm64) as upstream used until 2026-11; macos-26 runners were not acquired at all.
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     needs: [bridge]
     steps:
       - name: Export GitHub Actions cache environment variables
