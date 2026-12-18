@@ -4309,7 +4309,7 @@ int versionCmp(String v1, String v2) {
 }
 
 String getWindowName({WindowType? overrideType}) {
-  final name = bind.mainGetAppNameSync();
+  final name = displayAppName;
   switch (overrideType ?? kWindowType) {
     case WindowType.Main:
       return name;
@@ -5506,6 +5506,11 @@ String get appName {
   }
   return _appName;
 }
+
+// Fork: the name shown to the user (src/fork_brand.rs). `appName` stays the real name, which
+// paths, the printer and the Windows install folder are keyed on. Rust translates "RustDesk"
+// to the display name.
+String get displayAppName => translate('RustDesk');
 
 String getConnectionText(bool secure, bool direct, String streamType) {
   String connectionText;

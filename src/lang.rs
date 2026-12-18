@@ -267,7 +267,7 @@ pub fn translate_locale(name: String, locale: &str) -> String {
     };
     let (name, placeholder_value) = extract_placeholder(&name);
     let replace = |s: &&str| {
-        let mut s = s.to_string();
+        let mut s = crate::fork_brand::rebrand(&name, s.to_string());
         if let Some(value) = placeholder_value.as_ref() {
             s = s.replace("{}", &value);
         }
