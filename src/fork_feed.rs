@@ -10,9 +10,10 @@
 //!   A build without it never offers updates.
 //!
 //! Each device keeps a random key (file `fork_feed.key` in the config folder) and enrolls with its
-//! ID, host name and OS. The owner approves it on the server by the key's fingerprint, which the
-//! "Accessible devices" tab shows while the device waits; until then the device gets nothing. The
-//! device list holds IDs, names and OS only: passwords are still entered per connection.
+//! ID, host name and OS. A build with `FORK_ENROLL_SECRET` is approved by itself; without it the
+//! owner approves the device on the server by the key's fingerprint, which the "Accessible devices"
+//! tab shows while the device waits; until then the device gets nothing. The device list holds IDs,
+//! names and OS only; saved passwords need a separate grant (src/fork_access.rs).
 //! The list is stored as JSON in the local option `fork-feed-devices`; `fork-feed-status` holds
 //! `pending` / `approved` / an enroll error, `fork-feed-update-status` the last update error.
 //!
@@ -725,7 +726,7 @@ fn on_wait_changes(changed: &[String]) {
 }
 
 /// A refresh after the running one: one that is already running may have read the old state.
-fn queue_refresh() {
+pub(crate) fn queue_refresh() {
     if REFRESH_QUEUED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -758,7 +759,8 @@ fn refresh() -> ResultType<()> {
     set_opt(OPTION_FINGERPRINT, fingerprint(&key));
     let client = client()?;
     let name = crate::common::hostname();
-    let body = serde_json::json!({ "id": id, "name": name, "os": platform(), "key": key });
+    let mut body = serde_json::json!({ "id": id, "name": name, "os": platform(), "key": key });
+    crate::fork_access::add_to_enroll(&mut body, &id, &key);
     let rsp = client.post(format!("{base}/v1/enroll")).json(&body).send()?;
     let status = rsp.status();
     if !status.is_success() {
@@ -769,6 +771,7 @@ fn refresh() -> ResultType<()> {
     if st != "approved" {
         // Pending, or revoked: the device sees no list until it is approved (again).
         set_opt(OPTION_DEVICES, String::new());
+        set_opt(crate::fork_access::OPTION_ACCESS, String::new());
         set_opt(OPTION_STATUS, if st.is_empty() { "error: bad answer".to_owned() } else { st });
         withdraw_offer();
         return Ok(());
@@ -793,6 +796,15 @@ fn refresh() -> ResultType<()> {
     set_opt(OPTION_DEVICES, serde_json::to_string(&devices)?);
     set_opt(OPTION_STATUS, "approved".to_owned());
     crate::fork_history::sync_after_refresh(&client, &base, &id, &key);
+    match crate::fork_access::sync(&crate::fork_access::Feed {
+        client: &client,
+        base: &base,
+        id: &id,
+        key: &key,
+    }) {
+        Ok(v) => set_opt(crate::fork_access::OPTION_ACCESS, v),
+        Err(e) => log::warn!("fork access: {e}"),
+    }
 
     // The update check must not turn a working device list into an error banner.
     let update = check_update(&get);

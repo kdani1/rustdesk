@@ -3080,6 +3080,11 @@ pub fn main_set_common(_key: String, _value: String) {
         }
     }
 
+    #[cfg(not(target_os = "ios"))]
+    if _key == "fork-access-change" {
+        crate::fork_access::change_in_background(_value.clone());
+    }
+
     #[cfg(target_os = "android")]
     if _key == "fork-download-apk" {
         let build = _value.clone();

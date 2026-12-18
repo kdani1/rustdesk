@@ -107,6 +107,8 @@ fn require_build_time_server() {
         "FORK_FEED_URL",
         "FORK_FEED_CERT_B64",
         "FORK_BUILD",
+        // src/fork_access.rs
+        "FORK_ENROLL_SECRET",
     ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
@@ -124,6 +126,10 @@ fn require_build_time_server() {
         let n: u32 = build.trim().trim_start_matches(['b', 'B']).parse().unwrap_or(0);
         if n == 0 {
             panic!("FORK_FEED_URL is set but FORK_BUILD ({build:?}) is not a build number such as 40 or b40");
+        }
+        let secret = std::env::var("FORK_ENROLL_SECRET").unwrap_or_default();
+        if secret.trim().len() != 64 || !secret.trim().chars().all(|c| c.is_ascii_hexdigit()) {
+            panic!("FORK_FEED_URL is set but FORK_ENROLL_SECRET is not 64 hex digits");
         }
     }
 }

@@ -303,5 +303,11 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("fork-downloading-tip", "Downloading the update ..."),
         ("fork-install-permission-tip", "Allow RustDesk to install apps in the settings that just opened, then tap the notice again."),
         ("fork-other-package-tip", "This app variant is not updated from the feed; install it manually."),
+        ("fork-access-grant", "Share saved passwords with this device"),
+        ("fork-access-revoke", "Stop sharing passwords with this device"),
+        ("fork-access-grant-tip", "This device will get every saved password of your approved devices and can connect to them. Its own saved passwords are shared too. Grant only if it shows this code under Accessible devices:"),
+        ("fork-access-revoke-tip", "This device gets no more passwords. Those it already has stay on it; change them if the device was lost."),
+        ("fork-access-none-tip", "Passwords are not shared with this device. Grant it on an approved device on the home network. Code of this device:"),
+        ("fork-access-shared-tip", "Saved passwords are shared with:"),
     ].iter().cloned().collect();
 }

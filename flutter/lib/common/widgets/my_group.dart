@@ -40,6 +40,7 @@ class _MyGroupState extends State<MyGroup> {
                 err: gFFI.groupModel.groupLoadError,
                 retry: null,
                 close: () => gFFI.groupModel.groupLoadError.value = ''),
+            _buildForkAccessTip(context),
             Expanded(
                 child: Align(
                     alignment: Alignment.topLeft,
@@ -72,6 +73,31 @@ class _MyGroupState extends State<MyGroup> {
         ],
       );
     });
+  }
+
+  /// Fork: who shares the saved passwords, or the code to compare when this device does not.
+  Widget _buildForkAccessTip(BuildContext context) {
+    final access = gFFI.groupModel.forkAccess.value;
+    if (access == null) return const SizedBox.shrink();
+    final String text;
+    if (access.trusted) {
+      final names = access.devices.where((d) => d.trusted).map((d) {
+        final name = gFFI.groupModel.peers
+            .firstWhereOrNull((p) => p.id == d.id)
+            ?.hostname;
+        return name == null || name.isEmpty ? d.id : '$name (${d.id})';
+      }).join(', ');
+      if (names.isEmpty) return const SizedBox.shrink();
+      text = '${translate('fork-access-shared-tip')} $names';
+    } else {
+      text = '${translate('fork-access-none-tip')} ${access.code}';
+    }
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: SelectableText(text,
+          style: TextStyle(
+              fontSize: 12, color: Theme.of(context).hintColor)),
+    ).marginOnly(bottom: 8);
   }
 
   Widget _buildLandscape() {

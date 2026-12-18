@@ -3,6 +3,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
+import 'package:flutter_hbb/models/fork_access.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -47,7 +48,12 @@ class GroupModel {
     return _forkFeedBuilt! && !gFFI.userModel.isLogin;
   }
 
+  /// Fork: which devices share saved passwords (src/fork_access.rs); null while unknown.
+  final Rxn<ForkAccess> forkAccess = Rxn<ForkAccess>();
+
   Future<void> _pullForkFeed() async {
+    forkAccess.value =
+        ForkAccess.parse(bind.mainGetLocalOption(key: 'fork-feed-access'));
     final status = bind.mainGetLocalOption(key: 'fork-feed-status');
     final List<Peer> tmpPeers = [];
     try {
@@ -109,6 +115,13 @@ class GroupModel {
           if (!forkFeed) return;
           await _pullForkFeed();
           groupLoading.value = false;
+        });
+        platformFFI.registerEventHandler('fork_access_result', 'group_model',
+            (Map<String, dynamic> evt) async {
+          final error = (evt['error'] ?? '').toString();
+          showToast(error.isEmpty
+              ? translate('Successful')
+              : '${translate('Failed')}: $error');
         });
       }
       groupLoading.value = !quiet && bind.mainGetLocalOption(key: 'fork-feed-status').isEmpty;

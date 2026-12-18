@@ -22,6 +22,9 @@ pub mod fork_feed;
 /// Fork-only: Recent sessions shared through the feed (see src/fork_history.rs).
 #[cfg(not(target_os = "ios"))]
 pub mod fork_history;
+/// Fork-only: saved passwords shared between trusted devices (see src/fork_access.rs).
+#[cfg(not(target_os = "ios"))]
+pub mod fork_access;
 /// Fork-only: the user-visible app name (see src/fork_brand.rs).
 pub mod fork_brand;
 /// Fork-only: rollback watchdog of the in-place Windows update (see src/fork_update_guard.rs).
