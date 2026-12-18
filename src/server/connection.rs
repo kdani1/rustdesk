@@ -2100,6 +2100,8 @@ impl Connection<'_> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
         let mut block_input_mode = false;
+        let mut held_buttons = HeldMouseButtons::default();
+        let mut mouse_conn_id = 0;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             rdev::set_mouse_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
@@ -2111,6 +2113,10 @@ impl Connection<'_> {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
                     MessageInput::Mouse(mouse_input) => {
+                        if mouse_input.simulate {
+                            held_buttons.note(mouse_input.msg.mask);
+                            mouse_conn_id = mouse_input.conn_id;
+                        }
                         handle_mouse(
                             &mouse_input.msg,
                             mouse_input.conn_id,
@@ -2170,6 +2176,15 @@ impl Connection<'_> {
                     }
                 }
             }
+        }
+        // The connection is gone, so no release can come from it any more.
+        for release in held_buttons.take_releases() {
+            log::info!(
+                "conn {} ended with a mouse button down, released (mask {})",
+                mouse_conn_id,
+                release.mask
+            );
+            handle_mouse(&release, mouse_conn_id, String::new(), 0, true, false);
         }
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();

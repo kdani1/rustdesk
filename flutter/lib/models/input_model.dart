@@ -18,6 +18,7 @@ import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../models/state_model.dart';
 import '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';
+import 'held_mouse_buttons.dart';
 import 'input_modifier_utils.dart';
 import 'quest_input_model.dart';
 import 'local_flutter_shortcuts.dart';
@@ -466,6 +467,8 @@ class InputModel {
   final isPhysicalMouse = false.obs;
   int _lastButtons = 0;
   int _pressedMouseButtons = 0;
+  // What the physical mouse holds down on the peer, see [_sendPhysicalMouse].
+  final _heldOnPeer = HeldMouseButtons();
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
   // Android speeds up a wheel turned fast, to up to four notches a notch:
@@ -2108,7 +2111,40 @@ class InputModel {
   }
 
   void onPointCancelImage(PointerCancelEvent e) {
-    _questPointerEvent(e, 'cancel');
+    if (_questPointerEvent(e, 'cancel')) return;
+    if (e.kind == ui.PointerDeviceKind.mouse) _releaseLostButtons(0);
+  }
+
+  /// [handleMouse] for an event of the physical mouse. [held] is what the mouse reports as down
+  /// after it: a button still down on the peer beyond that had its release lost, so send it.
+  void _sendPhysicalMouse(
+      Map<String, dynamic> evt, Offset canvasPosition, int held,
+      {bool edgeScroll = false}) {
+    // handleMouse rewrites the event.
+    final type = evt['type'];
+    final int buttons = evt['buttons'];
+    final sent = handleMouse(evt, canvasPosition, edgeScroll: edgeScroll);
+    if (sent != null && sent['buttons'] != '') {
+      if (type == _kMouseEventDown) _heldOnPeer.pressed(buttons);
+      if (type == _kMouseEventUp) _heldOnPeer.released(buttons);
+    }
+    _releaseLostButtons(held);
+  }
+
+  void _releaseLostButtons(int held) {
+    // Relative mode sends its own releases.
+    if (_relativeMouse.enabled.value) {
+      _heldOnPeer.clear();
+      return;
+    }
+    for (final button in _heldOnPeer.takeLost(held)) {
+      _pressedMouseButtons &= ~button;
+      // Unchecked: the press went out, so the release must too, whatever changed since.
+      bind.sessionSendMouse(
+          sessionId: sessionId,
+          msg: json.encode(
+              modify({'type': 'up', 'buttons': mouseButtonsToPeer(button)})));
+    }
   }
 
   void onPointHoverImage(PointerHoverEvent e) {
@@ -2139,8 +2175,11 @@ class InputModel {
       _relativeMouse.retryAutoEnter('hover');
       if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
-        handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
+        _sendPhysicalMouse(
+            _getMouseEvent(e, _kMouseEventMove), canvasPosition, e.buttons,
             edgeScroll: useEdgeScroll);
+      } else {
+        _heldOnPeer.clear();
       }
     }
   }
@@ -2384,7 +2423,8 @@ class InputModel {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         // Mobile "all displays" view: no click on the empty area beside a smaller display.
         if (isMobile && _overNoDisplay(canvasPosition)) return;
-        handleMouse(_getMouseEvent(e, _kMouseEventDown), canvasPosition);
+        _sendPhysicalMouse(
+            _getMouseEvent(e, _kMouseEventDown), canvasPosition, e.buttons);
       }
       // After the press went out: relative mode entered now gets its release from raw input.
       if (e.kind == ui.PointerDeviceKind.mouse) _relativeMouse.rearmOnClick();
@@ -2408,9 +2448,11 @@ class InputModel {
       if (_relativeMouse.enabled.value) {
         _relativeMouse
             .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventUp));
+        _heldOnPeer.clear();
       } else {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
-        handleMouse(_getMouseEvent(e, _kMouseEventUp), canvasPosition);
+        _sendPhysicalMouse(
+            _getMouseEvent(e, _kMouseEventUp), canvasPosition, 0);
       }
     }
   }
@@ -2436,7 +2478,8 @@ class InputModel {
       if (e.buttons != 0) _relativeMouse.retryAutoEnter('move');
       if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
-        handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
+        _sendPhysicalMouse(
+            _getMouseEvent(e, _kMouseEventMove), canvasPosition, e.buttons,
             edgeScroll: useEdgeScroll);
       } else if (_relativeMouse.rawInputActive) {
         // Raw input sends chord changes itself. Keep the mask current, so leaving raw mode

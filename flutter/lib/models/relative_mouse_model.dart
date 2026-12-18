@@ -14,6 +14,7 @@ import 'package:window_manager/window_manager.dart';
 import '../common.dart';
 import '../consts.dart';
 import 'auto_game_mouse.dart';
+import 'held_mouse_buttons.dart';
 import 'platform_model.dart';
 import 'state_model.dart';
 
@@ -905,13 +906,15 @@ class RelativeMouseModel {
     final type = _mouseEventTypeToPeer(rawType);
     if (type.isEmpty) return;
 
-    final buttons = mouseButtonsToPeer(rawButtons);
-    if (buttons.isEmpty) return;
-
-    await _sendMouseMessageToSession({
-      'type': type,
-      'buttons': buttons,
-    });
+    // Buttons pressed or let go together arrive as one change; the peer takes one at a time.
+    for (final button in HeldMouseButtons.split(rawButtons)) {
+      final buttons = mouseButtonsToPeer(button);
+      if (buttons.isEmpty) continue;
+      await _sendMouseMessageToSession({
+        'type': type,
+        'buttons': buttons,
+      });
+    }
   }
 
   static String _mouseEventTypeToPeer(String type) {
