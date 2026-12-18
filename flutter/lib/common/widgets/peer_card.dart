@@ -1,9 +1,12 @@
+import 'dart:convert';
+
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/fork_access.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
@@ -1359,7 +1362,60 @@ class MyGroupPeerCard extends BasePeerCard {
     if (gFFI.userModel.userName.isNotEmpty) {
       menuItems.add(_addToAb(peer));
     }
+    final access =
+        gFFI.groupModel.forkFeed ? gFFI.groupModel.forkAccess.value : null;
+    final grantable = access?.grantable(peer.id);
+    final revocable = access?.revocable(peer.id);
+    if (grantable != null) {
+      menuItems.add(_forkAccessAction(grantable, true));
+    } else if (revocable != null) {
+      menuItems.add(_forkAccessAction(revocable, false));
+    }
     return menuItems;
+  }
+
+  /// Fork: shares the saved passwords with a device, or stops it (src/fork_access.rs).
+  MenuEntryBase<String> _forkAccessAction(ForkAccessDevice device, bool grant) {
+    final title = grant ? 'fork-access-grant' : 'fork-access-revoke';
+    return MenuEntryButton<String>(
+      childBuilder: (TextStyle? style) => Text(translate(title), style: style),
+      proc: () {
+        gFFI.dialogManager.show((setState, close, context) {
+          submit() {
+            bind.mainSetCommon(
+                key: 'fork-access-change',
+                value: jsonEncode(
+                    {'id': device.id, 'box': device.box, 'grant': grant}));
+            close();
+          }
+
+          return CustomAlertDialog(
+            title: Text(translate(title)),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('${peer.hostname} (${peer.id})').marginOnly(bottom: 12),
+                Text(translate('$title-tip')),
+                if (grant)
+                  SelectableText(device.code,
+                          style: const TextStyle(
+                              fontSize: 18, fontWeight: FontWeight.bold))
+                      .marginOnly(top: 12),
+              ],
+            ),
+            actions: [
+              dialogButton('Cancel', onPressed: close, isOutline: true),
+              dialogButton('OK', onPressed: submit),
+            ],
+            onSubmit: submit,
+            onCancel: close,
+          );
+        });
+      },
+      padding: menuPadding,
+      dismissOnClicked: true,
+    );
   }
 
   @protected

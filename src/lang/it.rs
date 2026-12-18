@@ -851,5 +851,11 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("fork-downloading-tip", ""),
         ("fork-install-permission-tip", ""),
         ("fork-other-package-tip", ""),
+        ("fork-access-grant", ""),
+        ("fork-access-revoke", ""),
+        ("fork-access-grant-tip", ""),
+        ("fork-access-revoke-tip", ""),
+        ("fork-access-none-tip", ""),
+        ("fork-access-shared-tip", ""),
    ].iter().cloned().collect();
 }

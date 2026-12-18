@@ -853,5 +853,11 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("fork-downloading-tip", "A frissítés letöltése ..."),
         ("fork-install-permission-tip", "A most megnyílt beállításokban engedélyezd, hogy a RustDesk alkalmazásokat telepítsen, majd koppints újra az értesítésre."),
         ("fork-other-package-tip", "Ez az alkalmazásváltozat nem a saját csatornáról frissül, telepítsd kézzel."),
+        ("fork-access-grant", "Mentett jelszavak megosztása ezzel az eszközzel"),
+        ("fork-access-revoke", "Jelszómegosztás leállítása ezzel az eszközzel"),
+        ("fork-access-grant-tip", "Ez az eszköz megkapja a jóváhagyott eszközeid összes mentett jelszavát, és csatlakozhat hozzájuk. A saját mentett jelszavai is megosztásra kerülnek. Csak akkor engedélyezd, ha az Elérhető eszközök fülén ez a kód látható:"),
+        ("fork-access-revoke-tip", "Ez az eszköz nem kap több jelszót. A már megkapottak rajta maradnak; ha az eszköz elveszett, változtasd meg őket."),
+        ("fork-access-none-tip", "A jelszavak nincsenek megosztva ezzel az eszközzel. Az otthoni hálózaton lévő, már jóváhagyott eszközről engedélyezheted. Ennek az eszköznek a kódja:"),
+        ("fork-access-shared-tip", "A mentett jelszavak meg vannak osztva ezekkel:"),
     ].iter().cloned().collect();
 }
