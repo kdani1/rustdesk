@@ -249,17 +249,18 @@ jobs:
             codesign --verify --deep --strict --verbose=2 "$app"
           }
 
-          mode="hardened runtime"
-          sign_all --options runtime
-          if ! reported="$("$app/Contents/MacOS/RustDesk" --version 2>&1)"; then
-            echo "::warning::app does not start with hardened runtime under the self-signed identity ($reported); re-signing without --options runtime"
-            mode="no hardened runtime"
-            sign_all
-            reported="$("$app/Contents/MacOS/RustDesk" --version 2>&1)"
+          # No hardened runtime: under it a real Mac refuses the app's own frameworks ("different Team
+          # IDs"), because a self-signed identity has no Team ID. The runner starts such an app all the
+          # same, so starting it here does not show the fault (b48).
+          sign_all
+          if codesign -dv "$app" 2>&1 | grep -q 'flags=.*runtime'; then
+            echo "::error::signed with the hardened runtime, the app would not start on a real Mac"
+            exit 1
           fi
+          reported="$("$app/Contents/MacOS/RustDesk" --version 2>&1)"
           echo "RustDesk --version: $reported"
           codesign -dvv "$app" 2>&1 | grep -E 'Authority|TeamIdentifier|flags|Identifier=' || true
-          echo "### Signed ($mode) with SHA-1 $identity, version $reported, FORK_BUILD $FORK_BUILD" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Signed (no hardened runtime) with SHA-1 $identity, version $reported, FORK_BUILD $FORK_BUILD" >> "$GITHUB_STEP_SUMMARY"
           security delete-keychain "$kc" || true
 
       - name: Create dmg
